@@ -35,6 +35,8 @@ src-tauri/gen/schemas/
 # e2e 专用 Tauri 配置：由 scripts/make-e2e-config.mjs 生成，
 # 内含 --remote-debugging-port，绝不能进正式包
 .shots/tauri.e2e.conf.json
+# CI 查询脚本（.shots/ci.mjs）的运行时快照，不需要留档
+.shots/.ci-run.json
 coverage/
 *.lcov
 

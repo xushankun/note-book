@@ -1,0 +1,318 @@
+// @vitest-environment jsdom
+/** Editor 的交互测试。
+ *
+ *  这里盯三件事，都是「看着简单但错了很难发现」的：
+ *   1. 没有选中便笺时的空状态引导（用户第一次打开就看到它）
+ *   2. 输入时同时通知 autosave 和 store —— 少通知一处就会导致
+ *      「界面有字但没保存」或「保存了但界面不变」
+ *   3. 待办勾选要回写正文（不是只改 UI），否则重新打开又变回未完成
+ */
+
+import { fireEvent, render, screen } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
+import { Editor } from './Editor'
+import type { Autosave } from '../hooks/useAutosave'
+import type { Store } from '../hooks/useStore'
+import type { Note } from '../types'
+
+const note = (over: Partial<Note> = {}): Note => ({
+  id: 'n1',
+  title: '标题',
+  content: '',
+  color: null,
+  pinned: false,
+  remindAt: null,
+  remindState: 'none',
+  createdAt: 1,
+  updatedAt: 1,
+  deletedAt: null,
+  ...over,
+})
+
+function fakeStore(current: Note | null): Store {
+  return {
+    state: {
+      current,
+      saveState: 'idle',
+      lastSavedAt: 0,
+      saveError: null,
+    },
+    actions: {
+      patchCurrent: vi.fn(),
+    },
+    dispatch: vi.fn(),
+  } as unknown as Store
+}
+
+function fakeAutosave(): Autosave & { onChange: ReturnType<typeof vi.fn>; flush: ReturnType<typeof vi.fn> } {
+  return {
+    onChange: vi.fn(),
+    flush: vi.fn().mockResolvedValue(undefined),
+    isDirty: () => false,
+  } as unknown as Autosave & { onChange: ReturnType<typeof vi.fn>; flush: ReturnType<typeof vi.fn> }
+}
+
+const noop = () => {}
+
+interface Opts {
+  current?: Note | null
+  draft?: string
+  setDraft?: (s: string) => void
+}
+
+function renderEditor(opts: Opts = {}) {
+  const current = opts.current === undefined ? note() : opts.current
+  const store = fakeStore(current)
+  const autosave = fakeAutosave()
+  // 显式标注成 Mock，否则联合类型（真函数 | Mock）拿不到 .mock
+  const setDraft = (opts.setDraft ?? vi.fn()) as ReturnType<typeof vi.fn>
+  const utils = render(
+    <Editor
+      store={store}
+      autosave={autosave}
+      onTogglePin={noop}
+      onPickColor={noop}
+      onRemind={noop}
+      onHistory={noop}
+      onDelete={noop}
+      draft={opts.draft ?? current?.content ?? ''}
+      setDraft={setDraft}
+    />,
+  )
+  return { ...utils, store, autosave, setDraft }
+}
+
+describe('Editor 空状态', () => {
+  it('没有选中便笺时给出 Ctrl K 引导，而不是空白', () => {
+    renderEditor({ current: null })
+    expect(screen.getByText(/左侧选一条便笺/)).toBeTruthy()
+    // 空状态下不该出现正文输入框
+    expect(screen.queryByPlaceholderText(/写点什么/)).toBeNull()
+  })
+})
+
+describe('Editor 输入与保存', () => {
+  it('输入同时通知 autosave 与 store（少一处就会丢字或界面不同步）', () => {
+    const { autosave, store, setDraft } = renderEditor()
+    const textarea = screen.getByPlaceholderText(/写点什么/)
+
+    fireEvent.change(textarea, { target: { value: '新写的内容' } })
+
+    expect(setDraft).toHaveBeenCalledWith('新写的内容')
+    expect(autosave.onChange).toHaveBeenCalledWith('新写的内容')
+    expect(store.actions.patchCurrent).toHaveBeenCalledWith({ content: '新写的内容' })
+  })
+
+  it('正文失焦即 flush（用户点到别处不能等防抖）', () => {
+    const { autosave } = renderEditor()
+    fireEvent.blur(screen.getByPlaceholderText(/写点什么/))
+    expect(autosave.flush).toHaveBeenCalled()
+  })
+})
+
+describe('Editor 待办条', () => {
+  it('正文里有 - [ ] 时底部出现待办条，并显示完成进度', () => {
+    renderEditor({ draft: '- [ ] 第一件\n- [x] 第二件\n普通段落' })
+    expect(screen.getByText(/待办 1\/2/)).toBeTruthy()
+    expect(screen.getByText('第一件')).toBeTruthy()
+    expect(screen.getByText('第二件')).toBeTruthy()
+  })
+
+  it('没有待办时不渲染待办条（不占地方）', () => {
+    const { container } = renderEditor({ draft: '就是一段普通文字' })
+    expect(container.querySelector('.todo-strip')).toBeNull()
+  })
+
+  it('勾选待办要把正文改了，而不是只改 UI', () => {
+    const { setDraft, autosave, store } = renderEditor({ draft: '- [ ] 买菜' })
+
+    // 待办条里的复选框
+    fireEvent.click(screen.getByTitle('标记为完成'))
+
+    const written = (setDraft.mock.calls[0]?.[0] ?? '') as string
+    // 正文里必须真的写入 [x]，否则重开这条便笺又变回未完成
+    expect(written).toContain('[x]')
+    expect(written).toContain('买菜')
+    expect(autosave.onChange).toHaveBeenCalledWith(written)
+    expect(store.actions.patchCurrent).toHaveBeenCalledWith({ content: written })
+  })
+
+  it('已完成的待办可以取消勾选', () => {
+    const { setDraft } = renderEditor({ draft: '- [x] 已完成的事' })
+    fireEvent.click(screen.getByTitle('标记为未完成'))
+    const written = (setDraft.mock.calls[0]?.[0] ?? '') as string
+    expect(written).toContain('[ ]')
+  })
+
+  it('超过 8 项时只列前 8 项，并提示剩余数量', () => {
+    const draft = Array.from({ length: 11 }, (_, i) => `- [ ] 第 ${i + 1} 项`).join('\n')
+    renderEditor({ draft })
+    expect(screen.getByText('第 8 项')).toBeTruthy()
+    expect(screen.queryByText('第 9 项')).toBeNull()
+    expect(screen.getByText(/还有 3 项/)).toBeTruthy()
+  })
+
+  it('待办内容为空时显示占位符，不是空白一行', () => {
+    renderEditor({ draft: '- [ ] ' })
+    expect(screen.getByText('（空）')).toBeTruthy()
+  })
+})
+
+describe('Editor 顶部工具条', () => {
+  it('置顶按钮的图标与标题随状态切换', () => {
+    const pinned = renderEditor({ current: note({ pinned: true }) })
+    expect(screen.getByTitle('取消置顶')).toBeTruthy()
+    pinned.unmount()
+
+    renderEditor({ current: note({ pinned: false }) })
+    expect(screen.getByTitle('置顶')).toBeTruthy()
+  })
+
+  it('提醒按钮在无提醒时提示「设置提醒」，有提醒时显示时间', () => {
+    const { unmount } = renderEditor({ current: note() })
+    expect(screen.getByTitle('设置提醒')).toBeTruthy()
+    unmount()
+
+    renderEditor({
+      current: note({ remindAt: Date.now() + 3600_000, remindState: 'pending' }),
+    })
+    expect(screen.queryByTitle('设置提醒')).toBeNull()
+    // 1 小时后会走 fmtTime，形如「提醒 14:30」
+    expect(screen.getByTitle(/^提醒 /)).toBeTruthy()
+  })
+
+  it('提醒已错过时按钮明确写「已错过」，不能只靠颜色区分', () => {
+    renderEditor({
+      current: note({ remindAt: Date.now() - 3600_000, remindState: 'missed' }),
+    })
+    expect(screen.getByTitle('提醒已错过')).toBeTruthy()
+  })
+
+  it('已提醒过的标注「已提醒」并带相对时间', () => {
+    renderEditor({
+      current: note({ remindAt: Date.now() - 60_000, remindState: 'fired' }),
+    })
+    expect(screen.getByTitle(/已提醒/)).toBeTruthy()
+  })
+
+  it('点颜色按钮回调对应色值，点当前色则取消', () => {
+    const onPickColor = vi.fn()
+    const store = fakeStore(note({ color: 'blue' }))
+    render(
+      <Editor
+        store={store}
+        autosave={fakeAutosave()}
+        onTogglePin={noop}
+        onPickColor={onPickColor}
+        onRemind={noop}
+        onHistory={noop}
+        onDelete={noop}
+        draft=""
+        setDraft={vi.fn()}
+      />,
+    )
+
+    // 点当前已选的颜色 → 取消
+    fireEvent.click(screen.getByTitle('蓝'))
+    expect(onPickColor).toHaveBeenCalledWith(null)
+
+    // 点另一个颜色 → 切换
+    fireEvent.click(screen.getByTitle('黄'))
+    expect(onPickColor).toHaveBeenCalledWith('yellow')
+  })
+
+  it('点「无标签」清空颜色', () => {
+    const onPickColor = vi.fn()
+    const store = fakeStore(note({ color: 'blue' }))
+    render(
+      <Editor
+        store={store}
+        autosave={fakeAutosave()}
+        onTogglePin={noop}
+        onPickColor={onPickColor}
+        onRemind={noop}
+        onHistory={noop}
+        onDelete={noop}
+        draft=""
+        setDraft={vi.fn()}
+      />,
+    )
+    fireEvent.click(screen.getByTitle('无标签'))
+    expect(onPickColor).toHaveBeenCalledWith(null)
+  })
+
+  it('删除按钮只是回调，不自己删（撤销逻辑归 App）', () => {
+    const onDelete = vi.fn()
+    const store = fakeStore(note())
+    render(
+      <Editor
+        store={store}
+        autosave={fakeAutosave()}
+        onTogglePin={noop}
+        onPickColor={noop}
+        onRemind={noop}
+        onHistory={noop}
+        onDelete={onDelete}
+        draft=""
+        setDraft={vi.fn()}
+      />,
+    )
+    fireEvent.click(screen.getByTitle('删除（可撤销）'))
+    expect(onDelete).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('Editor 保存状态指示', () => {
+  it.each([
+    ['saving', /保存中/],
+    ['fail', /未保存/],
+  ] as const)('saveState=%s 时显示对应文案', (st, re) => {
+    const store = {
+      state: { current: note(), saveState: st, lastSavedAt: 0, saveError: '磁盘满' },
+      actions: { patchCurrent: vi.fn() },
+      dispatch: vi.fn(),
+    } as unknown as Store
+    render(
+      <Editor
+        store={store}
+        autosave={fakeAutosave()}
+        onTogglePin={noop}
+        onPickColor={noop}
+        onRemind={noop}
+        onHistory={noop}
+        onDelete={noop}
+        draft=""
+        setDraft={vi.fn()}
+      />,
+    )
+    expect(screen.getByText(re)).toBeTruthy()
+  })
+
+  it('saved 时显示「已保存」加相对时间', () => {
+    const store = {
+      state: { current: note(), saveState: 'saved', lastSavedAt: Date.now(), saveError: null },
+      actions: { patchCurrent: vi.fn() },
+      dispatch: vi.fn(),
+    } as unknown as Store
+    render(
+      <Editor
+        store={store}
+        autosave={fakeAutosave()}
+        onTogglePin={noop}
+        onPickColor={noop}
+        onRemind={noop}
+        onHistory={noop}
+        onDelete={noop}
+        draft=""
+        setDraft={vi.fn()}
+      />,
+    )
+    expect(screen.getByText(/已保存/)).toBeTruthy()
+  })
+
+  it('idle 且从未保存过时不显示任何状态文字（避免闪一个空壳）', () => {
+    const { container } = renderEditor()
+    const el = container.querySelector('.save-state')
+    expect(el?.textContent?.trim()).toBe('')
+  })
+})
