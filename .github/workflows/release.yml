@@ -91,6 +91,11 @@ jobs:
       - name: Rust 静态检查
         run: cargo check --locked --manifest-path src-tauri/Cargo.toml
 
+      - name: Rust 单元测试
+        # db.rs 与 text.rs 里共 19 条测试（含 WAL 备份一致性、串稿防护）。
+        # 之前 CI 只做 cargo check，这些测试从未执行过 —— 等于没有。
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
       # ---------- 组装 Release 说明 ----------
 
       - name: 生成 Release 说明文件

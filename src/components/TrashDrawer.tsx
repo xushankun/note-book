@@ -73,7 +73,7 @@ export function TrashDrawer({ store, onClose, onChanged }: Props) {
           <div className="list-empty">读取中…</div>
         ) : items.length === 0 ? (
           <div className="list-empty" style={{ paddingTop: 40 }}>
-            <IconInbox size={26} />
+            <IconInbox />
             <div style={{ marginTop: 10 }}>回收站是空的</div>
           </div>
         ) : (

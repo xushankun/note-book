@@ -54,7 +54,10 @@ type Action =
   | { type: 'closeToast' }
   | { type: 'undo'; note: { id: string; title: string } | null }
 
-const INITIAL: State = {
+/** 导出供测试使用：reducer 是纯函数，不该藏在 hook 内部。 */
+export type { Action as StoreAction }
+
+export const INITIAL: State = {
   notes: [],
   current: null,
   settings: {
@@ -80,7 +83,8 @@ const INITIAL: State = {
 
 let toastSeq = 0
 
-function reducer(s: State, a: Action): State {
+/** 导出供测试：状态迁移是纯函数，值得单独验证。 */
+export function storeReducer(s: State, a: Action): State {
   switch (a.type) {
     case 'boot':
       return { ...s, loading: false, notes: a.notes, settings: a.settings, info: a.info, fatal: null }
@@ -123,7 +127,7 @@ function reducer(s: State, a: Action): State {
 }
 
 export function useStore() {
-  const [state, dispatch] = useReducer(reducer, INITIAL)
+  const [state, dispatch] = useReducer(storeReducer, INITIAL)
 
   /* ---------- 首启 ---------- */
   useEffect(() => {

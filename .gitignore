@@ -27,6 +27,9 @@ src-tauri/gen/schemas/
 # e2e 截图由测试运行时生成
 .shots/e2e/
 .shots/*.png
+# 一次性的图标视觉对比页（结论已并入 icons.tsx 注释，不需要留档）
+.shots/icon-compare.html
+.shots/icon-before-after.html
 coverage/
 *.lcov
 

@@ -15,6 +15,7 @@ import {
   IconPin,
   IconPinOff,
   IconTrash,
+  ICON,
 } from './icons'
 import type { Store } from '../hooks/useStore'
 import type { Autosave } from '../hooks/useAutosave'
@@ -200,7 +201,7 @@ export function Editor({
         <div className="hint">
           {note.remindAt && (
             <span style={{ color: note.remindState === 'missed' ? 'var(--danger)' : 'var(--text-3)' }}>
-              <IconClock size={11} /> {remindText}
+              <IconClock size={ICON.sm} /> {remindText}
             </span>
           )}
           <span>

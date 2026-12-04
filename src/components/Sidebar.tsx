@@ -7,9 +7,10 @@
 
 import { useEffect, useRef } from 'react'
 import { api } from '../lib/api'
-import type { ColorKey, NoteSummary } from '../types'
+import type { ColorKey } from '../types'
 import { COLORS, COLOR_LABEL } from '../types'
-import { fmtTime, relTime, splitHighlight } from '../lib/text'
+import { splitHighlight } from '../lib/text'
+import { subLine } from '../lib/sublabel'
 import {
   IconBolt,
   IconInbox,
@@ -18,6 +19,7 @@ import {
   IconSettings,
   IconTrash,
   IconX,
+  ICON,
 } from './icons'
 import type { Store } from '../hooks/useStore'
 
@@ -39,17 +41,6 @@ function Highlight({ text, query }: { text: string; query: string }) {
       )}
     </>
   )
-}
-
-function subLine(n: NoteSummary, query: string) {
-  const bits: string[] = []
-  if (n.pinned) bits.push('已置顶')
-  if (n.openTodos > 0) bits.push(`${n.openTodos} 项待办`)
-  if (n.remindState === 'pending' && n.remindAt) bits.push(`提醒 ${fmtTime(n.remindAt)}`)
-  if (n.remindState === 'missed') bits.push('已错过')
-  bits.push(fmtTime(n.updatedAt))
-  void query
-  return bits.join(' · ')
 }
 
 export function Sidebar({
@@ -111,10 +102,10 @@ export function Sidebar({
         </div>
         <div className="side-actions">
           <button className="icon-btn" title="快速记录（Ctrl K）" onClick={onCapture}>
-            <IconBolt size={15} />
+            <IconBolt />
           </button>
           <button className="icon-btn" title="设置" onClick={onSettings}>
-            <IconSettings size={15} />
+            <IconSettings />
           </button>
         </div>
       </div>
@@ -135,7 +126,7 @@ export function Sidebar({
         />
         {query && (
           <button className="icon-btn" style={{ width: 18, height: 18 }} onClick={() => actions.setQuery('')} title="清除">
-            <IconX size={11} />
+            <IconX size={ICON.sm} />
           </button>
         )}
       </div>
@@ -157,14 +148,14 @@ export function Sidebar({
         />
         <div style={{ flex: 1 }} />
         <button className="icon-btn" title="新建一条（Ctrl N）" onClick={onNew}>
-          <IconPlus size={13} />
+          <IconPlus />
         </button>
       </div>
 
       <div className="list" ref={listRef}>
         {emptyText ? (
           <div className="list-empty">
-            <IconInbox size={24} />
+            <IconInbox />
             <div style={{ marginTop: 8 }}>{emptyText}</div>
           </div>
         ) : (
@@ -193,7 +184,7 @@ export function Sidebar({
                     <>
                       {n.pinned && <span className="flag">置顶 · </span>}
                       {n.remindState === 'missed' && <span className="flag-danger">已错过 · </span>}
-                      {subLine(n, query)}
+                      {subLine(n)}
                     </>
                   )}
                 </div>
@@ -206,7 +197,7 @@ export function Sidebar({
       <div className="side-foot">
         <span>{info ? `共 ${filtered.length} 条` : ''}</span>
         <button className="foot-btn" onClick={onTrash} title="回收站">
-          <IconTrash size={12} />
+          <IconTrash size={ICON.sm} />
           回收站
           {info && info.trashCount > 0 ? <span className="badge">{info.trashCount}</span> : null}
         </button>
@@ -236,6 +227,4 @@ export function Sidebar({
       }
     })()
   }
-
-  void relTime
 }

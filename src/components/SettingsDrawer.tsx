@@ -10,7 +10,7 @@ import { stampName } from '../lib/text'
 import type { FontSize, ThemeMode } from '../types'
 import type { Store } from '../hooks/useStore'
 import { Drawer, IconPin, Row, Seg } from './Overlays'
-import { IconDownload, IconFolder } from './icons'
+import { IconDownload, IconFolder, ICON } from './icons'
 
 interface Props {
   store: Store
@@ -189,7 +189,7 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
         </Row>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
           <button className="btn" disabled={busy !== null} onClick={() => void exportAll()}>
-            <IconDownload size={12} />
+            <IconDownload size={ICON.sm} />
             {busy === 'export' ? '导出中…' : '导出为 Markdown'}
           </button>
           <button className="btn" disabled={busy !== null} onClick={() => void backup()}>
@@ -199,7 +199,7 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
             {busy === 'restore' ? '恢复中…' : '从备份恢复'}
           </button>
           <button className="btn ghost" onClick={() => void reveal()}>
-            <IconFolder size={12} />
+            <IconFolder size={ICON.sm} />
             打开数据目录
           </button>
         </div>
@@ -261,7 +261,7 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
       </div>
 
       <div style={{ padding: '16px 0 8px', textAlign: 'center', color: 'var(--text-3)', fontSize: 11 }}>
-        <IconPin size={10} /> 便笺 · 随手记，随时找
+        <IconPin size={ICON.sm} /> 便笺 · 随手记，随时找
       </div>
 
       <button

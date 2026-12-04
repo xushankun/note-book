@@ -156,11 +156,29 @@ WAL 模式。**不要直接复制 `notes.db`** —— 最近写入可能还在 `
 ## 测试
 
 ```bash
-npm test                     # 纯函数单元测试（23 条）
+npm test                     # 纯函数单元测试（152 条）
+npm run test:coverage        # 同上，并检查覆盖率门槛
 node .shots/e2e.mjs          # 端到端（32 条），CDP 驱动真实 WebView2
 node .shots/backup_test.mjs  # 备份恢复专项（13 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（6 条）
 ```
+
+单元测试分五组，全部是**纯函数**：
+
+| 文件 | 条数 | 覆盖什么 |
+|---|---|---|
+| `src/lib/text.test.ts` | 38 | 标题提取、待办解析、时间格式化、搜索高亮、导出文件名 |
+| `src/lib/remind.test.ts` | 19 | 提醒到点判定、迟到 30 分钟边界、提醒正文拼装 |
+| `src/lib/autosave.test.ts` | 21 | 自动保存队列、重试退避、**串稿防护**（id 与内容绑定） |
+| `src/lib/remindQuick.test.ts` | 39 | 快捷时间（今晚 20 点 / 明早 9 点 / 下周同一时间）跨天、月末、年末、闰年 |
+| `src/lib/sublabel.test.ts` | 16 | 列表副行文案与拼接顺序，置顶/已错过不重复 |
+| `src/hooks/useStore.test.ts` | 19 | reducer 状态迁移 |
+
+**为什么只测纯函数**：`useStore.ts` 的 hook 主体由 `useEffect` / `useCallback` 组成，必须在 React 渲染环境里才能执行，属于 e2e 的职责。硬塞进单元测试只会让覆盖率好看，测的却是 mock 之间的调用顺序，不是真实行为。`api.ts` 同理 —— 它只是 invoke 的名字映射，测它等于测字符串。
+
+但这不意味着组件内逻辑就放任不管。组件里凡是**能脱离渲染的判断**（时间计算、文案拼装、边界处理）一律抽到 `src/lib/` 再测。`remindQuick.ts` 和 `sublabel.ts` 就是这么从 `Overlays.tsx` / `Sidebar.tsx` 里剥出来的 —— 剥之前它们没有任何测试，而 `sublabel.ts` 剥出来当天就抓到一个真实 bug（列表里显示「置顶 · 已置顶 · 16:25」）。
+
+覆盖率门槛（`vitest.config.ts`）钉死在这五个文件上：语句 / 分支 / 函数 / 行 全部 100%。门槛是硬的，覆盖不到 `npm run check` 就失败。
 
 端到端测试的原理：启动时设 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222`，再用 Chrome DevTools Protocol 直接操作 —— 跑的是真实浏览器内核，不是模拟环境。截图走 `Page.captureScreenshot`，不依赖窗口是否在最前。
 
@@ -172,7 +190,8 @@ npm run verify:bundle        # 打包产物校验（6 条）
 
 | 层面 | 结果 |
 |---|---|
-| 单元测试 | 23 / 23 |
+| 单元测试 | 152 / 152 |
+| 单元测试覆盖率 | 语句/分支/函数/行 全 100% |
 | 端到端（debug 版） | 32 / 32 |
 | 端到端（release exe） | 32 / 32 |
 | 端到端（NSIS 安装后的程序） | 32 / 32 |

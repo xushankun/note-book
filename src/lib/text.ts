@@ -22,7 +22,10 @@ export function parseTodos(content: string): TodoItem[] {
   content.split('\n').forEach((line, i) => {
     const m = line.match(/^\s*-\s*\[([ xX])\]\s?(.*)$/)
     if (m) {
-      out.push({ line: i, done: (m[1] ?? ' ').toLowerCase() === 'x', text: m[2] ?? '' })
+      // 两个捕获组在正则里都是必需项（不是 `*`），命中即保证有值；
+      // noUncheckedIndexedAccess 无法从正则推断这一点，故断言而非写
+      // `?? ' '` 之类永远不会执行的兜底分支。
+      out.push({ line: i, done: m[1]!.toLowerCase() === 'x', text: m[2]! })
     }
   })
   return out

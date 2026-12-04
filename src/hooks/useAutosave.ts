@@ -7,11 +7,15 @@
 
 import { useCallback, useEffect, useRef } from 'react'
 import { api } from '../lib/api'
+import {
+  DEBOUNCE_MS,
+  PendingQueue,
+  RETRY_DELAY_MS,
+  retryDelay,
+  shouldPatchCurrent,
+  shouldRetry,
+} from '../lib/autosave'
 import type { Store } from './useStore'
-
-const DEBOUNCE_MS = 600
-const MAX_RETRY = 3
-const RETRY_DELAY_MS = 2000
 
 export interface Autosave {
   /** 正文变化时调用 */
@@ -30,10 +34,8 @@ export function useAutosave(
   const { actions } = store
   const timer = useRef<number | null>(null)
   const dirty = useRef(false)
-  /** 待落盘的内容必须与它的便笺 id 绑在一起。
-   *  只存 content 会串稿：切换便笺时 id 已换成新的，
-   *  但队列里还是上一条的内容，结果把 A 的字写进 B。 */
-  const pending = useRef<{ id: string; content: string } | null>(null)
+  /** 待落盘内容与便笺 id 绑定，防串稿。逻辑见 lib/autosave.ts */
+  const pending = useRef(new PendingQueue())
   const saving = useRef(false)
   /** 正在飞行的那一轮保存，供并发调用者等待 */
   const running = useRef<Promise<void> | null>(null)
@@ -58,9 +60,8 @@ export function useAutosave(
     const round = (async () => {
       try {
         // 队列式消费：保存期间用户继续输入的内容不会被丢弃
-        while (pending.current) {
-          const job = pending.current
-          pending.current = null
+        while (pending.current.has()) {
+          const job = pending.current.take()!
           dirty.current = false
 
           let ok = false
@@ -69,7 +70,7 @@ export function useAutosave(
               const changed = await api.saveNote(job.id, job.content)
               if (changed) {
                 // 只有当前正在看这条时才回填 UI，否则会覆盖用户已经切过去的新便笺
-                if (idRef.current === job.id) {
+                if (shouldPatchCurrent(idRef.current, job.id)) {
                   actions.patchCurrent({ content: job.content, updatedAt: Date.now() })
                 }
                 void actions.reload()
@@ -78,16 +79,16 @@ export function useAutosave(
               ok = true
               break
             } catch (e) {
-              if (attempt >= MAX_RETRY - 1) {
+              if (!shouldRetry(attempt)) {
                 actions.saveState('fail', String(e))
                 // 若失败期间用户又输入了新内容，以新内容为准；否则把失败的任务放回队列
-                if (!pending.current) {
-                  pending.current = job
+                if (!pending.current.has()) {
+                  pending.current.restore(job)
                   dirty.current = true
                 }
                 break
               }
-              await new Promise((r) => setTimeout(r, 300 * (attempt + 1)))
+              await new Promise((r) => setTimeout(r, retryDelay(attempt)))
             }
           }
 
@@ -112,9 +113,7 @@ export function useAutosave(
 
   const onChange = useCallback(
     (content: string) => {
-      const id = idRef.current
-      if (!id) return
-      pending.current = { id, content }
+      if (!pending.current.push(idRef.current, content)) return
       dirty.current = true
       actions.saveState('saving')
       clearTimer()
@@ -127,11 +126,11 @@ export function useAutosave(
 
   const flush = useCallback(async () => {
     clearTimer()
-    if (!dirty.current && !pending.current) return
+    if (!dirty.current && !pending.current.has()) return
     await doSave().catch(() => {})
   }, [doSave])
 
-  const isDirty = useCallback(() => dirty.current || pending.current !== null, [])
+  const isDirty = useCallback(() => dirty.current || pending.current.has(), [])
 
   // 切换便笺前必须先把上一条落盘。注意此时 idRef 已指向新便笺，
   // 靠 pending 里记的 id 才能写对地方。
@@ -146,7 +145,7 @@ export function useAutosave(
   // 窗口隐藏 / 卸载时落盘
   useEffect(() => {
     const onHide = () => {
-      if (dirty.current || pending.current) void doSave().catch(() => {})
+      if (dirty.current || pending.current.has()) void doSave().catch(() => {})
     }
     const onVis = () => {
       if (document.visibilityState === 'hidden') onHide()

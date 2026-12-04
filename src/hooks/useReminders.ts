@@ -3,20 +3,17 @@
  *  - 超时 ≤30 分钟：补发通知，标题标注「原定 HH:mm」
  *  - 超时 >30 分钟：不弹窗，仅标记 missed，列表显示「已错过」
  *  - 系统通知失败（未签名被拦截）时降级为应用内弹窗
+ *
+ *  时间分档的判断逻辑在 lib/remind.ts，纯函数、单独测。
  */
 
 import { useEffect, useRef } from 'react'
 import { api } from '../lib/api'
+import { decideRemindAction, hhmm, lateTag, remindBody } from '../lib/remind'
 import type { Store } from './useStore'
 import type { Note } from '../types'
 
 const TICK_MS = 20_000
-const LATE_OK_MS = 30 * 60 * 1000
-
-function hhmm(ts: number): string {
-  const d = new Date(ts)
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-}
 
 async function tryNotify(title: string, body: string): Promise<boolean> {
   try {
@@ -57,15 +54,14 @@ export function useReminders(store: Store, onOpenNote: (id: string) => void) {
           if (firedRef.current.has(note.id)) continue
           firedRef.current.add(note.id)
 
-          const late = note.remindAt ? Date.now() - note.remindAt : 0
-          if (late > LATE_OK_MS) {
+          const action = decideRemindAction(Date.now(), note.remindAt ?? 0)
+          if (action === 'missed') {
             // 超时太久：不打扰，只打标记
             await api.markReminderMissed(note.id)
             actions.toast('有一条提醒已错过', `${note.title || '未命名'} · 原定 ${hhmm(note.remindAt ?? 0)}`)
           } else {
-            const lateTag = late > 60_000 ? `（原定 ${hhmm(note.remindAt ?? 0)}）` : ''
-            const title = `便笺提醒${lateTag}`
-            const body = note.title || note.content.slice(0, 80) || '查看这条便笺'
+            const title = `便笺提醒${lateTag(Date.now(), note.remindAt ?? 0)}`
+            const body = remindBody(note.title, note.content)
             const ok = await tryNotify(title, body)
             if (!ok) {
               // 降级：应用内 toast，并带上「打开」入口

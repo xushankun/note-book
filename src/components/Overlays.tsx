@@ -4,6 +4,7 @@ import { useEffect, useRef } from 'react'
 import type { ColorKey } from '../types'
 import { COLORS, COLOR_LABEL } from '../types'
 import { fmtDateTime } from '../lib/text'
+import { quickPicks, toLocalInput } from '../lib/remindQuick'
 import {
   IconCheck,
   IconClock,
@@ -11,6 +12,7 @@ import {
   IconPinOff,
   IconTrash,
   IconX,
+  ICON,
 } from './icons'
 
 /* ---------- 右键菜单 ---------- */
@@ -86,7 +88,7 @@ export function ContextMenu({ x, y, items, color, onColor, onClose }: CtxProps) 
             onClose()
           }}
         >
-          {color === null && <IconCheck size={8} />}
+          {color === null && <IconCheck size={ICON.xs} sw={3.2} />}
         </button>
         {COLORS.map((c) => (
           <button
@@ -99,7 +101,7 @@ export function ContextMenu({ x, y, items, color, onColor, onClose }: CtxProps) 
               onClose()
             }}
           >
-            {color === c && <IconCheck size={8} />}
+            {color === c && <IconCheck size={ICON.xs} sw={3.2} />}
           </button>
         ))}
       </div>
@@ -116,45 +118,6 @@ interface RemindProps {
   onClose: () => void
 }
 
-function atHour(h: number, dayOffset = 0): number {
-  const d = new Date()
-  d.setDate(d.getDate() + dayOffset)
-  d.setHours(h, 0, 0, 0)
-  return d.getTime()
-}
-
-function tonight(): number {
-  const d = new Date()
-  d.setHours(20, 0, 0, 0)
-  // 已过 20 点则顺延到明天 20 点
-  if (d.getTime() <= Date.now()) d.setDate(d.getDate() + 1)
-  return d.getTime()
-}
-
-function tomorrow9(): number {
-  return atHour(9, 1)
-}
-
-function nextWeek(): number {
-  const d = new Date()
-  d.setDate(d.getDate() + 7)
-  d.setHours(9, 0, 0, 0)
-  return d.getTime()
-}
-
-function toLocalInput(ts: number): string {
-  const d = new Date(ts - d3(ts))
-  void d
-  const pad = (n: number) => String(n).padStart(2, '0')
-  const local = new Date(ts)
-  return `${local.getFullYear()}-${pad(local.getMonth() + 1)}-${pad(local.getDate())}T${pad(local.getHours())}:${pad(local.getMinutes())}`
-}
-
-/** Date#getTimezoneOffset 返回分钟，且符号与常见直觉相反 */
-function d3(ts: number): number {
-  return new Date(ts).getTimezoneOffset() * 60_000
-}
-
 export function RemindPop({ anchor, current, onPick, onClose }: RemindProps) {
   const ref = useRef<HTMLDivElement>(null)
 
@@ -169,13 +132,7 @@ export function RemindPop({ anchor, current, onPick, onClose }: RemindProps) {
     return () => document.removeEventListener('mousedown', onDown)
   }, [onClose])
 
-  const quick: Array<[string, number]> = [
-    ['20 分钟后', Date.now() + 20 * 60_000],
-    ['1 小时后', Date.now() + 60 * 60_000],
-    ['今晚 20:00', tonight()],
-    ['明早 9:00', tomorrow9()],
-    ['下周同一时间', nextWeek()],
-  ]
+  const quick = quickPicks(Date.now())
 
   const left = Math.min(anchor.x - 220, window.innerWidth - 262)
   const top = Math.max(8, anchor.y + 6)
@@ -207,7 +164,7 @@ export function RemindPop({ anchor, current, onPick, onClose }: RemindProps) {
       </div>
       {current && (
         <div className="rp-cur">
-          <IconClock size={11} />
+          <IconClock size={ICON.sm} />
           已设 {fmtDateTime(current)}
           <button className="x" onClick={() => onPick(null)}>
             清除
@@ -304,7 +261,7 @@ export function UndoBar({ label, action, onAction, onDismiss }: UndoProps) {
         style={{ color: 'var(--text-3)', fontWeight: 400 }}
         title="关闭"
       >
-        <IconX size={11} />
+        <IconX size={ICON.sm} />
       </button>
     </div>
   )
@@ -336,7 +293,7 @@ export function Drawer({ title, onClose, children, footer }: DrawerProps) {
         <div className="drawer-head">
           <span className="h">{title}</span>
           <button className="icon-btn" onClick={onClose} title="关闭">
-            <IconX size={12} />
+            <IconX size={ICON.sm} />
           </button>
         </div>
         <div className="drawer-body">{children}</div>

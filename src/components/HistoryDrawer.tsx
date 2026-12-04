@@ -6,7 +6,7 @@ import { fmtDateTime } from '../lib/text'
 import type { VersionItem } from '../types'
 import type { Store } from '../hooks/useStore'
 import { Confirm, Drawer } from './Overlays'
-import { IconHistory } from './icons'
+import { IconHistory, ICON } from './icons'
 
 interface Props {
   noteId: string
@@ -48,7 +48,7 @@ export function HistoryDrawer({ noteId, store, onClose, onRestored }: Props) {
           <div className="list-empty">读取中…</div>
         ) : items.length === 0 ? (
           <div className="list-empty" style={{ paddingTop: 40 }}>
-            <IconHistory size={26} />
+            <IconHistory size={ICON.lg} sw={1.5} />
             <div style={{ marginTop: 10 }}>还没有历史版本</div>
             <div style={{ fontSize: 11.5, marginTop: 4 }}>继续编辑后再来看</div>
           </div>
