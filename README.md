@@ -156,24 +156,24 @@ WAL 模式。**不要直接复制 `notes.db`** —— 最近写入可能还在 `
 ## 测试
 
 ```bash
-npm test                     # 前端纯函数单元测试（152 条）
-npm run test:coverage        # 同上，并检查覆盖率门槛
+npm test                     # 前端单元测试（221 条，纯逻辑 + 组件 + hook）
+npm run test:coverage        # 同上，并检查 lib 层的覆盖率门槛
 cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（37 条）
 node .shots/e2e.mjs          # 端到端（32 条），CDP 驱动真实 WebView2
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（6 项）
 ```
 
-**这些全部在 CI 里跑**（`release.yml` 的 20 个步骤），任一步失败都不会产出 Release：
+**这些全部在 CI 里跑**（`release.yml` 的 21 个步骤），任一步失败都不会产出 Release：
 
 ```
 单元测试 → Rust 检查与测试 → 构建 e2e 版 → 端到端 → 备份专项
-        → 打包 → 产物校验 → 发布
+        → 打包 → 产物校验 → 资产改名 → 发布
 ```
 
-### 前端单元测试
+### 前端测试
 
-分六组，全部是**纯函数**：
+221 条，分三类：
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
@@ -183,12 +183,34 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `src/lib/remindQuick.test.ts` | 39 | 快捷时间（今晚 20 点 / 明早 9 点 / 下周同一时间）跨天、月末、年末、闰年 |
 | `src/lib/sublabel.test.ts` | 16 | 列表副行文案与拼接顺序，置顶/已错过不重复 |
 | `src/hooks/useStore.test.ts` | 19 | reducer 状态迁移 |
+| `src/hooks/useAutosave.test.tsx` | 10 | 防抖时序、**切便笺不串稿**、失败重试与内容保全、迟到响应不回填 |
+| `src/hooks/useReminders.test.tsx` | 11 | 3s 首启延迟、同条提醒去重、30 分钟分档、通知被拒时降级 |
+| `src/components/Sidebar.test.tsx` | 21 | 三种空状态文案、搜索高亮、颜色筛选、统计与徽标 |
+| `src/components/Editor.test.tsx` | 20 | 输入三处同步、**待办勾选回写正文**、保存状态指示 |
+| `src/components/TitleBar.test.tsx` | 7 | 关闭是 hide 到托盘而非 close |
 
-**为什么只测纯函数**：`useStore.ts` 的 hook 主体由 `useEffect` / `useCallback` 组成，必须在 React 渲染环境里才能执行，属于 e2e 的职责。硬塞进单元测试只会让覆盖率好看，测的却是 mock 之间的调用顺序，不是真实行为。`api.ts` 同理 —— 它只是 invoke 的名字映射，测它等于测字符串。
+### 覆盖率怎么说才诚实
 
-但这不意味着组件内逻辑就放任不管。组件里凡是**能脱离渲染的判断**（时间计算、文案拼装、边界处理）一律抽到 `src/lib/` 再测。`remindQuick.ts` 和 `sublabel.ts` 就是这么从 `Overlays.tsx` / `Sidebar.tsx` 里剥出来的 —— 剥之前它们没有任何测试，而 `sublabel.ts` 剥出来当天就抓到一个真实 bug（列表里显示「置顶 · 已置顶 · 16:25」）。
+`npm run test:coverage` 现在统计 `src` 下**全部**源码，真实数字：
 
-覆盖率门槛（`vitest.config.ts`）钉死在这六个文件上：语句 / 分支 / 函数 / 行 全部 100%。门槛是硬的，覆盖不到 `npm run check` 就失败。
+| 指标 | 数字 |
+|---|---|
+| 语句 / 行 | 51.5% |
+| 分支 | 94.3% |
+| 函数 | 86.9% |
+| `src/lib/*` | 100% |
+| `useAutosave` / `useReminders` | 94.9% / 97.2% |
+| `Editor` / `TitleBar` / `Sidebar` | 99.0% / 100% / 83.4% |
+| `App.tsx` / `Overlays.tsx` / 各 Drawer | 0% |
+
+**门槛只卡 `src/lib/` 五个文件**（全 100%），从 `vitest.config.ts` 的 glob 阈值生效。其余只统计、不设门槛，理由：
+
+- `App.tsx`、`Overlays.tsx`、各 Drawer 的逻辑主要是「把 store 和组件接起来」，它们的真实行为依赖 WebView2 的 IPC、定时器、窗口事件。单测里只能验证 mock 的调用顺序，那种「绿」没有意义。
+- 这部分归 e2e（32 条断言，跑真实内核）+ Rust 命令层测试（37 条）共同保证。
+
+所以不要再写「前端覆盖率 100%」—— 那只是五个纯逻辑文件的数字。要说「lib 层 100%，全 src 51.5%，组件与 App 由 e2e 覆盖」。
+
+> 组件的完整覆盖确实是缺口。补齐的优先级：`SettingsDrawer`（备份/恢复入口）> `TrashDrawer`（不可逆操作）> `Overlays`（提醒选择器）。这三个都涉及「点错了会丢数据」。
 
 ### Rust 测试
 
@@ -241,7 +263,9 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 [args]: https://docs.rs/tauri-utils/latest/tauri_utils/config/struct.WindowConfig.html#structfield.additional_browser_args
 
-跑 e2e 前还需要 `npm run dev` 起前端（debug 版连的是 `devUrl: http://localhost:1420`，不是内嵌 dist）。
+跑 e2e 前**不需要** `npm run dev`：CI 与本地都用 `npx tauri build --debug --no-bundle -c .shots/tauri.e2e.conf.json` 构建出内嵌 dist 的 debug exe，测试直接跑这个 exe。配置由 `scripts/make-e2e-config.mjs` 生成（注入调试端口 + 打开 `withGlobalTauri`）。
+
+> 早先说「必须 `npm run dev`」是因为当时用 `cargo build` 出的 debug 版连的是 `devUrl: http://localhost:1420`，不内嵌 dist。改用 `tauri build --debug --no-bundle` 后这个约束就没了。
 
 > Win32 `PostMessage` 对 WebView2 **无效**（消息到不了浏览器内核），早期用 PostMessage 的测试全是假失败，已废弃。
 >
@@ -255,8 +279,9 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 | 层面 | 结果 | 是否在 CI |
 |---|---|---|
-| 前端单元测试 | 152 / 152 | ✅ |
-| 前端覆盖率 | 语句/分支/函数/行 全 100% | ✅ 硬门槛 |
+| 前端单元测试 | 221 / 221 | ✅ |
+| lib 层覆盖率 | 语句/分支/函数/行 全 100% | ✅ 硬门槛 |
+| 全 src 覆盖率 | 51.5%（如实统计，不设门槛） | ✅ 仅统计 |
 | Rust 测试 | 37 / 37 | ✅ |
 | 端到端（debug 版） | 32 / 32 | ✅ |
 | 备份恢复专项 | 14 / 14 | ✅ |
@@ -265,6 +290,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `tsc --noEmit` | 零错误 | ✅ |
 | `cargo check` | 零告警 | ✅ |
 | 产物校验 | 6 / 6 | ✅ |
+| Release 资产名为纯 ASCII | 1 / 1 | ✅ |
 
 > release exe 与安装后的程序仍需手动各跑一遍。debug 能过不代表交付物能过 ——
 > 资源路径、图标、权限清单在 release 下才最终确定，白屏 bug 就只在 release 里出现。
