@@ -1,0 +1,660 @@
+// @vitest-environment jsdom
+/** App 的接线测试。
+ *
+ *  App.tsx 不画界面细节（那归各组件自己的测试），它负责的是「把东西接起来」：
+ *  快捷键分发、删除→撤销、搜索后编辑区跟随、托盘事件、关窗前落盘。
+ *  这些接错一处，功能就是坏的，而且从组件层测试里看不出来。
+ *
+ *  策略：子组件真渲染（不 mock），因为要验证的正是「子组件的回调有没有接到
+ *  正确的动作上」。所有 api 与 Tauri 边界都 mock 掉。
+ */
+
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import App from './App'
+import type { Store } from './hooks/useStore'
+import type { AppInfo, Note, NoteSummary, Settings } from './types'
+
+/* ---------- mock 三个 hook ---------- */
+
+const h = vi.hoisted(() => ({
+  store: null as unknown,
+  autosave: {
+    onChange: vi.fn(),
+    flush: vi.fn().mockResolvedValue(undefined),
+    isDirty: vi.fn(() => false),
+  },
+}))
+
+vi.mock('./hooks/useStore', () => ({
+  useStore: () => h.store,
+  INITIAL: {},
+  storeReducer: () => ({}),
+}))
+vi.mock('./hooks/useAutosave', () => ({ useAutosave: () => h.autosave }))
+vi.mock('./hooks/useReminders', () => ({ useReminders: () => {} }))
+
+/* ---------- mock api ---------- */
+
+const api = vi.hoisted(() => ({
+  getNote: vi.fn(),
+  createNote: vi.fn(),
+  deleteNote: vi.fn(),
+  restoreNote: vi.fn(),
+  togglePin: vi.fn(),
+  setColor: vi.fn(),
+  setReminder: vi.fn(),
+  clearReminder: vi.fn(),
+  appInfo: vi.fn(),
+  listNotes: vi.fn(),
+  frontendReady: vi.fn(),
+  listTrash: vi.fn(),
+  listVersions: vi.fn(),
+  getSettings: vi.fn(),
+  updateSettings: vi.fn(),
+}))
+vi.mock('./lib/api', () => ({ api }))
+
+/* ---------- mock Tauri 边界 ---------- */
+
+const tauri = vi.hoisted(() => ({
+  listen: vi.fn(),
+  captured: null as null | (() => void),
+  onCloseRequested: vi.fn(),
+  closeHandler: null as null | ((e: { preventDefault: () => void }) => void),
+  hide: vi.fn(),
+  isMaximized: vi.fn().mockResolvedValue(false),
+  onResized: vi.fn(() => Promise.resolve(() => {})),
+  minimize: vi.fn(),
+  toggleMaximize: vi.fn(),
+}))
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: (...a: unknown[]) => {
+    tauri.captured = a[1] as () => void
+    return tauri.listen(...a)
+  },
+}))
+vi.mock('@tauri-apps/api/window', () => ({
+  getCurrentWindow: () => ({
+    isMaximized: tauri.isMaximized,
+    onResized: tauri.onResized,
+    minimize: tauri.minimize,
+    toggleMaximize: tauri.toggleMaximize,
+    hide: tauri.hide,
+    onCloseRequested: (cb: (e: { preventDefault: () => void }) => void) => {
+      tauri.closeHandler = cb
+      return tauri.onCloseRequested()
+    },
+  }),
+}))
+
+/* ---------- 构造假 store ---------- */
+
+const settings = (): Settings => ({
+  theme: 'system',
+  fontSize: 'md',
+  sidebarWidth: 258,
+  autostart: false,
+  closeToTrayHintShown: false,
+})
+
+const info = (): AppInfo => ({
+  version: '0.1.1',
+  dataDir: 'D:/data',
+  dbPath: 'D:/data/notes.db',
+  noteCount: 0,
+  trashCount: 0,
+})
+
+const note = (id: string, over: Partial<Note> = {}): Note => ({
+  id,
+  title: `标题 ${id}`,
+  content: `正文 ${id}`,
+  color: null,
+  pinned: false,
+  remindAt: null,
+  remindState: 'none',
+  createdAt: 1,
+  updatedAt: 1,
+  deletedAt: null,
+  ...over,
+})
+
+const summary = (id: string, over: Partial<NoteSummary> = {}): NoteSummary => ({
+  id,
+  title: `标题 ${id}`,
+  color: null,
+  pinned: false,
+  remindAt: null,
+  remindState: 'none',
+  updatedAt: 1,
+  deletedAt: null,
+  snippet: null,
+  openTodos: 0,
+  ...over,
+})
+
+interface StoreOpts {
+  loading?: boolean
+  fatal?: string | null
+  notes?: NoteSummary[]
+  current?: Note | null
+  query?: string
+  filterColor?: null | 'none' | 'blue'
+  toast?: { id: number; title: string; body?: string } | null
+  undo?: { id: string; title: string } | null
+  switching?: boolean
+}
+
+function setStore(o: StoreOpts = {}) {
+  const actions = {
+    setQuery: vi.fn(),
+    setFilterColor: vi.fn(),
+    toast: vi.fn(),
+    closeToast: vi.fn(),
+    setUndo: vi.fn(),
+    reload: vi.fn().mockResolvedValue(undefined),
+    setNotes: vi.fn(),
+    setCurrent: vi.fn(),
+    setSwitching: vi.fn(),
+    patchCurrent: vi.fn(),
+    saveState: vi.fn(),
+    setSettings: vi.fn(),
+    setInfo: vi.fn(),
+    setTrash: vi.fn(),
+    setFatal: vi.fn(),
+  }
+  const store = {
+    state: {
+      notes: o.notes ?? [],
+      current: o.current ?? null,
+      settings: settings(),
+      info: info(),
+      trash: [],
+      query: o.query ?? '',
+      filterColor: o.filterColor ?? null,
+      loading: o.loading ?? false,
+      switching: o.switching ?? false,
+      saveState: 'idle',
+      lastSavedAt: 0,
+      saveError: null,
+      toast: o.toast ?? null,
+      undo: o.undo ?? null,
+      fatal: o.fatal ?? null,
+    },
+    actions,
+    dispatch: vi.fn(),
+  } as unknown as Store
+  h.store = store
+  return { store, actions }
+}
+
+beforeEach(() => {
+  h.autosave.flush.mockReset().mockResolvedValue(undefined)
+  h.autosave.onChange.mockReset()
+  tauri.captured = null
+  tauri.closeHandler = null
+  tauri.listen.mockReset().mockResolvedValue(() => {})
+  tauri.onCloseRequested.mockReset().mockResolvedValue(() => {})
+  tauri.hide.mockReset().mockResolvedValue(undefined)
+  tauri.isMaximized.mockReset().mockResolvedValue(false)
+  tauri.onResized.mockReset().mockReturnValue(Promise.resolve(() => {}))
+
+  api.getNote.mockReset().mockImplementation((id: string) => Promise.resolve(note(id)))
+  api.createNote.mockReset().mockImplementation((c: string) => Promise.resolve(note('new1', { content: c })))
+  api.deleteNote.mockReset().mockResolvedValue(undefined)
+  api.restoreNote.mockReset().mockResolvedValue(undefined)
+  api.togglePin.mockReset().mockResolvedValue(true)
+  api.setColor.mockReset().mockResolvedValue(undefined)
+  api.setReminder.mockReset().mockResolvedValue(undefined)
+  api.clearReminder.mockReset().mockResolvedValue(undefined)
+  api.appInfo.mockReset().mockResolvedValue(info())
+  api.listNotes.mockReset().mockResolvedValue([])
+  api.frontendReady.mockReset().mockResolvedValue(undefined)
+  api.listTrash.mockReset().mockResolvedValue([])
+  api.listVersions.mockReset().mockResolvedValue([])
+  api.getSettings.mockReset().mockResolvedValue(settings())
+  api.updateSettings.mockReset().mockResolvedValue(null)
+
+  // Clipboard：jsdom 里不存在
+  Object.defineProperty(navigator, 'clipboard', {
+    value: { writeText: vi.fn().mockResolvedValue(undefined) },
+    configurable: true,
+  })
+})
+
+describe('App 启动态', () => {
+  it('fatal 时显示错误页并给出数据目录指引，不渲染主界面', () => {
+    setStore({ fatal: '数据库打不开' })
+    render(<App />)
+
+    expect(screen.getByText('应用没能启动')).toBeTruthy()
+    expect(screen.getByText('数据库打不开')).toBeTruthy()
+    // 用户最需要知道的是数据在哪，别急着重装
+    expect(screen.getByText(/LOCALAPPDATA/)).toBeTruthy()
+    // 主界面不该出现
+    expect(screen.queryByPlaceholderText('搜索标题和正文')).toBeNull()
+  })
+
+  it('首屏就绪后上报 frontendReady（Rust 侧据此显示窗口）', async () => {
+    setStore({ loading: false })
+    render(<App />)
+    await waitFor(() => expect(api.frontendReady).toHaveBeenCalled(), { timeout: 2000 })
+  })
+})
+
+describe('App 快捷键', () => {
+  it('Ctrl+K 打开快速记录浮层', async () => {
+    setStore()
+    render(<App />)
+    expect(screen.queryByPlaceholderText('记点什么…')).toBeNull()
+
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
+    await waitFor(() => expect(screen.getByPlaceholderText('记点什么…')).toBeTruthy())
+  })
+
+  it('Ctrl+F 聚焦并选中搜索框', () => {
+    setStore({ notes: [summary('n1')] })
+    render(<App />)
+
+    const input = screen.getByPlaceholderText('搜索标题和正文') as HTMLInputElement
+    const spy = vi.spyOn(input, 'select')
+    fireEvent.keyDown(window, { key: 'f', ctrlKey: true })
+
+    expect(document.activeElement).toBe(input)
+    expect(spy).toHaveBeenCalled()
+  })
+
+  it('Ctrl+N 新建一条并切过去', async () => {
+    const { actions } = setStore({ notes: [summary('n1')] })
+    render(<App />)
+
+    fireEvent.keyDown(window, { key: 'n', ctrlKey: true })
+    await waitFor(() => expect(api.createNote).toHaveBeenCalledWith('', null))
+    await waitFor(() => expect(actions.setCurrent).toHaveBeenCalled())
+  })
+
+  it('Ctrl+N 失败要 toast「新建失败」', async () => {
+    api.createNote.mockRejectedValue(new Error('数据库只读'))
+    const { actions } = setStore({ notes: [summary('n1')] })
+    render(<App />)
+
+    fireEvent.keyDown(window, { key: 'n', ctrlKey: true })
+    await waitFor(() => expect(actions.toast).toHaveBeenCalled())
+    expect(String((actions.toast as unknown as { mock: { calls: unknown[][] } }).mock.calls[0]?.[0])).toContain('新建失败')
+  })
+
+  it('Ctrl+S 只是落盘，不能让浏览器的保存对话框弹出来', () => {
+    setStore()
+    render(<App />)
+
+    const e = new KeyboardEvent('keydown', { key: 's', ctrlKey: true, cancelable: true })
+    const prevented = !window.dispatchEvent(e)
+    // 必须 preventDefault，否则会弹出「保存网页」
+    expect(prevented).toBe(true)
+    expect(h.autosave.flush).toHaveBeenCalled()
+  })
+
+  it('无删除可撤销时 Ctrl+Z 不做事', () => {
+    const { actions } = setStore({ undo: null })
+    render(<App />)
+
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true })
+    expect(api.restoreNote).not.toHaveBeenCalled()
+    expect(actions.toast).not.toHaveBeenCalled()
+  })
+
+  it('在正文框里按 Ctrl+Z 不触发撤销删除（要让编辑器自己的撤销生效）', () => {
+    // 这条很关键：删除某条便笺后立刻在正文里改字，再按 Ctrl+Z 想撤销输入，
+    // 若被 App 抢走就会把那条便笺恢复回来，用户会莫名其妙
+    setStore({ current: note('n1'), notes: [summary('n1')], undo: { id: 'n9', title: '删掉的' } })
+    render(<App />)
+
+    const ta = document.getElementById('edBody') as HTMLTextAreaElement
+    ta.focus()
+    expect(document.activeElement).toBe(ta)
+
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true })
+    expect(api.restoreNote).not.toHaveBeenCalled()
+  })
+
+  it('不在输入框时 Ctrl+Z 撤销删除', async () => {
+    const { actions } = setStore({
+      notes: [summary('n1')],
+      current: note('n1'),
+      undo: { id: 'n9', title: '删掉的' },
+    })
+    render(<App />)
+
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true })
+    await waitFor(() => expect(api.restoreNote).toHaveBeenCalledWith('n9'))
+    expect(actions.setUndo).toHaveBeenCalledWith(null)
+  })
+})
+
+describe('App 删除与撤销', () => {
+  it('点删除先弹确认框，说明可恢复（不直接删）', async () => {
+    setStore({ current: note('n1'), notes: [summary('n1', { title: '会议' })] })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('删除（可撤销）'))
+    expect(api.deleteNote).not.toHaveBeenCalled()
+
+    const text = document.body.textContent ?? ''
+    expect(text).toContain('删除「会议」？')
+    // 用户要知道这不是永久删除
+    expect(text).toContain('移到回收站')
+  })
+
+  it('取消则不删', () => {
+    setStore({ current: note('n1'), notes: [summary('n1')] })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('删除（可撤销）'))
+    fireEvent.click(screen.getByText('取消'))
+    expect(api.deleteNote).not.toHaveBeenCalled()
+  })
+
+  it('确认后删除，并给出撤销入口', async () => {
+    const { actions } = setStore({ current: note('n1'), notes: [summary('n1', { title: '会议' })] })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('删除（可撤销）'))
+    fireEvent.click(screen.getByText('删除'))
+
+    await waitFor(() => expect(api.deleteNote).toHaveBeenCalledWith('n1'))
+    expect(actions.setUndo).toHaveBeenCalledWith({ id: 'n1', title: '会议' })
+  })
+
+  it('删掉当前便笺后自动切到下一条', async () => {
+    const { actions } = setStore({
+      current: note('n1'),
+      notes: [summary('n1'), summary('n2')],
+    })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('删除（可撤销）'))
+    fireEvent.click(screen.getByText('删除'))
+
+    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n2'))
+    expect(actions.setCurrent).toHaveBeenCalled()
+  })
+
+  it('删的是最后一条时清空编辑区', async () => {
+    const { actions } = setStore({ current: note('n1'), notes: [summary('n1')] })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('删除（可撤销）'))
+    fireEvent.click(screen.getByText('删除'))
+
+    await waitFor(() => expect(actions.setCurrent).toHaveBeenCalledWith(null))
+  })
+
+  it('删除失败要 toast', async () => {
+    api.deleteNote.mockRejectedValue(new Error('文件锁'))
+    const { actions } = setStore({ current: note('n1'), notes: [summary('n1')] })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('删除（可撤销）'))
+    fireEvent.click(screen.getByText('删除'))
+
+    await waitFor(() => expect(actions.toast).toHaveBeenCalled())
+  })
+
+  it('撤销条出现时可点撤销恢复', async () => {
+    setStore({
+      notes: [summary('n1')],
+      current: note('n1'),
+      undo: { id: 'n9', title: '删掉的' },
+      toast: null,
+    })
+    render(<App />)
+
+    expect(screen.getByText('已删除「删掉的」')).toBeTruthy()
+    fireEvent.click(screen.getByText('撤销'))
+    await waitFor(() => expect(api.restoreNote).toHaveBeenCalledWith('n9'))
+  })
+
+  it('有 toast 时撤消条让位（两个浮层不叠一起）', () => {
+    setStore({
+      notes: [summary('n1')],
+      current: note('n1'),
+      undo: { id: 'n9', title: '删掉的' },
+      toast: { id: 1, title: '已复制' },
+    })
+    render(<App />)
+
+    expect(screen.queryByText('已删除「删掉的」')).toBeNull()
+    expect(screen.getByText('已复制')).toBeTruthy()
+  })
+})
+
+describe('App 选中与搜索跟随', () => {
+  it('点侧栏另一条会 flush 上一份再切换', async () => {
+    const { actions } = setStore({
+      current: note('n1'),
+      notes: [summary('n1', { title: '甲' }), summary('n2', { title: '乙' })],
+    })
+    render(<App />)
+
+    fireEvent.click(screen.getByText('乙'))
+    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n2'))
+
+    // 切之前必须先落盘，否则刚打的字丢掉
+    expect(h.autosave.flush).toHaveBeenCalled()
+    expect(actions.setSwitching).toHaveBeenCalledWith(true)
+    expect(actions.setSwitching).toHaveBeenCalledWith(false)
+  })
+
+  it('点当前这条不重复加载', async () => {
+    setStore({ current: note('n1'), notes: [summary('n1', { title: '甲' })] })
+    render(<App />)
+
+    fireEvent.click(screen.getByText('甲'))
+    expect(api.getNote).not.toHaveBeenCalled()
+  })
+
+  it('读取失败时 toast 且退出切换态（不能卡在半透明遮罩里）', async () => {
+    api.getNote.mockRejectedValue(new Error('读不到'))
+    const { actions } = setStore({
+      current: note('n1'),
+      notes: [summary('n1', { title: '甲' }), summary('n2', { title: '乙' })],
+    })
+    render(<App />)
+
+    fireEvent.click(screen.getByText('乙'))
+    await waitFor(() => expect(actions.toast).toHaveBeenCalled())
+    expect(actions.setSwitching).toHaveBeenLastCalledWith(false)
+  })
+
+  it('搜索后当前便笺不在结果里时，自动切到结果第一条', async () => {
+    const { actions } = setStore({
+      current: note('n1'),
+      notes: [summary('n2', { title: '乙' })],
+      query: '乙',
+    })
+    render(<App />)
+
+    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n2'))
+    expect(actions.setCurrent).toHaveBeenCalled()
+  })
+
+  it('搜索结果为空时清空编辑区（否则正文与列表对不上）', async () => {
+    const { actions } = setStore({ current: note('n1'), notes: [], query: '找不到' })
+    render(<App />)
+
+    await waitFor(() => expect(actions.setCurrent).toHaveBeenCalledWith(null))
+  })
+
+  it('当前便笺仍在结果里时不动（用户点选后别被强行拉回）', () => {
+    const { actions } = setStore({
+      current: note('n1'),
+      notes: [summary('n1'), summary('n2')],
+      query: '标题',
+    })
+    render(<App />)
+    expect(actions.setCurrent).not.toHaveBeenCalled()
+  })
+})
+
+describe('App 工具条动作', () => {
+  it('置顶回到真实状态（以后端返回为准，不信本地猜测）', async () => {
+    const { actions } = setStore({ current: note('n1'), notes: [summary('n1')] })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('置顶'))
+    await waitFor(() => expect(api.togglePin).toHaveBeenCalledWith('n1'))
+    expect(actions.patchCurrent).toHaveBeenCalledWith({ pinned: true })
+  })
+
+  it('没有当前便笺时工具条动作不调后端', async () => {
+    setStore({ current: null })
+    render(<App />)
+
+    // 空状态下编辑区不渲染工具条，这里直接验证不会崩
+    expect(screen.getByText(/左侧选一条便笺/)).toBeTruthy()
+    expect(api.togglePin).not.toHaveBeenCalled()
+  })
+
+  it('设置提醒后弹层关闭并标记 pending', async () => {
+    const { actions } = setStore({ current: note('n1'), notes: [summary('n1')] })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('设置提醒'))
+    await waitFor(() => expect(screen.getByText('什么时候提醒')).toBeTruthy())
+
+    fireEvent.click(screen.getByText(/今晚/))
+    await waitFor(() => expect(api.setReminder).toHaveBeenCalled())
+    expect(actions.patchCurrent).toHaveBeenCalledWith(expect.objectContaining({ remindState: 'pending' }))
+    // 选完弹层要关掉
+    expect(screen.queryByText('什么时候提醒')).toBeNull()
+  })
+
+  it('清除提醒走 clearReminder 而不是 setReminder(null)', async () => {
+    const { actions } = setStore({
+      current: note('n1', { remindAt: Date.now() + 3600_000, remindState: 'pending' }),
+      notes: [summary('n1')],
+    })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle(/^提醒 /))
+    await waitFor(() => expect(screen.getByText('清除')).toBeTruthy())
+    fireEvent.click(screen.getByText('清除'))
+
+    await waitFor(() => expect(api.clearReminder).toHaveBeenCalledWith('n1'))
+    expect(actions.patchCurrent).toHaveBeenCalledWith({ remindAt: null, remindState: 'none' })
+  })
+})
+
+describe('App 右键菜单与抽屉', () => {
+  it('右键列表行打开菜单，三项动作都在', async () => {
+    setStore({ notes: [summary('n1', { title: '甲' }), summary('n2', { title: '乙' })] })
+    const { container } = render(<App />)
+
+    const row = Array.from(container.querySelectorAll('.item')).find((b) => b.textContent?.includes('乙'))
+    fireEvent.contextMenu(row!, { clientX: 100, clientY: 200 })
+
+    await waitFor(() => expect(screen.getByText('复制正文')).toBeTruthy())
+    expect(screen.getByText('置顶')).toBeTruthy()
+    expect(screen.getByText('删除')).toBeTruthy()
+  })
+
+  it('已置顶的行，菜单显示「取消置顶」', async () => {
+    setStore({ notes: [summary('n1', { title: '甲', pinned: true })] })
+    const { container } = render(<App />)
+
+    const row = Array.from(container.querySelectorAll('.item')).find((b) => b.textContent?.includes('甲'))
+    fireEvent.contextMenu(row!, { clientX: 10, clientY: 10 })
+
+    await waitFor(() => expect(screen.getByText('取消置顶')).toBeTruthy())
+  })
+
+  it('菜单里点「复制正文」把正文写进剪贴板', async () => {
+    const { actions } = setStore({ notes: [summary('n1', { title: '甲' })] })
+    const { container } = render(<App />)
+
+    const row = Array.from(container.querySelectorAll('.item')).find((b) => b.textContent?.includes('甲'))
+    fireEvent.contextMenu(row!, { clientX: 10, clientY: 10 })
+    await waitFor(() => expect(screen.getByText('复制正文')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('复制正文'))
+    await waitFor(() => expect(navigator.clipboard.writeText).toHaveBeenCalledWith('正文 n1'))
+    expect(actions.toast).toHaveBeenCalledWith('已复制')
+  })
+
+  it('菜单里点「删除」弹确认框，且标题取便笺名', async () => {
+    setStore({ notes: [summary('n1', { title: '甲' })] })
+    const { container } = render(<App />)
+
+    const row = Array.from(container.querySelectorAll('.item')).find((b) => b.textContent?.includes('甲'))
+    fireEvent.contextMenu(row!, { clientX: 10, clientY: 10 })
+    await waitFor(() => expect(screen.getByText('删除')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('删除'))
+    await waitFor(() => expect(screen.getByText('删除「甲」？')).toBeTruthy())
+  })
+
+  it('点设置在侧栏能打开设置抽屉', async () => {
+    setStore({ notes: [summary('n1')] })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('设置'))
+    await waitFor(() => expect(screen.getByRole('dialog', { name: '设置' })).toBeTruthy())
+  })
+
+  it('点回收站能打开回收站抽屉', async () => {
+    setStore({ notes: [summary('n1')] })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('回收站'))
+    await waitFor(() => expect(screen.getByRole('dialog', { name: '回收站' })).toBeTruthy())
+  })
+
+  it('点历史版本能打开历史抽屉（有当前便笺时）', async () => {
+    setStore({ current: note('n1'), notes: [summary('n1')] })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('历史版本'))
+    await waitFor(() => expect(screen.getByRole('dialog', { name: '历史版本' })).toBeTruthy())
+  })
+})
+
+describe('App 托盘与关窗', () => {
+  it('托盘「记一条」事件会打开快速记录浮层', async () => {
+    setStore()
+    render(<App />)
+
+    expect(tauri.captured).toBeTypeOf('function')
+    act(() => tauri.captured?.())
+    await waitFor(() => expect(screen.getByPlaceholderText('记点什么…')).toBeTruthy())
+  })
+
+  it('关窗时先落盘再隐藏（不是退出程序）', async () => {
+    setStore()
+    render(<App />)
+
+    expect(tauri.closeHandler).toBeTypeOf('function')
+    const prevented = vi.fn()
+    await act(async () => {
+      await tauri.closeHandler?.({ preventDefault: prevented })
+    })
+
+    // 必须拦住默认的「真关窗」，否则后台提醒就停了
+    expect(prevented).toHaveBeenCalled()
+    expect(h.autosave.flush).toHaveBeenCalled()
+    expect(tauri.hide).toHaveBeenCalled()
+  })
+})
+
+describe('App 切换遮罩', () => {
+  it('switching 时覆盖一层遮罩，防止切换期间误点', () => {
+    setStore({ current: note('n1'), notes: [summary('n1')], switching: true })
+    const { container } = render(<App />)
+    // 遮罩是 position:fixed inset:0 的那个 div
+    const overlay = Array.from(container.querySelectorAll('div')).find(
+      (d) => d.style.position === 'fixed' && d.style.inset === '0px',
+    )
+    expect(overlay).toBeTruthy()
+  })
+})

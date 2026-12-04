@@ -157,6 +157,32 @@ async function ipc(cdp, cmd, args = {}) {
   return r
 }
 
+/** 轮询直到表达式返回真值，或超时。返回最后一次的值。
+ *
+ *  为什么需要：固定 sleep 在慢机器上会假失败。首屏要串四次 IPC
+ *  （get_settings -> app_info -> list_notes -> get_note），本地约 300ms，
+ *  CI runner 上偶尔超过 2 秒。run 6 就是固定等 1600ms 后读到 0 条，
+ *  可同一轮后面「共 7 条」的断言却通过了 —— 数据后来加载出来了，
+ *  纯粹是等待不够。假失败比没有测试更糟：它会训练人忽略红灯。
+ *
+ *  用法：把「应该会成立的等待」交给它，把「不确定是否成立」留给 log()。
+ *  超时也返回最后的值，所以调用方仍能用原来的断言逻辑判断真假。
+ */
+async function waitFor(cdp, expr, timeout = 15000, interval = 200) {
+  const deadline = Date.now() + timeout
+  let last = null
+  while (Date.now() < deadline) {
+    try {
+      last = await cdp.eval(expr)
+    } catch {
+      last = null
+    }
+    if (last) return last
+    await sleep(interval)
+  }
+  return last
+}
+
 /** 取所有未删除便笺，用于替代原来的 SQL COUNT 断言 */
 async function listNotes(cdp, query = '') {
   const r = await ipc(cdp, 'list_notes', { query, includeTrash: false })
@@ -202,16 +228,20 @@ async function main() {
   await cdp.send('Page.enable')
   await sleep(1600)
 
-  /* ---------- 1. 首屏 ---------- */
+  /* ---------- 1. 首屏 ----------
+   * 全部改成「等到条件成立再断言」。这里的四条断言原本紧跟在固定
+   * sleep(1600) 之后，在慢一拍的 runner 上必然假失败。 */
+  const ok0 = await waitFor(cdp, "document.querySelectorAll('.list > button').length === 6")
   const n0 = await cdp.eval("document.querySelectorAll('.list > button').length")
-  log(n0 === 6, '首屏渲染 6 条示例便笺', `实际 ${n0}`)
+  log(ok0 === true, '首屏渲染 6 条示例便笺', `实际 ${n0}`)
 
-  const title0 = await cdp.eval("document.querySelector('.item-title')?.textContent || ''")
+  const title0 = await waitFor(cdp, "document.querySelector('.item-title')?.textContent || ''", 5000)
   log(!!title0, '首条便笺有标题', title0)
 
-  log(await cdp.eval("!!document.querySelector('#edBody')"), '编辑区已挂载')
+  log(await waitFor(cdp, "!!document.querySelector('#edBody')", 5000) === true, '编辑区已挂载')
 
-  const body0 = await cdp.eval("document.querySelector('#edBody')?.value?.slice(0,20) || ''")
+  // 正文要等「首条便笺被选中并载入」—— 这是首屏最后一次 IPC
+  const body0 = await waitFor(cdp, "document.querySelector('#edBody')?.value?.slice(0,20) || ''", 5000)
   log(!!body0, '首条正文自动载入编辑区', JSON.stringify(body0))
 
   await cdp.shot('01-首屏')

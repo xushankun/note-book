@@ -16,10 +16,16 @@ export default defineConfig({
       /* 统计口径分两层：
        *
        *  1. 纯逻辑层（lib）必须 100%，用 glob 阈值硬卡 —— 改一行就得配测试。
-       *  2. hooks 与组件只统计、不卡门槛。它们真正跑起来依赖 WebView2 的真实 IPC、
-       *     定时器和窗口事件，完整覆盖归 e2e（.shots/e2e.mjs，32 条断言）。
-       *     单测这边只覆盖「不依赖后端也能验证的交互」，硬凑到 100% 只会变成
-       *     测 mock 的调用顺序，反而给假信心。
+       *  2. 其余（hooks / 组件 / App）只统计、不卡门槛。它们真正跑起来依赖
+       *     WebView2 的真实 IPC、定时器和窗口事件，完整覆盖归 e2e
+       *     （.shots/e2e.mjs，32 条断言）。单测这边只覆盖「不依赖后端也能验证
+       *     的交互」，硬凑到 100% 只会变成测 mock 的调用顺序，反而给假信心。
+       *
+       * 必须把 App.tsx 也列进来，否则「全 src 覆盖率」是假的 —— 那 476 行
+       * 正是快捷键分发、撤销、托盘事件的主要逻辑，漏掉它会让数字虚高十几个点。
+       *
+       * 排除 types.ts 与 main.tsx：前者是纯类型声明（没有可执行语句），
+       * 后者只有三行挂载代码。把它们算进分母没有信息量。
        *
        * 注意 vitest 的行为：glob 阈值匹配到的文件仍会计入全局阈值。所以
        * 不能「全局 100 + 组件也 include」——那样 CI 必挂。这里只给 lib 设
@@ -33,8 +39,15 @@ export default defineConfig({
         'src/lib/sublabel.ts',
         'src/hooks/**/*.ts',
         'src/components/**/*.tsx',
+        'src/App.tsx',
       ],
-      exclude: ['src/**/*.test.ts', 'src/**/*.test.tsx', 'src/test-setup.ts'],
+      exclude: [
+        'src/**/*.test.ts',
+        'src/**/*.test.tsx',
+        'src/test-setup.ts',
+        'src/main.tsx',
+        'src/types.ts',
+      ],
       thresholds: {
         'src/lib/text.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/remind.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
