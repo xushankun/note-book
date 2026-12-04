@@ -1,0 +1,86 @@
+/** 命令层：所有 invoke 调用集中在这里，参数名用 camelCase 对应 Rust 的 snake_case。 */
+
+import { invoke } from '@tauri-apps/api/core'
+import type {
+  AppInfo,
+  BackupResult,
+  ColorKey,
+  Note,
+  NoteSummary,
+  RestoreResult,
+  Settings,
+  VersionItem,
+} from '../types'
+
+export const api = {
+  // 便笺
+  listNotes: (query = '', color: ColorKey | 'none' | null = null, includeTrash = false) =>
+    invoke<NoteSummary[]>('list_notes', {
+      query,
+      color: color ?? undefined,
+      includeTrash,
+    }),
+
+  getNote: (id: string) => invoke<Note | null>('get_note', { id }),
+
+  saveNote: (id: string, content: string) => invoke<boolean>('save_note', { id, content }),
+
+  createNote: (content: string, color: ColorKey | null = null) =>
+    invoke<Note>('create_note', { content, color }),
+
+  deleteNote: (id: string) => invoke<void>('delete_note', { id }),
+
+  restoreNote: (id: string) => invoke<void>('restore_note', { id }),
+
+  purgeNote: (id: string) => invoke<void>('purge_note', { id }),
+
+  emptyTrash: () => invoke<number>('empty_trash'),
+
+  listTrash: () => invoke<NoteSummary[]>('list_trash'),
+
+  setColor: (id: string, color: ColorKey | null) =>
+    invoke<void>('set_color', { id, color }),
+
+  togglePin: (id: string) => invoke<boolean>('toggle_pin', { id }),
+
+  // 提醒
+  setReminder: (id: string, at: number) => invoke<void>('set_reminder', { id, at }),
+
+  clearReminder: (id: string) => invoke<void>('clear_reminder', { id }),
+
+  dueReminders: (now: number) => invoke<Note[]>('due_reminders', { now }),
+
+  markReminderFired: (id: string) => invoke<void>('mark_reminder_fired', { id }),
+
+  markReminderMissed: (id: string) => invoke<void>('mark_reminder_missed', { id }),
+
+  // 历史
+  listVersions: (id: string) => invoke<VersionItem[]>('list_versions', { id }),
+
+  restoreVersion: (id: string, content: string) =>
+    invoke<void>('restore_version', { id, content }),
+
+  // 设置
+  getSettings: () => invoke<Settings>('get_settings'),
+
+  /** 返回警告文案（如自启写入失败）；设置本身一定已保存。 */
+  updateSettings: (settings: Settings) =>
+    invoke<string | null>('update_settings', { settings }),
+
+  // 数据
+  exportAll: (path: string) => invoke<number>('export_all', { path }),
+
+  exportNote: (id: string, path: string) => invoke<void>('export_note', { id, path }),
+
+  backupDatabase: (path: string) => invoke<BackupResult>('backup_database', { path }),
+
+  restoreBackup: (path: string) => invoke<RestoreResult>('restore_backup', { path }),
+
+  checkpointWal: () => invoke<void>('checkpoint_wal'),
+
+  revealDataDir: () => invoke<void>('reveal_data_dir'),
+
+  appInfo: () => invoke<AppInfo>('app_info'),
+
+  frontendReady: () => invoke<void>('frontend_ready'),
+}

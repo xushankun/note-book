@@ -1,0 +1,32 @@
+{
+  "name": "notes-book",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "icons": "node scripts/generate-icons.mjs",
+    "verify:bundle": "node scripts/verify-bundle.mjs",
+    "check": "npm run typecheck && npm test",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.12",
+    "@tauri-apps/plugin-dialog": "^2.4",
+    "@tauri-apps/plugin-notification": "^2.7",
+    "react": "^19",
+    "react-dom": "^19"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.12",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^5",
+    "typescript": "^5.9",
+    "vite": "^7",
+    "vitest": "^3"
+  }
+}

@@ -1,0 +1,127 @@
+# 发版流程
+
+## 核心规则
+
+**只认 tag。** 代码合并到 `main` 不会触发任何构建，只有推送 `v*` 形式的标签才会跑流水线、产出安装包、创建 Release。
+
+这样设计的原因：`main` 上随时可能有不完整的提交，而 tag 是一次明确的"我要发这个版本"的声明。把发布权从"提交"收窄到"打标签"，等于把"能构建"和"该发布"分开。
+
+## 版本号
+
+三处必须一致，否则流水线在第一个质量门就失败：
+
+| 文件 | 字段 |
+|---|---|
+| `package.json` | `version` |
+| `src-tauri/tauri.conf.json` | `version` |
+| `src-tauri/Cargo.toml` | `[package] version` |
+
+用一条命令改齐：
+
+```bash
+npm version patch --no-git-tag-version   # 0.1.0 → 0.1.1
+# minor / major 同理
+```
+
+`--no-git-tag-version` 让 npm 只改版本号，不自动提交、不打 tag —— 我们要自己控制这两步，因为还需要同步另外两个文件。
+
+> `Cargo.toml` 改了版本，`Cargo.lock` 也会跟着变（`notes-book` 条目），记得一起提交。CI 用 `cargo check --locked`，锁文件不同步会直接失败。
+
+## 发版
+
+```bash
+# 1. 改版本号，三处同步
+npm version patch --no-git-tag-version
+# 手动改 src-tauri/tauri.conf.json 与 src-tauri/Cargo.toml
+
+# 2. 本地先过一遍质量门（可选，但建议）
+npm run check
+cargo check --locked --manifest-path src-tauri/Cargo.toml
+
+# 3. 写发布说明（可选，不写则按提交记录自动生成）
+#    docs/release-notes/v0.1.1.md
+
+# 4. 提交并打标签
+git add -A
+git commit -m "chore: 发布 v0.1.1"
+git tag v0.1.1
+
+# 5. 一起推上去
+git push origin main --tags
+```
+
+推完去 Actions 页面看进度。成功后会出现在 Releases 页面，附带 NSIS 安装包。
+
+## 发布说明
+
+两种写法，二选一：
+
+**手写（推荐）**：在 `docs/release-notes/` 下建 `<tag>.md`，比如 `v0.1.1.md`。流水线检测到就用它，逐字作为 Release 正文。
+
+**自动**：不建文件，流水线用 `git log` 生成变更列表。适合早期频繁迭代，懒得写的时候。
+
+手写模板：
+
+```markdown
+## 新增
+
+- 全局快捷键接入，`Ctrl+Alt+N` 可在任意界面唤出浮层
+
+## 修复
+
+- 修复切换便笺后 600ms 内输入的内容写进上一条的问题
+
+## 变更
+
+- 自动保存防抖从 1000ms 调整为 600ms
+
+## 已知问题
+
+- 开机自启在组策略受限环境下仍会失败
+```
+
+只写用户能感知的变化。重构、依赖升级、测试补充这类，除非影响行为，否则不必列。
+
+## 流水线在做什么
+
+```
+tag 推送
+  ├─ 校验 tag 与三处版本号一致     ← 不一致就停在这里
+  ├─ npm ci
+  ├─ npm run check（类型 + 单元测试）
+  ├─ npm run build（前端）
+  ├─ cargo check --locked
+  ├─ 组装 Release 说明（手写文件优先，否则 git log）
+  ├─ tauri-action：构建 NSIS 安装包 + 创建 Release
+  └─ gh release edit：用仓库文件覆盖正文，保证逐字一致
+```
+
+前面五个是**质量门**：任何一步失败都不会产出 Release。宁可发布失败，不要发出一个跑不起来的安装包。
+
+耗时参考：首次约 12–15 分钟（要编译全部 Rust 依赖），命中缓存后 5–8 分钟。
+
+## 出问题怎么办
+
+**版本号不一致**：流水线日志会打印三处实际值，改齐后删掉 tag 重推。
+
+```bash
+git tag -d v0.1.1                 # 删本地
+git push origin :refs/tags/v0.1.1 # 删远程
+```
+
+**构建成功但页面白屏**：这是历史上真实出现过的 bug，根因是前端资源用了绝对路径。Tauri 走 `tauri://localhost` 自定义协议，`/assets/x.js` 会解析到协议根而 404。`vite.config.ts` 里的 `base: './'` 不能删。
+
+**Release 创建了但没附件**：检查 `tauri-action` 那一步的日志，通常是 `args: --bundles nsis` 没匹配上 `tauri.conf.json` 的 `bundle.targets`。
+
+## 手动兜底
+
+要发但 CI 挂了，本地打包：
+
+```bash
+npm install
+npm run tauri build
+```
+
+产物在 `src-tauri/target/release/bundle/nsis/`。手动传到 Release 页面即可。
+
+国内网络下这一步可能卡在下载 NSIS 上，处理办法见 README 的「打包注意」。

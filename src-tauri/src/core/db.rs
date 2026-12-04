@@ -1,0 +1,1057 @@
+//! 数据层：SQLite 单库，WAL 模式，事务写入。
+//!
+//! 关键约束（来自 PRD FR-05 / FR-12 / NFR-10）：
+//! - 所有写入走事务，不产生半条内容
+//! - 备份必须用 `VACUUM INTO` 生成一致快照，禁止直接拷贝 notes.db
+//! - 每次落盘前把上一版写进历史版本表，最多保留 5 版
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::core::text;
+use crate::error::{AppError, AppResult};
+use crate::model::{
+    AppInfo, BackupResult, Note, NoteSummary, RemindState, RestoreResult, Settings, VersionItem,
+    WindowState,
+};
+
+const SCHEMA_VERSION: i64 = 1;
+const MAX_VERSIONS: i64 = 5;
+const MAX_CONTENT_CHARS: usize = 200_000;
+
+pub struct Db {
+    conn: Connection,
+    data_dir: PathBuf,
+}
+
+impl Db {
+    /// 打开默认位置的数据库：`%LOCALAPPDATA%\NotesBook\notes.db`
+    pub fn open_default() -> AppResult<Self> {
+        let data_dir = data_dir()?;
+        fs::create_dir_all(&data_dir)?;
+        let db_path = data_dir.join("notes.db");
+        Self::open(&db_path)
+    }
+
+    pub fn open(db_path: &Path) -> AppResult<Self> {
+        let conn = Connection::open(db_path)?;
+
+        // WAL 让读写不互相阻塞，且崩溃后可恢复到最后一次事务。
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+
+        let mut db = Self {
+            conn,
+            data_dir: db_path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from(".")),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("notes.db")
+    }
+
+    fn migrate(&mut self) -> AppResult<()> {
+        self.conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS notes (
+                id           TEXT PRIMARY KEY,
+                content      TEXT NOT NULL DEFAULT '',
+                color        TEXT,
+                pinned       INTEGER NOT NULL DEFAULT 0,
+                remind_at    INTEGER,
+                remind_state TEXT NOT NULL DEFAULT 'none',
+                created_at   INTEGER NOT NULL,
+                updated_at   INTEGER NOT NULL,
+                deleted_at   INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS versions (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                note_id    TEXT NOT NULL,
+                content    TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_notes_order
+                ON notes(pinned DESC, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_notes_deleted
+                ON notes(deleted_at);
+            CREATE INDEX IF NOT EXISTS idx_notes_remind
+                ON notes(remind_state, remind_at);
+            CREATE INDEX IF NOT EXISTS idx_versions_note
+                ON versions(note_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            "#,
+        )?;
+
+        let cur: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+
+        if cur.is_none() {
+            self.conn.execute(
+                "INSERT INTO meta(key, value) VALUES('schema_version', ?1)",
+                params![SCHEMA_VERSION.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
+    // ---------- 便笺读写 ----------
+
+    pub fn list(&self, query: &str, color: Option<&str>, include_trash: bool) -> AppResult<Vec<NoteSummary>> {
+        let mut sql = String::from(
+            "SELECT id, content, color, pinned, remind_at, remind_state, updated_at, deleted_at
+             FROM notes WHERE 1=1",
+        );
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+        if include_trash {
+            sql.push_str(" AND deleted_at IS NOT NULL");
+        } else {
+            sql.push_str(" AND deleted_at IS NULL");
+        }
+
+        if !query.is_empty() {
+            sql.push_str(" AND content LIKE ?");
+            args.push(Box::new(format!("%{}%", escape_like(query))));
+        }
+
+        if let Some(c) = color {
+            if c == "none" {
+                sql.push_str(" AND (color IS NULL OR color = '')");
+            } else {
+                sql.push_str(" AND color = ?");
+                args.push(Box::new(c.to_string()));
+            }
+        }
+
+        if include_trash {
+            sql.push_str(" ORDER BY deleted_at DESC");
+        } else {
+            sql.push_str(" ORDER BY pinned DESC, updated_at DESC");
+        }
+
+        let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(refs.as_slice(), |r| {
+            let content: String = r.get(1)?;
+            let q: String = query.to_string();
+            Ok(NoteSummary {
+                id: r.get(0)?,
+                title: text::extract_title(&content),
+                color: r.get(2)?,
+                pinned: r.get::<_, i64>(3)? != 0,
+                remind_at: r.get(4)?,
+                remind_state: RemindState::parse(&r.get::<_, String>(5)?),
+                updated_at: r.get(6)?,
+                deleted_at: r.get(7)?,
+                snippet: if q.is_empty() {
+                    None
+                } else {
+                    text::make_snippet(&content, &q)
+                },
+                open_todos: text::count_open_todos(&content),
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get(&self, id: &str) -> AppResult<Option<Note>> {
+        let note = self
+            .conn
+            .query_row(
+                "SELECT id, content, color, pinned, remind_at, remind_state,
+                        created_at, updated_at, deleted_at
+                 FROM notes WHERE id = ?1",
+                params![id],
+                |r| {
+                    let content: String = r.get(1)?;
+                    Ok(Note {
+                        id: r.get(0)?,
+                        title: text::extract_title(&content),
+                        content,
+                        color: r.get(2)?,
+                        pinned: r.get::<_, i64>(3)? != 0,
+                        remind_at: r.get(4)?,
+                        remind_state: RemindState::parse(&r.get::<_, String>(5)?),
+                        created_at: r.get(6)?,
+                        updated_at: r.get(7)?,
+                        deleted_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(note)
+    }
+
+    /// 保存内容。空内容（去空白后）不落盘；已存在的便笺空内容则视为清空 → 进回收站。
+    /// 返回是否实际写入。
+    pub fn save(&mut self, id: &str, content: &str) -> AppResult<bool> {
+        if content.chars().count() > MAX_CONTENT_CHARS {
+            return Err(AppError::Invalid(format!(
+                "单条便笺不能超过 {MAX_CONTENT_CHARS} 字符"
+            )));
+        }
+
+        let now = Utc::now().timestamp_millis();
+        let old = self.get(id)?;
+        let old = match old {
+            Some(n) => n,
+            None => return Err(AppError::NotFound(format!("便笺 {id}"))),
+        };
+
+        if content.trim().is_empty() {
+            // 清空即删除（进回收站），但保留可恢复性
+            self.trash(id)?;
+            return Ok(false);
+        }
+
+        if old.content == content {
+            return Ok(false);
+        }
+
+        let tx = self.conn.transaction()?;
+        // 落盘前把上一版存为历史版本
+        if !old.content.trim().is_empty() {
+            tx.execute(
+                "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
+                params![id, old.content, now],
+            )?;
+            // 只保留最近 5 版
+            tx.execute(
+                "DELETE FROM versions WHERE note_id = ?1 AND id NOT IN (
+                    SELECT id FROM versions WHERE note_id = ?1
+                    ORDER BY created_at DESC, id DESC LIMIT ?2
+                 )",
+                params![id, MAX_VERSIONS],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE notes SET content = ?1, updated_at = ?2 WHERE id = ?3",
+            params![content, now, id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn create(&mut self, content: &str, color: Option<&str>) -> AppResult<Note> {
+        if content.trim().is_empty() {
+            return Err(AppError::Invalid("内容为空，不创建便笺".into()));
+        }
+        if content.chars().count() > MAX_CONTENT_CHARS {
+            return Err(AppError::Invalid(format!(
+                "单条便笺不能超过 {MAX_CONTENT_CHARS} 字符"
+            )));
+        }
+
+        let now = Utc::now().timestamp_millis();
+        let id = new_id();
+        self.conn.execute(
+            "INSERT INTO notes(id, content, color, pinned, remind_state, created_at, updated_at)
+             VALUES(?1, ?2, ?3, 0, 'none', ?4, ?4)",
+            params![id, content, color, now],
+        )?;
+        self.get(&id)?
+            .ok_or_else(|| AppError::Db("新建后读取失败".into()))
+    }
+
+    pub fn trash(&mut self, id: &str) -> AppResult<()> {
+        let now = Utc::now().timestamp_millis();
+        let n = self.conn.execute(
+            "UPDATE notes SET deleted_at = ?1, remind_at = NULL, remind_state = 'none',
+                              pinned = 0
+             WHERE id = ?2 AND deleted_at IS NULL",
+            params![now, id],
+        )?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("便笺 {id}")));
+        }
+        Ok(())
+    }
+
+    pub fn restore(&mut self, id: &str) -> AppResult<()> {
+        let now = Utc::now().timestamp_millis();
+        let n = self.conn.execute(
+            "UPDATE notes SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("便笺 {id}")));
+        }
+        Ok(())
+    }
+
+    pub fn purge(&mut self, id: &str) -> AppResult<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM versions WHERE note_id = ?1", params![id])?;
+        tx.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn empty_trash(&mut self) -> AppResult<i64> {
+        let tx = self.conn.transaction()?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM notes WHERE deleted_at IS NOT NULL")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        for id in &ids {
+            tx.execute("DELETE FROM versions WHERE note_id = ?1", params![id])?;
+        }
+        tx.execute("DELETE FROM notes WHERE deleted_at IS NOT NULL", [])?;
+        tx.commit()?;
+        Ok(ids.len() as i64)
+    }
+
+    /// 回收站超过 30 天的自动彻底删除。启动时调一次。
+    pub fn cleanup_trash(&mut self) -> AppResult<i64> {
+        let cutoff = Utc::now().timestamp_millis() - 30 * 86_400_000;
+        let tx = self.conn.transaction()?;
+        let ids: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM notes WHERE deleted_at IS NOT NULL AND deleted_at < ?1")?;
+            let rows = stmt.query_map(params![cutoff], |r| r.get::<_, String>(0))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        for id in &ids {
+            tx.execute("DELETE FROM versions WHERE note_id = ?1", params![id])?;
+        }
+        let n = tx.execute(
+            "DELETE FROM notes WHERE deleted_at IS NOT NULL AND deleted_at < ?1",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+        let _ = n;
+        Ok(ids.len() as i64)
+    }
+
+    pub fn set_color(&mut self, id: &str, color: Option<&str>) -> AppResult<()> {
+        let now = Utc::now().timestamp_millis();
+        self.conn.execute(
+            "UPDATE notes SET color = ?1, updated_at = ?2 WHERE id = ?3",
+            params![color, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn toggle_pin(&mut self, id: &str) -> AppResult<bool> {
+        let cur: Option<i64> = self
+            .conn
+            .query_row("SELECT pinned FROM notes WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        let cur = cur.ok_or_else(|| AppError::NotFound(format!("便笺 {id}")))?;
+        let next = if cur == 0 { 1 } else { 0 };
+        self.conn.execute(
+            "UPDATE notes SET pinned = ?1 WHERE id = ?2",
+            params![next, id],
+        )?;
+        Ok(next != 0)
+    }
+
+    pub fn set_reminder(&mut self, id: &str, at: i64) -> AppResult<()> {
+        if at <= Utc::now().timestamp_millis() + 30_000 {
+            return Err(AppError::Invalid("提醒时间需晚于当前时间 1 分钟".into()));
+        }
+        self.conn.execute(
+            "UPDATE notes SET remind_at = ?1, remind_state = 'pending' WHERE id = ?2",
+            params![at, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_reminder(&mut self, id: &str) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE notes SET remind_at = NULL, remind_state = 'none' WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// 到点且仍 pending 的提醒。用于启动时与周期轮询。
+    pub fn due_reminders(&self, now: i64) -> AppResult<Vec<Note>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, content, color, pinned, remind_at, remind_state,
+                    created_at, updated_at, deleted_at
+             FROM notes
+             WHERE deleted_at IS NULL AND remind_state = 'pending'
+               AND remind_at IS NOT NULL AND remind_at <= ?1",
+        )?;
+        let rows = stmt.query_map(params![now], |r| {
+            let content: String = r.get(1)?;
+            Ok(Note {
+                id: r.get(0)?,
+                title: text::extract_title(&content),
+                content,
+                color: r.get(2)?,
+                pinned: r.get::<_, i64>(3)? != 0,
+                remind_at: r.get(4)?,
+                remind_state: RemindState::parse(&r.get::<_, String>(5)?),
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+                deleted_at: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_reminder(&mut self, id: &str, state: RemindState) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE notes SET remind_state = ?1, remind_at = NULL WHERE id = ?2",
+            params![state.as_str(), id],
+        )?;
+        Ok(())
+    }
+
+    // ---------- 历史版本 ----------
+
+    pub fn versions(&self, note_id: &str) -> AppResult<Vec<VersionItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT content, created_at FROM versions
+             WHERE note_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![note_id, MAX_VERSIONS], |r| {
+            Ok(VersionItem {
+                content: r.get(0)?,
+                created_at: r.get(1)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 恢复到某个历史版本：当前内容先存为新版本，再覆盖。
+    pub fn restore_version(&mut self, note_id: &str, content: &str) -> AppResult<()> {
+        let now = Utc::now().timestamp_millis();
+        let cur = self.get(note_id)?;
+        let cur = cur.ok_or_else(|| AppError::NotFound(format!("便笺 {note_id}")))?;
+
+        let tx = self.conn.transaction()?;
+        if !cur.content.trim().is_empty() {
+            tx.execute(
+                "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
+                params![note_id, cur.content, now],
+            )?;
+        }
+        tx.execute(
+            "UPDATE notes SET content = ?1, updated_at = ?2 WHERE id = ?3",
+            params![content, now, note_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---------- 设置 ----------
+
+    pub fn settings(&self) -> Settings {
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = 'app'", [], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+
+        // 解析失败回落默认值，不崩溃（settings.json 可能被外部工具写入坏内容）
+        raw.and_then(|s| serde_json::from_str::<Settings>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, s: &Settings) -> AppResult<()> {
+        let json = serde_json::to_string(s)?;
+        self.conn.execute(
+            "INSERT INTO settings(key, value) VALUES('app', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    pub fn window_state(&self) -> Option<WindowState> {
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = 'window'", [], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str::<WindowState>(&s).ok())
+    }
+
+    pub fn load_window_state(&self) -> AppResult<Option<WindowState>> {
+        Ok(self.window_state())
+    }
+
+    pub fn save_window_state(&self, w: &WindowState) -> AppResult<()> {
+        let json = serde_json::to_string(w)?;
+        self.conn.execute(
+            "INSERT INTO settings(key, value) VALUES('window', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    // ---------- 统计与信息 ----------
+
+    pub fn app_info(&self) -> AppResult<AppInfo> {
+        let note_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL", [], |r| r.get(0))?;
+        let trash_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM notes WHERE deleted_at IS NOT NULL", [], |r| {
+                r.get(0)
+            })?;
+
+        Ok(AppInfo {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            data_dir: self.data_dir.display().to_string(),
+            db_path: self.db_path().display().to_string(),
+            note_count,
+            trash_count,
+        })
+    }
+
+    /// 首次启动灌入示例数据，让用户一打开就有东西可看。
+    pub fn seed_if_empty(&self) -> AppResult<bool> {
+        let seeded: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'seeded'", [], |r| r.get(0))
+            .optional()?;
+        if seeded.is_some() {
+            return Ok(false);
+        }
+
+        let count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))?;
+        if count > 0 {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('seeded', '1')",
+                [],
+            )?;
+            return Ok(false);
+        }
+
+        let now = Utc::now().timestamp_millis();
+        let seeds: [(&str, Option<&str>, i64, i64); 6] = [
+            (
+                "周三下班买牛奶\n牛奶 2 升，顺便看有无鸡蛋\n楼下那家比超市便宜 3 块",
+                Some("yellow"),
+                1,
+                18 * 60_000,
+            ),
+            (
+                "PPT 大纲：只写三段\n- [x] 现状与问题\n- [ ] 我们的方案\n- [ ] 需要什么支持\n\n不写背景，老板只关心结论。",
+                Some("blue"),
+                0,
+                5 * 3_600_000,
+            ),
+            (
+                "会议纪要 12/03\n1. 周四前确认预算口径\n2. 供应商名单让小林补\n3. 下周一同步一次进度",
+                Some("green"),
+                0,
+                22 * 3_600_000,
+            ),
+            (
+                "WiFi 密码 / 库路径\n家里 WiFi：见路由器背面贴纸\n公司访客网络：问前台\nnotes.db：%LOCALAPPDATA%\\NotesBook\\notes.db",
+                None,
+                0,
+                26 * 3_600_000,
+            ),
+            (
+                "客户地址\n浦东新区金桥路 825 号 3 号楼 6 层\n地铁 9 号线金桥路站 2 号口出，走 8 分钟\n前台姓周",
+                Some("orange"),
+                0,
+                48 * 3_600_000,
+            ),
+            (
+                "报销要贴的发票\n- [ ] 打车（12/01）\n- [ ] 午餐（12/02）\n月底前交财务，过期不候",
+                Some("pink"),
+                0,
+                72 * 3_600_000,
+            ),
+        ];
+
+        let tx = self.conn.unchecked_transaction()?;
+        for (content, color, pinned, ago) in seeds {
+            let ts = now - ago;
+            tx.execute(
+                "INSERT INTO notes(id, content, color, pinned, remind_state, created_at, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, 'none', ?5, ?5)",
+                params![new_id(), content, color, pinned, ts],
+            )?;
+        }
+        tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('seeded', '1')", [])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    // ---------- 备份与导出 ----------
+
+    /// 用 VACUUM INTO 生成一致快照。这是唯一安全的备份方式：
+    /// WAL 模式下直接拷 notes.db 会丢掉最近未合并的写入。
+    pub fn vacuum_into(&self, dest: &Path) -> AppResult<()> {
+        if dest.exists() {
+            fs::remove_file(dest)?;
+        }
+        // VACUUM INTO 的目标路径若含单引号需转义；这里统一用参数化不支持 DDL，
+        // 采用字符串转义（路径由系统生成，不含用户任意输入）。
+        let p = dest.display().to_string().replace('\'', "''");
+        self.conn.execute_batch(&format!("VACUUM INTO '{p}'"))?;
+        Ok(())
+    }
+
+    /// 对任意 db 文件做完整性检查。
+    pub fn integrity_check(path: &Path) -> AppResult<bool> {
+        let c = Connection::open(path)?;
+        let r: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        Ok(r.eq_ignore_ascii_case("ok"))
+    }
+
+    /// 合并 WAL 到主库，之后 notes.db 可被安全复制。
+    pub fn checkpoint(&self) -> AppResult<()> {
+        self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        Ok(())
+    }
+
+    /// 从 .nbbackup 恢复。
+    ///
+    /// 安全顺序（任何一步失败都不能损坏现有数据）：
+    /// 1. 解包到临时目录，校验 manifest 与 integrity_check
+    /// 2. 把当前库 VACUUM 成一份 auto 备份放在同目录
+    /// 3. 合并 WAL、关闭连接，替换 notes.db
+    /// 4. 重新打开并跑一次 migrate（低版本备份自动升级）
+    ///
+    /// 之所以必须关连接：Windows 上被占用的文件无法替换，
+    /// 而 SQLite 连接持有 notes.db 句柄，不关就 rename 不了。
+    pub fn restore_backup(&mut self, src: &Path) -> AppResult<RestoreResult> {
+        let tmp_dir = std::env::temp_dir().join(format!("notesbook-rs-{}", new_id()));
+        fs::create_dir_all(&tmp_dir)?;
+
+        let cleanup = |dir: &Path| {
+            let _ = fs::remove_dir_all(dir);
+        };
+
+        // ---- 1. 解包 ----
+        let unpacked = (|| -> AppResult<(PathBuf, serde_json::Value)> {
+            let file = fs::File::open(src)?;
+            let mut zipr = zip::ZipArchive::new(file)?;
+            zipr.extract(&tmp_dir)?;
+            drop(zipr);
+
+            let manifest_path = tmp_dir.join("manifest.json");
+            if !manifest_path.exists() {
+                return Err(AppError::Invalid("备份文件缺少 manifest.json".into()));
+            }
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manifest_path)?)?;
+
+            let db_in_zip = tmp_dir.join("notes.db");
+            if !db_in_zip.exists() {
+                return Err(AppError::Invalid("备份文件缺少 notes.db".into()));
+            }
+            Ok((db_in_zip, manifest))
+        })();
+
+        let (incoming, manifest) = match unpacked {
+            Ok(v) => v,
+            Err(e) => {
+                cleanup(&tmp_dir);
+                return Err(e);
+            }
+        };
+
+        // 版本校验：高版本备份在旧应用上恢复会导致 schema 不认识
+        let schema = manifest
+            .get("schemaVersion")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1);
+        if schema > SCHEMA_VERSION {
+            cleanup(&tmp_dir);
+            return Err(AppError::Invalid(format!(
+                "备份由更新版本的应用创建（schema {schema} > {SCHEMA_VERSION}），请先升级应用"
+            )));
+        }
+
+        // ---- 2. 校验备份本体 ----
+        if !Self::integrity_check(&incoming)? {
+            cleanup(&tmp_dir);
+            return Err(AppError::Invalid("备份文件损坏，完整性校验未通过".into()));
+        }
+
+        let incoming_count: i64 = {
+            let c = Connection::open(&incoming)?;
+            c.query_row("SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL", [], |r| {
+                r.get(0)
+            })?
+        };
+
+        // ---- 3. 先给当前数据留一份自动备份 ----
+        let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+        let auto = self
+            .data_dir
+            .join(format!("notes-auto-{stamp}.nbbackup"));
+        self.backup(&auto)?;
+
+        // ---- 4. 关连接，替换文件 ----
+        self.checkpoint()?;
+
+        // 用 SQLite 自己的备份接口把 incoming 写回当前库，
+        // 比直接 copy 文件更安全（不依赖文件句柄是否可替换）。
+        let result = (|| -> AppResult<()> {
+            let from = Connection::open(&incoming)?;
+            let backup_api = rusqlite::backup::Backup::new(&from, &mut self.conn)?;
+            backup_api.run_to_completion(5, std::time::Duration::from_millis(50), None)?;
+            drop(backup_api);
+            Ok(())
+        })();
+
+        cleanup(&tmp_dir);
+
+        match result {
+            Ok(()) => {
+                // 低版本备份补齐新表/索引
+                self.migrate()?;
+                let info = self.app_info()?;
+                Ok(RestoreResult {
+                    note_count: info.note_count,
+                    auto_backup: auto.display().to_string(),
+                    source_count: incoming_count,
+                })
+            }
+            Err(e) => Err(AppError::Db(format!(
+                "恢复失败，原数据未改动（已留备份 {}）：{e}",
+                auto.display()
+            ))),
+        }
+    }
+
+    /// 生成 .nbbackup（zip：notes.db + manifest.json）。
+    pub fn backup(&self, dest: &Path) -> AppResult<BackupResult> {
+        let tmp_dir = std::env::temp_dir().join(format!("notesbook-bk-{}", new_id()));
+        fs::create_dir_all(&tmp_dir)?;
+        let snap = tmp_dir.join("notes.db");
+
+        self.vacuum_into(&snap)?;
+
+        let integrity_ok = Self::integrity_check(&snap)?;
+        let info = self.app_info()?;
+
+        let manifest = serde_json::json!({
+            "app": "notesbook",
+            "appVersion": env!("CARGO_PKG_VERSION"),
+            "schemaVersion": SCHEMA_VERSION,
+            "createdAt": Utc::now().timestamp_millis(),
+            "noteCount": info.note_count,
+            "trashCount": info.trash_count,
+            "integrity": if integrity_ok { "ok" } else { "failed" },
+        });
+        let manifest_path = tmp_dir.join("manifest.json");
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+
+        if dest.exists() {
+            fs::remove_file(dest)?;
+        }
+        let file = fs::File::create(dest)?;
+        let mut zipw = zip::ZipWriter::new(file);
+        let opts: zip::write::FileOptions<'_, ()> =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        zipw.start_file("notes.db", opts)?;
+        {
+            use std::io::Write;
+            let bytes = fs::read(&snap)?;
+            zipw.write_all(&bytes)?;
+        }
+        zipw.start_file("manifest.json", opts)?;
+        {
+            use std::io::Write;
+            zipw.write_all(&fs::read(&manifest_path)?)?;
+        }
+        zipw.finish()?;
+
+        let size = fs::metadata(dest)?.len();
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        Ok(BackupResult {
+            path: dest.display().to_string(),
+            note_count: info.note_count,
+            size_bytes: size,
+            integrity_ok,
+        })
+    }
+
+    /// 导出全部便笺到指定目录，一条一个 .md 文件。
+    ///
+    /// 之前这里错误地把目录当文件 `fs::write`，必然失败；改成逐条落文件。
+    /// 文件名带日期前缀，避免同名覆盖，也便于按时间排序浏览。
+    pub fn export_all_markdown(&self, dir: &Path) -> AppResult<usize> {
+        fs::create_dir_all(dir)?;
+        let notes = self.list("", None, false)?;
+        let mut written = 0usize;
+
+        for n in &notes {
+            let Some(full) = self.get(&n.id)? else { continue };
+
+            let stamp = chrono::DateTime::from_timestamp_millis(n.updated_at)
+                .map(|d| d.format("%Y%m%d-%H%M").to_string())
+                .unwrap_or_else(|| "00000000-0000".into());
+            let base = if n.title.trim().is_empty() {
+                "未命名".to_string()
+            } else {
+                n.title.clone()
+            };
+            let name = format!("{}-{}.md", stamp, Self::safe_file_name(&base));
+            let path = dir.join(name);
+
+            let mut body = String::new();
+            body.push_str(&format!("# {}\n\n", base));
+            body.push_str(&format!(
+                "- 更新时间：{}\n",
+                chrono::DateTime::from_timestamp_millis(n.updated_at)
+                    .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_default()
+            ));
+            if let Some(c) = &n.color {
+                body.push_str(&format!("- 标签颜色：{c}\n"));
+            }
+            if n.pinned {
+                body.push_str("- 已置顶\n");
+            }
+            body.push_str(&format!("\n---\n\n{}\n", full.content));
+
+            fs::write(path, body)?;
+            written += 1;
+        }
+
+        Ok(written)
+    }
+
+    /// Windows 文件名清洗：去掉非法字符并限长。
+    fn safe_file_name(s: &str) -> String {
+        let cleaned: String = s
+            .chars()
+            .map(|c| match c {
+                '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\n' | '\r' | '\t' => '_',
+                c => c,
+            })
+            .collect();
+        let trimmed = cleaned.trim().trim_matches('.').to_string();
+        if trimmed.is_empty() {
+            "未命名".into()
+        } else {
+            trimmed.chars().take(60).collect()
+        }
+    }
+}
+
+/// 转义 LIKE 通配符，避免用户搜 `%` 时命中全部。
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// 生成短 id：时间戳 + 随机后缀，可读性优于 UUID 且足够唯一。
+fn new_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("n{:x}{:04x}", ns, rand_u16())
+}
+
+fn rand_u16() -> u16 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = RandomState::new().build_hasher();
+    h.write_u8(42);
+    (h.finish() & 0xffff) as u16
+}
+
+pub fn data_dir() -> AppResult<PathBuf> {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|_| std::env::var("APPDATA").map(PathBuf::from))
+        .map_err(|_| AppError::Io("无法定位 LOCALAPPDATA 目录".into()))?;
+    Ok(base.join("NotesBook"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_db() -> Db {
+        let p = std::env::temp_dir().join(format!("nb-test-{}.db", new_id()));
+        Db::open(&p).unwrap()
+    }
+
+    #[test]
+    fn create_and_list() {
+        let mut db = tmp_db();
+        db.create("第一条便笺", None).unwrap();
+        let list = db.list("", None, false).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "第一条便笺");
+    }
+
+    #[test]
+    fn empty_content_not_saved() {
+        let db = tmp_db();
+        assert!(db.create("   ", None).is_err());
+    }
+
+    #[test]
+    fn save_keeps_versions() {
+        let mut db = tmp_db();
+        let n = db.create("v1", None).unwrap();
+        for i in 2..=7 {
+            db.save(&n.id, &format!("v{i}")).unwrap();
+        }
+        let vs = db.versions(&n.id).unwrap();
+        assert_eq!(vs.len(), MAX_VERSIONS as usize);
+    }
+
+    #[test]
+    fn trash_and_restore() {
+        let mut db = tmp_db();
+        let n = db.create("要删的", None).unwrap();
+        db.trash(&n.id).unwrap();
+        assert_eq!(db.list("", None, false).unwrap().len(), 0);
+        assert_eq!(db.list("", None, true).unwrap().len(), 1);
+        db.restore(&n.id).unwrap();
+        assert_eq!(db.list("", None, false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn purge_removes_versions() {
+        let mut db = tmp_db();
+        let n = db.create("v1", None).unwrap();
+        db.save(&n.id, "v2").unwrap();
+        db.purge(&n.id).unwrap();
+        assert!(db.versions(&n.id).unwrap().is_empty());
+        assert!(db.get(&n.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn search_hits_body_not_only_title() {
+        let mut db = tmp_db();
+        db.create("标题在这里\n正文提到金桥路 825 号", None).unwrap();
+        let hit = db.list("金桥", None, false).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert!(hit[0].snippet.as_ref().unwrap().contains("金桥"));
+    }
+
+    #[test]
+    fn search_is_case_insensitive() {
+        let mut db = tmp_db();
+        db.create("ABC 测试", None).unwrap();
+        assert_eq!(db.list("abc", None, false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pinned_sorts_first() {
+        let mut db = tmp_db();
+        let a = db.create("A", None).unwrap();
+        db.create("B", None).unwrap();
+        db.toggle_pin(&a.id).unwrap();
+        let list = db.list("", None, false).unwrap();
+        assert_eq!(list[0].title, "A");
+    }
+
+    #[test]
+    fn vacuum_backup_is_consistent_and_integrity_ok() {
+        let mut db = tmp_db();
+        db.create("备份前写入的一条", None).unwrap();
+        let dest = std::env::temp_dir().join(format!("nb-test-{}.nbbackup", new_id()));
+        let r = db.backup(&dest).unwrap();
+        assert!(r.integrity_ok);
+        assert_eq!(r.note_count, 1);
+        assert!(dest.exists());
+        let _ = fs::remove_file(dest);
+    }
+
+    #[test]
+    fn wal_content_included_in_backup() {
+        // 刚保存就备份，WAL 里还有未合并的写入；备份必须包含它
+        let mut db = tmp_db();
+        let n = db.create("初始", None).unwrap();
+        db.save(&n.id, "刚刚保存的最新内容 XYZ").unwrap();
+        let dest = std::env::temp_dir().join(format!("nb-test-{}.nbbackup", new_id()));
+        db.backup(&dest).unwrap();
+
+        // 解出 zip 里的 notes.db 校验内容
+        let f = fs::File::open(&dest).unwrap();
+        let mut z = zip::ZipArchive::new(f).unwrap();
+        let mut entry = z.by_name("notes.db").unwrap();
+        let out = std::env::temp_dir().join(format!("nb-restore-{}.db", new_id()));
+        let mut w = fs::File::create(&out).unwrap();
+        std::io::copy(&mut entry, &mut w).unwrap();
+        drop(w);
+
+        let db2 = Db::open(&out).unwrap();
+        let got = db2.get(&n.id).unwrap().unwrap();
+        assert!(got.content.contains("XYZ"), "备份丢失了最近写入：{}", got.content);
+        let _ = fs::remove_file(dest);
+        let _ = fs::remove_file(out);
+    }
+
+    #[test]
+    fn settings_fallback_on_bad_json() {
+        let db = tmp_db();
+        db.conn
+            .execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES('app', 'not json')",
+                [],
+            )
+            .unwrap();
+        let s = db.settings();
+        assert_eq!(s.theme, "system");
+    }
+}

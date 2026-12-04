@@ -1,0 +1,443 @@
+/**
+ * 端到端验收（CDP + Node 内置 WebSocket）。
+ *
+ * 打开 WebView2 的远程调试端口，用 Chrome DevTools Protocol 直接驱动
+ * 真实浏览器内核。不依赖窗口是否在最前，截图走 Page.captureScreenshot。
+ */
+
+import { spawn, execSync } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+import http from 'node:http'
+import { fileURLToPath } from 'node:url'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const ROOT = path.resolve(__dirname, '..')
+const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
+const DATA = path.join(process.env.LOCALAPPDATA || '', 'NotesBook')
+const DB = path.join(DATA, 'notes.db')
+const OUT = path.join(ROOT, '.shots', 'e2e')
+fs.mkdirSync(OUT, { recursive: true })
+
+const results = []
+let mid = 0
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+function log(ok, name, detail) {
+  results.push({ ok, name, detail })
+  console.log(`[${ok ? 'PASS' : 'FAIL'}] ${name}${detail ? '  -> ' + detail : ''}`)
+}
+
+function getJSON(url) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, { timeout: 3000 }, (res) => {
+      let s = ''
+      res.on('data', (d) => (s += d))
+      res.on('end', () => {
+        try {
+          resolve(JSON.parse(s))
+        } catch (e) {
+          reject(e)
+        }
+      })
+    })
+    req.on('error', reject)
+    req.on('timeout', () => req.destroy(new Error('timeout')))
+  })
+}
+
+class CDP {
+  constructor(ws) {
+    this.ws = ws
+    this.pending = new Map()
+    this.buffer = []
+    ws.addEventListener('message', (ev) => {
+      const m = JSON.parse(ev.data)
+      if (m.id && this.pending.has(m.id)) {
+        const { resolve, reject } = this.pending.get(m.id)
+        this.pending.delete(m.id)
+        if (m.error) reject(new Error(JSON.stringify(m.error)))
+        else resolve(m.result || {})
+      }
+    })
+  }
+
+  static async connect(url) {
+    const ws = new WebSocket(url)
+    await new Promise((res, rej) => {
+      ws.addEventListener('open', res, { once: true })
+      ws.addEventListener('error', rej, { once: true })
+    })
+    return new CDP(ws)
+  }
+
+  send(method, params = {}) {
+    const id = ++mid
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject })
+      this.ws.send(JSON.stringify({ id, method, params }))
+      setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id)
+          reject(new Error('timeout: ' + method))
+        }
+      }, 25000)
+    })
+  }
+
+  async eval(expr) {
+    const r = await this.send('Runtime.evaluate', {
+      expression: expr,
+      returnByValue: true,
+      awaitPromise: true,
+      userGesture: true,
+    })
+    if (r.exceptionDetails) {
+      throw new Error((r.exceptionDetails.text || '') + ' ' + JSON.stringify(r.result || {}).slice(0, 200))
+    }
+    return r.result ? r.result.value : undefined
+  }
+
+  async clickExpr(expr) {
+    const ok = await this.eval(expr)
+    await sleep(350)
+    return ok
+  }
+
+  async typeText(text) {
+    for (const ch of text) {
+      await this.send('Input.insertText', { text: ch })
+      await sleep(15)
+    }
+    await sleep(400)
+  }
+
+  async press(key, code, vk, modifiers = 0) {
+    const base = { key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers }
+    await this.send('Input.dispatchKeyEvent', { type: 'keyDown', ...base })
+    await sleep(30)
+    await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base })
+    await sleep(320)
+  }
+
+  async shot(name) {
+    const r = await this.send('Page.captureScreenshot', { format: 'png' })
+    const p = path.join(OUT, name + '.png')
+    fs.writeFileSync(p, Buffer.from(r.data, 'base64'))
+    return p
+  }
+
+  close() {
+    try {
+      this.ws.close()
+    } catch {}
+  }
+}
+
+/* sqlite3 无 node 绑定，用独立 python 脚本代查（避免 -c 里的换行转义问题） */
+const DBQ = path.join(__dirname, 'dbq.py')
+function dbQuery(sql) {
+  try {
+    const out = execSync(`python "${DBQ}" ${JSON.stringify(sql)}`, {
+      encoding: 'utf8',
+      timeout: 15000,
+    })
+    return JSON.parse(out.trim())
+  } catch (e) {
+    return { error: String(e).slice(0, 150) }
+  }
+}
+
+async function main() {
+  try {
+    execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
+  } catch {}
+  await sleep(1200)
+  if (fs.existsSync(DATA)) fs.rmSync(DATA, { recursive: true, force: true })
+
+  const proc = spawn(EXE, [], {
+    env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9222' },
+    stdio: 'ignore',
+    detached: false,
+  })
+
+  let wsUrl = null
+  for (let i = 0; i < 45; i++) {
+    await sleep(600)
+    try {
+      const list = await getJSON('http://127.0.0.1:9222/json')
+      const page = list.find((t) => t.type === 'page')
+      if (page && page.webSocketDebuggerUrl) {
+        wsUrl = page.webSocketDebuggerUrl
+        break
+      }
+    } catch {}
+  }
+  if (!wsUrl) {
+    log(false, 'CDP 连接')
+    return finish(1)
+  }
+  log(true, 'CDP 连接成功')
+
+  const cdp = await CDP.connect(wsUrl)
+  await cdp.send('Runtime.enable')
+  await cdp.send('Page.enable')
+  await sleep(1600)
+
+  /* ---------- 1. 首屏 ---------- */
+  const n0 = await cdp.eval("document.querySelectorAll('.list > button').length")
+  log(n0 === 6, '首屏渲染 6 条示例便笺', `实际 ${n0}`)
+
+  const title0 = await cdp.eval("document.querySelector('.item-title')?.textContent || ''")
+  log(!!title0, '首条便笺有标题', title0)
+
+  log(await cdp.eval("!!document.querySelector('#edBody')"), '编辑区已挂载')
+
+  const body0 = await cdp.eval("document.querySelector('#edBody')?.value?.slice(0,20) || ''")
+  log(!!body0, '首条正文自动载入编辑区', JSON.stringify(body0))
+
+  await cdp.shot('01-首屏')
+
+  /* ---------- 2. 待办条 ---------- */
+  await cdp.clickExpr(`(() => {
+    const b=[...document.querySelectorAll('.list > button')].find(x=>(x.textContent||'').includes('PPT'));
+    if(!b) return false; b.click(); return true;
+  })()`)
+  await sleep(900)
+
+  const todoRows = await cdp.eval("document.querySelectorAll('.todo-row').length")
+  log(todoRows === 3, '待办底部条解析出 3 项', `实际 ${todoRows}`)
+
+  const doneBefore = await cdp.eval("document.querySelectorAll('.todo-box.done').length")
+  await cdp.eval("document.querySelectorAll('.todo-box')[0]?.click()")
+  await sleep(1200)
+  const doneAfter = await cdp.eval("document.querySelectorAll('.todo-box.done').length")
+  log(doneBefore !== doneAfter, '勾选待办改变状态', `${doneBefore} -> ${doneAfter}`)
+  await cdp.shot('02-待办便笺')
+
+  /* ---------- 3. 自动保存 ---------- */
+  await cdp.clickExpr(`(() => {
+    const b=[...document.querySelectorAll('.list > button')].find(x=>(x.textContent||'').includes('会议纪要'));
+    if(!b) return false; b.click(); return true;
+  })()`)
+  await sleep(900)
+
+  await cdp.eval("document.querySelector('#edBody').focus()")
+  await cdp.eval(
+    "(()=>{const el=document.querySelector('#edBody');el.setSelectionRange(el.value.length,el.value.length);})()",
+  )
+  await cdp.typeText(' E2E自动保存')
+  await sleep(1900)
+
+  const saved = dbQuery("SELECT COUNT(*) FROM notes WHERE content LIKE '%E2E自动保存%'")
+  log(Array.isArray(saved) && saved[0] === 1, '自动保存已写入 SQLite', JSON.stringify(saved))
+
+  const saveHint = await cdp.eval("document.querySelector('.save-state')?.textContent?.trim() || ''")
+  log(/已保存|保存/.test(saveHint), '保存状态提示可见', saveHint)
+  await cdp.shot('03-自动保存后')
+
+  /* ---------- 3.5 切换便笺不串稿 ----------
+   * 回归用例。曾经的 bug：待落盘内容只存字符串、不存所属 id，
+   * 切换便笺后 idRef 已指向新便笺，600ms 防抖到点时把 A 的字写进了 B。
+   * 这里刻意在防抖窗口内切走，逼出这条路径。 */
+  await cdp.clickExpr(`(() => {
+    const b=[...document.querySelectorAll('.list > button')].find(x=>(x.textContent||'').includes('会议纪要'));
+    if(!b) return false; b.click(); return true;
+  })()`)
+  await sleep(900)
+
+  const RACE = 'RC' + String(Date.now()).slice(-5)
+  await cdp.eval(`(()=>{
+    const el=document.querySelector('#edBody');
+    el.focus();
+    const setter=Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype,'value').set;
+    setter.call(el, el.value + '\\n${RACE}');
+    el.dispatchEvent(new Event('input',{bubbles:true}));
+    // 不留任何间隔，立刻切到另一条（仍在 600ms 防抖窗口内）
+    const b=[...document.querySelectorAll('.list > button')].find(x=>(x.textContent||'').includes('客户地址'));
+    if(b) b.click();
+    return true;
+  })()`)
+  await sleep(2800)
+
+  const raceA = dbQuery(
+    `SELECT COUNT(*) FROM notes WHERE content LIKE '%会议纪要%' AND content LIKE '%${RACE}%'`,
+  )
+  log(Array.isArray(raceA) && raceA[0] === 1, '切走时上一条内容写回自己', JSON.stringify(raceA))
+
+  const raceB = dbQuery(
+    `SELECT COUNT(*) FROM notes WHERE content LIKE '%客户地址%' AND content LIKE '%${RACE}%'`,
+  )
+  log(Array.isArray(raceB) && raceB[0] === 0, '新便笺没有被写入上一条的文字', JSON.stringify(raceB))
+
+  const edNow = await cdp.eval("document.querySelector('#edBody')?.value || ''")
+  log(
+    edNow.includes('金桥') && !edNow.includes(RACE),
+    '切换后编辑区显示的是新便笺自己的内容',
+    JSON.stringify(edNow.slice(0, 14)),
+  )
+
+  /* ---------- 4. 搜索正文 ---------- */
+  await cdp.eval("(()=>{const el=document.querySelector('.search-wrap input');el.focus();el.select();})()")
+  await cdp.typeText('金桥')
+  await sleep(1000)
+  const hit = await cdp.eval("document.querySelectorAll('.list > button').length")
+  log(hit === 1, '搜索「金桥」（仅正文含此词）命中 1 条', `实际 ${hit}`)
+
+  const marks = await cdp.eval("document.querySelectorAll('.list mark').length")
+  log(marks >= 1, '命中关键词高亮', `mark=${marks}`)
+  await cdp.shot('04-搜索')
+
+  // 编辑区必须跟随搜索结果，否则用户会以为「搜到的和正文对不上」
+  const edFollow = await cdp.eval("(document.querySelector('#edBody')?.value||'').includes('金桥')")
+  log(edFollow, '编辑区自动切到搜索命中的便笺')
+
+  await cdp.eval(`(()=>{
+    const el=document.querySelector('.search-wrap input');
+    const setter=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set;
+    setter.call(el,''); el.dispatchEvent(new Event('input',{bubbles:true}));
+  })()`)
+  await sleep(900)
+  const back = await cdp.eval("document.querySelectorAll('.list > button').length")
+  log(back >= 6, '清空搜索后列表恢复', `${back} 条`)
+
+  /* ---------- 5. Ctrl K 浮层 ---------- */
+  await cdp.press('k', 'KeyK', 0x4b, 2)
+  await sleep(700)
+  const overlay = await cdp.eval("!!document.querySelector('.overlay .capture')")
+  log(overlay, 'Ctrl+K 唤起快速记录浮层')
+  await cdp.shot('05-浮层')
+
+  if (overlay) {
+    await cdp.eval("document.querySelector('.capture textarea').focus()")
+    await cdp.typeText('浮层记的一条 E2E')
+    await cdp.press('Enter', 'Enter', 0x0d)
+    await sleep(1300)
+    log(await cdp.eval("!document.querySelector('.overlay')"), 'Enter 后浮层关闭')
+    const row = dbQuery("SELECT COUNT(*) FROM notes WHERE content LIKE '%浮层记的一条 E2E%'")
+    log(Array.isArray(row) && row[0] === 1, '浮层内容已落库', JSON.stringify(row))
+    await cdp.shot('06-浮层保存后')
+  }
+
+  /* ---------- 6. 空内容不产生便笺 ---------- */
+  const before6 = await cdp.eval("document.querySelectorAll('.list > button').length")
+  await cdp.press('k', 'KeyK', 0x4b, 2)
+  await sleep(600)
+  await cdp.press('Enter', 'Enter', 0x0d)
+  await sleep(1000)
+  const after6 = await cdp.eval("document.querySelectorAll('.list > button').length")
+  log(before6 === after6, '空内容 Enter 不新增便笺', `${before6} -> ${after6}`)
+
+  /* ---------- 7. 设置 + 主题 ---------- */
+  await cdp.eval("document.querySelector('.side-actions .icon-btn:last-child')?.click()")
+  await sleep(900)
+  const drawer = await cdp.eval("!!document.querySelector('.drawer')")
+  log(drawer, '设置抽屉打开')
+  await cdp.shot('07-设置')
+
+  if (drawer) {
+    const toLight = await cdp.eval(`(()=>{
+      const b=[...document.querySelectorAll('.seg button')].find(x=>x.textContent.trim()==='浅色');
+      if(!b) return false; b.click(); return true;
+    })()`)
+    await sleep(1000)
+    const theme = await cdp.eval("document.documentElement.dataset.theme")
+    log(toLight && theme === 'light', '切换到浅色主题', `theme=${theme}`)
+    await cdp.shot('08-浅色主题')
+
+    await cdp.eval(`(()=>{
+      const b=[...document.querySelectorAll('.seg button')].find(x=>x.textContent.trim()==='深色');
+      if(b) b.click();
+    })()`)
+    await sleep(700)
+    await cdp.press('Escape', 'Escape', 0x1b)
+    await sleep(600)
+  }
+
+  /* ---------- 8. 颜色标签 ---------- */
+  await cdp.eval("document.querySelectorAll('.list > button')[0]?.click()")
+  await sleep(800)
+  await cdp.eval("document.querySelectorAll('.ed-dot')[2]?.click()")
+  await sleep(1100)
+  const dotColor = await cdp.eval(`(()=>{
+    const a=document.querySelector('.item.active .dot');
+    return a?getComputedStyle(a).backgroundColor:'';
+  })()`)
+  log(/rgb\(/.test(dotColor || ''), '设置颜色标签后列表出现色点', dotColor)
+
+  /* ---------- 9. 置顶 ---------- */
+  await cdp.eval("document.querySelectorAll('.ed-tools .icon-btn')[0]?.click()")
+  await sleep(1100)
+  const pinnedFirst = await cdp.eval(`(()=>{
+    const f=document.querySelector('.list > button');
+    return !!f && f.classList.contains('active');
+  })()`)
+  log(pinnedFirst, '置顶后条目上浮到列表最前')
+
+  /* ---------- 10. 删除 + 撤销 ---------- */
+  const cnt0 = await cdp.eval("document.querySelectorAll('.list > button').length")
+  await cdp.eval("document.querySelectorAll('.ed-tools .icon-btn')[3]?.click()")
+  await sleep(800)
+  const hasConfirm = await cdp.eval("!!document.querySelector('.confirm')")
+  log(hasConfirm, '删除弹二次确认')
+
+  if (hasConfirm) {
+    await cdp.eval("[...document.querySelectorAll('.confirm .cf button')].pop()?.click()")
+    await sleep(1400)
+    const cnt1 = await cdp.eval("document.querySelectorAll('.list > button').length")
+    log(cnt1 === cnt0 - 1, '删除后列表少一条', `${cnt0} -> ${cnt1}`)
+
+    const undoBar = await cdp.eval("!!document.querySelector('.undo-bar')")
+    log(undoBar, '出现撤销条')
+    await cdp.shot('09-删除后')
+
+    if (undoBar) {
+      await cdp.eval("document.querySelector('.undo-bar button')?.click()")
+      await sleep(1400)
+      const cnt2 = await cdp.eval("document.querySelectorAll('.list > button').length")
+      log(cnt2 === cnt0, '撤销后条数恢复', `${cnt1} -> ${cnt2}`)
+    }
+  }
+
+  /* ---------- 11. 回收站 ---------- */
+  await cdp.eval(
+    "[...document.querySelectorAll('.foot-btn')].find(b=>b.textContent.includes('回收站'))?.click()",
+  )
+  await sleep(1000)
+  log(await cdp.eval("!!document.querySelector('.drawer')"), '回收站抽屉打开')
+  await cdp.shot('10-回收站')
+  await cdp.press('Escape', 'Escape', 0x1b)
+  await sleep(600)
+
+  /* ---------- 12. 数据一致性 ---------- */
+  const total = dbQuery('SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL')
+  // 6 条示例 + 浮层新增 1 条 = 7。Ctrl+N 建的空便笺应被自动丢弃，故不是 8。
+  log(Array.isArray(total) && total[0] === 7, '便笺总数 = 6 示例 + 1 浮层新增（空草稿已丢弃）', JSON.stringify(total))
+
+  const empty = dbQuery("SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL AND trim(content)=''")
+  log(Array.isArray(empty) && empty[0] === 0, '库存中无空便笺（空草稿被丢弃）', JSON.stringify(empty))
+
+  const integ = dbQuery('PRAGMA integrity_check')
+  log(Array.isArray(integ) && integ[0] === 'ok', '数据库完整性校验通过', JSON.stringify(integ))
+
+  await cdp.shot('11-最终')
+  cdp.close()
+
+  return finish(0)
+}
+
+function finish(code) {
+  try {
+    execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
+  } catch {}
+  console.log('\n===== 汇总 =====')
+  const passed = results.filter((r) => r.ok).length
+  console.log(`${passed}/${results.length} 通过`)
+  for (const r of results) if (!r.ok) console.log(`  FAIL: ${r.name}  ${r.detail || ''}`)
+  process.exit(code === 0 && passed === results.length ? 0 : 1)
+}
+
+main().catch((e) => {
+  console.error('FATAL', e)
+  finish(1)
+})

@@ -1,0 +1,127 @@
+//! 便笺 · Windows 桌面便笺应用
+//!
+//! 分层：commands（对外命令，薄）→ core（业务逻辑）→ 状态管理。
+//! 所有 Windows 系统调用收敛在 core::platform，带 cfg 保护以便移植。
+
+mod commands;
+mod core;
+mod error;
+mod model;
+mod tray;
+
+use std::sync::Mutex;
+
+use tauri::{Manager, WindowEvent};
+
+use crate::core::db::Db;
+
+/// 全局应用状态。数据库连接放在 Mutex 里，
+/// 因为 rusqlite::Connection 不是 Sync，且写操作需要串行化。
+pub struct AppState {
+    pub db: Mutex<Db>,
+}
+
+/// 单实例 + 托盘 + 关窗隐藏 + 窗口尺寸持久化。
+pub fn run() {
+    let mut builder = tauri::Builder::default();
+
+    // 单实例必须最先注册：第二次启动只唤起已有窗口。
+    builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        tray::show_main_window(app);
+    }));
+
+    builder = builder.plugin(tauri_plugin_notification::init());
+    builder = builder.plugin(tauri_plugin_dialog::init());
+
+    builder
+        .setup(|app| {
+            let handle = app.handle().clone();
+
+            // 数据库放在 %LOCALAPPDATA%\NotesBook\notes.db
+            let db = Db::open_default().map_err(|e| {
+                eprintln!("[notes-book] 数据库初始化失败：{e}");
+                Box::<dyn std::error::Error>::from(e)
+            })?;
+
+            let restore = db.load_window_state().ok().flatten();
+            app.manage(AppState { db: Mutex::new(db) });
+
+            // 首次启动的示例数据
+            if let Some(state) = handle.try_state::<AppState>() {
+                if let Ok(db) = state.db.lock() {
+                    let _ = db.seed_if_empty();
+                }
+            }
+
+            tray::setup_tray(&handle)?;
+            tray::restore_window(&handle, restore);
+
+            // 兜底：窗口配置为 visible:false，要等前端调 frontend_ready 才显示。
+            // 若前端加载失败（资源路径错、JS 报错），窗口会永远不出现，用户只看到一个
+            // 后台进程。这里延时强制显示一次，宁可白屏也要让用户看见窗口。
+            {
+                let h = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    if let Some(w) = h.get_webview_window("main") {
+                        if !w.is_visible().unwrap_or(true) {
+                            eprintln!("[notes-book] 前端未上报就绪，强制显示窗口");
+                            let _ = w.show();
+                        }
+                    }
+                });
+            }
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            match event {
+                // 关窗 = 收起到托盘，进程继续常驻。
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+                // 移动/缩放后记住位置与尺寸（客户区口径，见 core::window_state）。
+                // 回调给的是 &Window，持久化函数要 WebviewWindow，按 label 取回即可。
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    let app = window.app_handle();
+                    if let Some(w) = app.get_webview_window(window.label()) {
+                        tray::persist_window_state(app, &w);
+                    }
+                }
+                _ => {}
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::list_notes,
+            commands::get_note,
+            commands::save_note,
+            commands::create_note,
+            commands::delete_note,
+            commands::restore_note,
+            commands::purge_note,
+            commands::empty_trash,
+            commands::set_color,
+            commands::toggle_pin,
+            commands::set_reminder,
+            commands::clear_reminder,
+            commands::due_reminders,
+            commands::mark_reminder_fired,
+            commands::mark_reminder_missed,
+            commands::list_versions,
+            commands::restore_version,
+            commands::list_trash,
+            commands::get_settings,
+            commands::update_settings,
+            commands::export_all,
+            commands::export_note,
+            commands::backup_database,
+            commands::restore_backup,
+            commands::checkpoint_wal,
+            commands::reveal_data_dir,
+            commands::app_info,
+            commands::frontend_ready,
+        ])
+        .run(tauri::generate_context!())
+        .expect("便笺启动失败");
+}

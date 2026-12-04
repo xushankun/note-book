@@ -1,0 +1,27 @@
+# 统一换行符策略
+# 仓库内一律存 LF，检出时由 git 按平台还原，
+# 避免 Windows 本地与 CI 之间产生整文件 diff。
+
+* text=auto eol=lf
+
+# 需要保持原样的二进制资源
+*.png binary
+*.ico  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.zip  binary
+*.exe  binary
+*.msi  binary
+
+# Windows 专属脚本保留 CRLF
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
+
+# 锁文件不做语言统计、合并时按整体处理
+package-lock.json  linguist-generated=true -diff
+src-tauri/Cargo.lock linguist-generated=true -diff

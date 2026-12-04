@@ -1,0 +1,179 @@
+name: Release
+
+# 只在推送 tag 时触发。日常提交、合并到 main 都不会跑这里。
+# 版本口径：tag 形如 v1.2.3，必须与 package.json / tauri.conf.json / Cargo.toml 三处完全一致。
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+# 同一 tag 重复推送不并发，也不打断已开始的构建
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & publish (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 自动生成变更日志需要完整 tag 历史
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri -> target'
+
+      # 项目内的 .cargo/config.toml 指向国内镜像 rsproxy.cn（本地构建需要）。
+      # GitHub 托管机器在海外，走镜像反而绕远，这里临时移除以使用官方 crates.io。
+      - name: 切回官方 crates 源
+        shell: pwsh
+        run: Remove-Item src-tauri/.cargo/config.toml -Force -ErrorAction SilentlyContinue
+
+      # ---------- 质量门：任何一步失败都不会产出 release ----------
+
+      - name: 校验 tag 与三处版本号一致
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ github.ref_name }}'
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "tag '$tag' 不是 vMAJOR.MINOR.PATCH 形式，拒绝发版"
+          }
+          $expected = $Matches[1]
+
+          $pkg   = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tauri = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
+                    Select-Object -First 1).Matches[0].Groups[1].Value
+
+          $rows = @(
+            @{ File = 'package.json';              Ver = $pkg },
+            @{ File = 'src-tauri/tauri.conf.json'; Ver = $tauri },
+            @{ File = 'src-tauri/Cargo.toml';      Ver = $cargo }
+          )
+          foreach ($r in $rows) {
+            Write-Output ('{0,-34} {1}' -f $r.File, $r.Ver)
+            if ($r.Ver -ne $expected) {
+              throw "$($r.File) 版本是 $($r.Ver)，与 tag v$expected 不一致，发版前先统一版本号"
+            }
+          }
+          'version=' + $expected | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "版本一致：$expected"
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 类型检查与单元测试
+        run: npm run check
+
+      - name: 前端构建
+        run: npm run build
+
+      - name: Rust 静态检查
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+
+      # ---------- 组装 Release 说明 ----------
+
+      - name: 生成 Release 说明文件
+        id: notes
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $src = "docs/release-notes/$tag.md"
+
+          if (Test-Path $src) {
+            Write-Output "使用手写发布说明：$src"
+            $body = Get-Content $src -Raw -Encoding utf8
+          }
+          else {
+            Write-Output "未找到 $src，按提交记录自动生成"
+            $prev = git describe --tags --abbrev=0 "$tag^" 2>$null
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($prev)) {
+              $scope = '首个版本。'
+              $range = $tag
+            }
+            else {
+              $scope = "自 $prev 以来的变更："
+              $range = "$prev..$tag"
+            }
+            $log = git log --no-merges --pretty=format:'- %s (%h)' $range
+            if ([string]::IsNullOrWhiteSpace($log)) {
+              $log = '- 详细变更请查看提交记录'
+            }
+            $body = @(
+              $scope
+              ''
+              '```'
+              $log
+              '```'
+              ''
+              '### 安装'
+              ''
+              '1. 下载下方的安装包 `便笺_*_x64-setup.exe`'
+              '2. 运行安装：当前用户级，不需要管理员权限'
+              '3. 应用未签名，首次运行会被 SmartScreen 拦截，点「更多信息 → 仍要运行」'
+              ''
+              '### 数据位置'
+              ''
+              '`%LOCALAPPDATA%\NotesBook\notes.db`（WAL 模式，请不要直接复制该文件）'
+            ) -join "`n"
+          }
+
+          # 用 .NET 写 UTF-8 无 BOM：PowerShell 7 的 -Encoding utf8 无 BOM，
+          # 但为兼容 runner 上可能存在的 5.1 行为，这里显式指定，避免 gh 把 BOM 当正文。
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText(
+            (Join-Path $PWD 'release-notes.md'),
+            $body,
+            $utf8NoBom
+          )
+          Write-Output ("说明长度：{0} 字符" -f $body.Length)
+
+      # ---------- 打包并发布 ----------
+
+      - name: 构建安装包并创建 Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: '便笺 v${{ steps.version.outputs.version }}'
+          releaseBody: '安装包见下方 Assets。完整说明见仓库 docs/release-notes/。'
+          releaseDraft: false
+          prerelease: false
+          args: --bundles nsis
+
+      - name: 写入完整 Release 说明
+        # Release 正文以仓库内的 Markdown 为准，保证线上文案与版本库逐字一致。
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit '${{ github.ref_name }}' --notes-file release-notes.md
+
+      - name: 汇总产物
+        shell: pwsh
+        run: |
+          Write-Output '=== 构建产物 ==='
+          Get-ChildItem src-tauri/target/release/bundle/nsis -Filter *.exe -ErrorAction SilentlyContinue |
+            ForEach-Object { '{0}  {1:N2} MB' -f $_.Name, ($_.Length / 1MB) }
+          Get-ChildItem src-tauri/target/release -Filter *.exe -ErrorAction SilentlyContinue |
+            ForEach-Object { '{0}  {1:N2} MB' -f $_.Name, ($_.Length / 1MB) }
