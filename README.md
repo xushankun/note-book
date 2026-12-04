@@ -38,13 +38,18 @@ Tauri v2 + React 19 + SQLite，全部数据留在本机 —— 不联网、不�
 
 ## 安装
 
-到 [Releases](https://github.com/xushankun/note-book/releases) 下载最新的 `便笺_X.Y.Z_x64-setup.exe`，双击安装。
+到 [Releases](https://github.com/xushankun/note-book/releases) 下载最新的 `note-book_X.Y.Z_x64-setup.exe`，双击安装。
 
 - 当前用户级安装，**不需要管理员权限**
 - 安装位置 `%LOCALAPPDATA%\便笺\`
 - 应用未签名，首次运行 Windows SmartScreen 会拦一下，点「更多信息 → 仍要运行」
 
 要求：Windows 10 1809+ / Windows 11，x64。
+
+> 安装包在本地构建时叫 `便笺_X.Y.Z_x64-setup.exe`，但 GitHub 的 Release 资产名只接受
+> `[A-Za-z0-9._-]`，中文会被静默剥离成 `_X.Y.Z_x64-setup.exe`。CI 因此会把资产重命名为
+> `note-book_*`，两者是同一个文件。`productName` 保持 `便笺` 不变 —— 它是窗口标题和安装路径的一部分，
+> 改它会影响已安装用户的升级识别。
 
 ## 快捷键
 

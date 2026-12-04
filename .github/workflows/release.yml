@@ -169,6 +169,39 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release edit '${{ github.ref_name }}' --notes-file release-notes.md
 
+      - name: 规范资产名为纯 ASCII
+        # GitHub 的 Release 资产名只允许 [A-Za-z0-9._-]，中文会被静默剥离：
+        # 本地产物 `便笺_0.1.0_x64-setup.exe` 上传后变成 `_0.1.0_x64-setup.exe`，
+        # 前面那个下划线就是被吃掉的中文。
+        #
+        # 这里用 PATCH 原地改名，不走「删除 + 重新上传」——后者会丢下载计数，
+        # 且一旦重传失败就变成「有 Release 无附件」。
+        #
+        # 不改 tauri.conf.json 的 productName：它是应用展示名，也是 %LOCALAPPDATA%
+        # 与安装路径的一部分，改动会影响已安装用户的升级识别。
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag  = '${{ github.ref_name }}'
+          $repo = '${{ github.repository }}'
+          $assets = gh release view $tag --json assets | ConvertFrom-Json
+
+          foreach ($a in $assets.assets) {
+            if ($a.name -notmatch '^_') { continue }
+
+            $new = $a.name -replace '^_', 'note-book_'
+            Write-Output "重命名为 ASCII: $($a.name)  ->  $new"
+
+            gh api --method PATCH "repos/$repo/releases/assets/$($a.id)" `
+              -f name="$new" | Out-Null
+          }
+
+          Write-Output ''
+          Write-Output '=== 最终资产 ==='
+          gh release view $tag --json assets --jq '.assets[] | "\(.name)  \(.size) bytes"'
+
       - name: 汇总产物
         shell: pwsh
         run: |
