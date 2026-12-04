@@ -156,7 +156,7 @@ WAL 模式。**不要直接复制 `notes.db`** —— 最近写入可能还在 `
 ## 测试
 
 ```bash
-npm test                     # 前端单元测试（371 条，纯逻辑 + 组件 + hook + App）
+npm test                     # 前端单元测试（415 条，纯逻辑 + 组件 + hook + App）
 npm run test:coverage        # 同上，并检查 lib 层的覆盖率门槛
 cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（37 条）
 node .shots/e2e.mjs          # 端到端（32 条），CDP 驱动真实 WebView2
@@ -173,7 +173,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 前端测试
 
-371 条，分三类：
+415 条，分三类：
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
@@ -182,18 +182,19 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `src/lib/autosave.test.ts` | 21 | 自动保存队列、重试退避、**串稿防护**（id 与内容绑定） |
 | `src/lib/remindQuick.test.ts` | 39 | 快捷时间（今晚 20 点 / 明早 9 点 / 下周同一时间）跨天、月末、年末、闰年 |
 | `src/lib/sublabel.test.ts` | 16 | 列表副行文案与拼接顺序，置顶/已错过不重复 |
-| `src/hooks/useStore.test.ts` | 19 | reducer 状态迁移 |
+| `src/hooks/useStore.test.ts` | 22 | reducer 状态迁移（全部 action） |
+| `src/hooks/useStore.hook.test.tsx` | 26 | **重载丢弃过期响应**、首启失败进 fatal、卸载后不写入、主题/字号/侧栏宽副作用、toast 与撤销条自动关闭 |
 | `src/hooks/useAutosave.test.tsx` | 10 | 防抖时序、**切便笺不串稿**、失败重试与内容保全、迟到响应不回填 |
-| `src/hooks/useReminders.test.tsx` | 11 | 3s 首启延迟、同条提醒去重、30 分钟分档、通知被拒时降级 |
-| `src/components/Sidebar.test.tsx` | 21 | 三种空状态文案、搜索高亮、颜色筛选、统计与徽标 |
-| `src/components/Editor.test.tsx` | 20 | 输入三处同步、**待办勾选回写正文**、保存状态指示 |
+| `src/hooks/useReminders.test.tsx` | 14 | 3s 首启延迟、同条提醒去重、30 分钟分档、**通知模块抛异常时仍降级** |
+| `src/components/Sidebar.test.tsx` | 28 | 三种空状态文案、搜索高亮、颜色筛选、统计与徽标、**拖拽调宽的 200/420 夹紧** |
+| `src/components/Editor.test.tsx` | 19 | 输入三处同步、**待办勾选回写正文**、保存状态指示 |
 | `src/components/TitleBar.test.tsx` | 7 | 关闭是 hide 到托盘而非 close |
 | `src/components/Overlays.test.tsx` | 37 | **Confirm 的 Esc/遮罩/Enter**、Drawer、右键菜单贴边与外部关闭、提醒浮层、Toast、撤销条 |
 | `src/components/TrashDrawer.test.tsx` | 17 | 加载态不显示「空」、**彻底删除与清空都要二次确认**、取消不执行、失败可重试 |
 | `src/components/SettingsDrawer.test.tsx` | 30 | **恢复必二次确认且提示自动备份**、自启失败如实回填、备份校验失败额外警告、WAL 合并后才开目录 |
 | `src/components/CaptureOverlay.test.tsx` | 14 | **中文输入法选词时 Enter 不提交**、Shift+Enter 换行、空内容不产生空便笺、长内容截到 40 字 |
 | `src/components/HistoryDrawer.test.tsx` | 14 | 回滚必确认且写明「当前内容会保留」、回滚的是选中那版而非第一条、失败不关闭 |
-| `src/App.test.tsx` | 38 | 快捷键分发、**Ctrl+Z 在正文框里不抢编辑器撤销**、删除→撤销、搜索后编辑区跟随、托盘事件、关窗前落盘 |
+| `src/App.test.tsx` | 43 | 快捷键分发、**Ctrl+Z 在正文框里不抢编辑器撤销**、删除→撤销、搜索后编辑区跟随、托盘事件、关窗前落盘、右键改色、抽屉回滚后刷新 |
 
 ### 覆盖率怎么说才诚实
 
@@ -201,35 +202,40 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 | 指标 | 数字 |
 |---|---|
-| 语句 / 行 | 91.6%（2001 / 2185 行） |
-| 分支 | 93.4% |
-| 函数 | 87.9% |
+| 语句 / 行 | 98.5%（2153 / 2185 行） |
+| 分支 | 94.1% |
+| 函数 | 93.9% |
 | `src/lib/*` | 100% |
-| `Overlays` / `TitleBar` / `SettingsDrawer` / `TrashDrawer` / `CaptureOverlay` / `HistoryDrawer` | 100% |
+| `Overlays` / `TitleBar` / `SettingsDrawer` / `TrashDrawer` / `CaptureOverlay` / `HistoryDrawer` / `Sidebar` | 100% |
+| `useStore` / `useReminders` | 100% / 100% |
 | `Editor` | 99.0% |
-| `App.tsx` | 87.0% |
-| `Sidebar` | 85.1% |
-| `useAutosave` / `useReminders` | 94.9% / 97.2% |
-| `useStore`（hook 主体） | 41.4% |
+| `App.tsx` | 94.8% |
+| `icons.tsx` | 97.3% |
+| `useAutosave` | 94.9% |
 
 分母是 2185 行 = `src` 下全部可执行代码，**含 `App.tsx` 的 476 行**。
 （不含 `main.tsx` 的三行挂载与 `types.ts` 的纯类型声明 —— 它们算进分母没有信息量。）
 
 **门槛只卡 `src/lib/` 五个文件**（全 100%），从 `vitest.config.ts` 的 glob 阈值生效。其余只统计、不设门槛，理由：
 
-- 组件的真实行为依赖 WebView2 的 IPC、定时器、窗口事件。单测只能验证「回调接到了正确的动作上」，那种「绿」有信息量但不是全部。
-- 剩下的完整保证归 e2e（32 条断言，跑真实内核）+ Rust 命令层测试（37 条）。
+- 98.5% 是**单元测试打出来的**，剩下的 1.5% 是 jsdom 里做不到的东西：
+  真实布局（`getBoundingClientRect` 恒为 0）、pointer capture、
+  以及某些只有在 WebView2 里才会走到的分支。
+- 这些归 e2e（32 条断言，跑真实内核）+ Rust 命令层测试（37 条）保证。
 
-所以不要再写「前端覆盖率 100%」—— 那只是五个纯逻辑文件的数字。要说「lib 层 100%，全 src 91.6%，端到端另算」。
+所以不要再写「前端覆盖率 100%」—— 那只是五个纯逻辑文件的数字。要说「lib 层 100%，全 src 98.5%，端到端另算」。
 
 > **口径这件事踩过三次**：第一次只统计 5 个文件就报「100%」（真实 12.7%）；
 > 第二次把组件加进来报 51.5%；第三次报 84.5% 但 `include` 里**漏了 `App.tsx`**
 > 的 476 行。现在分母 2185 行是真全了，`App.tsx` 也在里面。
 > 每次都是同一个毛病：只挑好算的报。写覆盖率第一件事是核对分母。
 
-> 剩余最大缺口是 `useStore.ts` 的 hook 主体（41.4%）：首启的 boot 流程、
-> 列表重载的过期响应丢弃（`reqSeq`）、主题/字号/侧栏宽的副作用。
-> 其中「过期响应丢弃」是真 bug 高发区，值得下一轮补。
+> **剩余未覆盖的具体位置**（都是有理由的）：
+> `App.tsx` 的右键菜单失败分支与抽屉回调；`Editor.tsx:60-61` 的
+> `setSelectionRange`（jsdom 不模拟选区）；`icons.tsx:127-129` 一个当前没被引用的图标；
+> `useAutosave.ts:55-57` 的并发等待（需要两个真实并发的 `flush`）；
+> `Overlays.tsx:43-46` 的菜单贴边翻转（依赖真实 `getBoundingClientRect`，
+> 在 jsdom 里永远是 0，无法触发）。
 
 ### Rust 测试
 
@@ -298,9 +304,9 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 | 层面 | 结果 | 是否在 CI |
 |---|---|---|
-| 前端单元测试 | 371 / 371 | ✅ |
+| 前端单元测试 | 415 / 415 | ✅ |
 | lib 层覆盖率 | 语句/分支/函数/行 全 100% | ✅ 硬门槛 |
-| 全 src 覆盖率 | 91.6%（含 App.tsx，不设门槛） | ✅ 仅统计 |
+| 全 src 覆盖率 | 98.5%（含 App.tsx，不设门槛） | ✅ 仅统计 |
 | Rust 测试 | 37 / 37 | ✅ |
 | 端到端（debug 版） | 32 / 32 | ✅ |
 | 备份恢复专项 | 14 / 14 | ✅ |

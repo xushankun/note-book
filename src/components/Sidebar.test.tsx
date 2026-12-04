@@ -10,7 +10,7 @@
  *  jsdom 没有真实布局；后者是纯坐标计算，交给 e2e 更合适。
  */
 
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { Sidebar } from './Sidebar'
 import type { Store } from '../hooks/useStore'
@@ -277,5 +277,122 @@ describe('Sidebar 统计', () => {
   it('info 还没加载时不显示条数，而不是显示 undefined', () => {
     const { container } = renderSidebar(fakeStore({ info: null }))
     expect(container.textContent).not.toContain('undefined')
+  })
+})
+
+describe('Sidebar 新建', () => {
+  it('点「新建一条」创建空便笺并切过去', async () => {
+    const createNote = api.createNote as ReturnType<typeof vi.fn>
+    createNote.mockResolvedValue({ id: 'brand-new' })
+    const onSelect = vi.fn()
+    const reload = vi.fn().mockResolvedValue(undefined)
+    const store = fakeStore({ notes: [summary('n1')] }, { reload })
+    render(
+      <Sidebar store={store} onSelect={onSelect} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
+    )
+
+    fireEvent.click(screen.getByTitle('新建一条（Ctrl N）'))
+
+    await waitFor(() => expect(createNote).toHaveBeenCalledWith('', null))
+    await waitFor(() => expect(onSelect).toHaveBeenCalledWith('brand-new'))
+    // 新建后必须刷新列表，否则新便笺不出现在侧栏
+    expect(reload).toHaveBeenCalled()
+  })
+
+  it('新建失败要 toast，不能静默', async () => {
+    const createNote = api.createNote as ReturnType<typeof vi.fn>
+    createNote.mockRejectedValue(new Error('数据库只读'))
+    const toast = vi.fn()
+    const store = fakeStore({ notes: [summary('n1')] }, { toast })
+    render(
+      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
+    )
+
+    fireEvent.click(screen.getByTitle('新建一条（Ctrl N）'))
+    await waitFor(() => expect(toast).toHaveBeenCalled())
+    expect(String((toast as unknown as { mock: { calls: unknown[][] } }).mock.calls[0]?.[0])).toContain('新建失败')
+  })
+})
+
+describe('Sidebar 拖拽调宽', () => {
+  it('拖动时实时改 CSS 变量（不等松手就有反馈）', () => {
+    const store = fakeStore({ notes: [summary('n1')] })
+    const { container } = render(
+      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
+    )
+
+    const resizer = container.querySelector('.resizer')!
+    fireEvent.pointerDown(resizer, { clientX: 258, pointerId: 1 })
+
+    fireEvent.pointerMove(window, { clientX: 320 })
+    expect(document.documentElement.style.getPropertyValue('--sidebar-w')).toBe('320px')
+  })
+
+  it('松手后保存宽度（重启后保持），并写盘', async () => {
+    const setSettings = vi.fn()
+    const store = fakeStore({ notes: [summary('n1')] }, { setSettings })
+    const { container } = render(
+      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
+    )
+
+    const resizer = container.querySelector('.resizer')!
+    fireEvent.pointerDown(resizer, { clientX: 258, pointerId: 1 })
+    fireEvent.pointerMove(window, { clientX: 300 })
+    fireEvent.pointerUp(window, { clientX: 300 })
+
+    expect(setSettings).toHaveBeenCalledWith(expect.objectContaining({ sidebarWidth: 300 }))
+    await waitFor(() => expect(api.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ sidebarWidth: 300 })))
+  })
+
+  it('宽度夹在 200 到 420 之间（拖太窄按钮会挤没，太宽没内容）', () => {
+    const setSettings = vi.fn()
+    const store = fakeStore({ notes: [summary('n1')] }, { setSettings })
+    const { container } = render(
+      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
+    )
+
+    const resizer = container.querySelector('.resizer')!
+
+    // 往左拖 500px：应夹到 200
+    fireEvent.pointerDown(resizer, { clientX: 258, pointerId: 1 })
+    fireEvent.pointerMove(window, { clientX: -242 })
+    fireEvent.pointerUp(window, { clientX: -242 })
+    expect(setSettings).toHaveBeenLastCalledWith(expect.objectContaining({ sidebarWidth: 200 }))
+
+    // 往右拖 1000px：应夹到 420
+    fireEvent.pointerDown(resizer, { clientX: 258, pointerId: 1 })
+    fireEvent.pointerMove(window, { clientX: 1258 })
+    fireEvent.pointerUp(window, { clientX: 1258 })
+    expect(setSettings).toHaveBeenLastCalledWith(expect.objectContaining({ sidebarWidth: 420 }))
+  })
+
+  it('没按下就移动不改宽度（避免鼠标掠过就变宽）', () => {
+    // --sidebar-w 挂在 documentElement 上，会被前面的用例留下值，先清掉
+    document.documentElement.style.removeProperty('--sidebar-w')
+    const store = fakeStore({ notes: [summary('n1')] })
+    render(
+      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
+    )
+
+    fireEvent.pointerMove(window, { clientX: 400 })
+    expect(document.documentElement.style.getPropertyValue('--sidebar-w')).toBe('')
+  })
+
+  it('保存失败不打断界面（宽度已生效，失败只是静默）', async () => {
+    ;(api.updateSettings as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('写不进去'))
+    const store = fakeStore({ notes: [summary('n1')] })
+    const { container } = render(
+      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
+    )
+
+    const resizer = container.querySelector('.resizer')!
+    fireEvent.pointerDown(resizer, { clientX: 258, pointerId: 1 })
+    // 变量只在 move 里设；up 只负责保存设置，所以要有 move
+    fireEvent.pointerMove(window, { clientX: 300 })
+    fireEvent.pointerUp(window, { clientX: 300 })
+
+    // 不抛异常，变量仍已更新
+    await waitFor(() => expect(api.updateSettings).toHaveBeenCalled())
+    expect(document.documentElement.style.getPropertyValue('--sidebar-w')).toBe('300px')
   })
 })

@@ -50,6 +50,7 @@ const api = vi.hoisted(() => ({
   frontendReady: vi.fn(),
   listTrash: vi.fn(),
   listVersions: vi.fn(),
+  restoreVersion: vi.fn(),
   getSettings: vi.fn(),
   updateSettings: vi.fn(),
 }))
@@ -214,6 +215,7 @@ beforeEach(() => {
   api.frontendReady.mockReset().mockResolvedValue(undefined)
   api.listTrash.mockReset().mockResolvedValue([])
   api.listVersions.mockReset().mockResolvedValue([])
+  api.restoreVersion.mockReset().mockResolvedValue(undefined)
   api.getSettings.mockReset().mockResolvedValue(settings())
   api.updateSettings.mockReset().mockResolvedValue(null)
 
@@ -656,5 +658,89 @@ describe('App 切换遮罩', () => {
       (d) => d.style.position === 'fixed' && d.style.inset === '0px',
     )
     expect(overlay).toBeTruthy()
+  })
+})
+
+describe('App 右键菜单改色', () => {
+  it('点色块设置颜色并刷新；当前便笺会重新载入', async () => {
+    const { actions } = setStore({ current: note('n1'), notes: [summary('n1', { title: '甲' })] })
+    const { container } = render(<App />)
+
+    const row = Array.from(container.querySelectorAll('.item')).find((b) => b.textContent?.includes('甲'))
+    fireEvent.contextMenu(row!, { clientX: 10, clientY: 10 })
+    // Editor 工具栏也有 title="蓝" 的色点，限定在 .ctx 里取菜单的那个
+    const menuBlue = () => container.querySelector('.ctx [title="蓝"]') as HTMLElement
+    await waitFor(() => expect(menuBlue()).toBeTruthy())
+
+    fireEvent.click(menuBlue())
+    await waitFor(() => expect(api.setColor).toHaveBeenCalledWith('n1', 'blue'))
+    expect(actions.reload).toHaveBeenCalled()
+    // 改的是正在看的那条，要重新取正文让色点同步
+    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n1'))
+  })
+
+  it('改色失败要 toast', async () => {
+    api.setColor.mockRejectedValue(new Error('数据库忙'))
+    const { actions } = setStore({ notes: [summary('n1', { title: '甲' })] })
+    const { container } = render(<App />)
+
+    const row = Array.from(container.querySelectorAll('.item')).find((b) => b.textContent?.includes('甲'))
+    fireEvent.contextMenu(row!, { clientX: 10, clientY: 10 })
+    const menuBlue = () => container.querySelector('.ctx [title="蓝"]') as HTMLElement
+    await waitFor(() => expect(menuBlue()).toBeTruthy())
+    fireEvent.click(menuBlue())
+
+    await waitFor(() => expect(actions.toast).toHaveBeenCalled())
+    expect(String((actions.toast as unknown as { mock: { calls: unknown[][] } }).mock.calls[0]?.[0])).toContain('颜色')
+  })
+
+  it('菜单里「置顶」对非当前便笺也生效（只刷新列表，不换正文）', async () => {
+    const { actions } = setStore({
+      current: note('n1'),
+      notes: [summary('n1', { title: '甲' }), summary('n2', { title: '乙' })],
+    })
+    const { container } = render(<App />)
+
+    const row = Array.from(container.querySelectorAll('.item')).find((b) => b.textContent?.includes('乙'))
+    fireEvent.contextMenu(row!, { clientX: 10, clientY: 10 })
+    await waitFor(() => expect(screen.getByText('置顶')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('置顶'))
+    await waitFor(() => expect(api.togglePin).toHaveBeenCalledWith('n2'))
+    expect(actions.reload).toHaveBeenCalled()
+  })
+})
+
+describe('App 历史回滚后刷新', () => {
+  it('回滚后重新载入当前正文并刷新列表', async () => {
+    const { actions } = setStore({ current: note('n1'), notes: [summary('n1')] })
+    api.listVersions.mockResolvedValue([{ createdAt: Date.now(), content: '很旧的内容' }])
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('历史版本'))
+    await waitFor(() => expect(screen.getByText('很旧的内容')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('回滚到此版'))
+    fireEvent.click(screen.getByText('回滚'))
+
+    await waitFor(() => expect(api.restoreVersion).toHaveBeenCalled())
+    // 回滚改了正文，编辑区必须重新拉一次，否则显示的还是回滚前的内容
+    await waitFor(() => expect(actions.reload).toHaveBeenCalled())
+    expect(api.getNote).toHaveBeenCalled()
+  })
+
+  it('回收站里有变动时会刷新列表与统计', async () => {
+    const { actions } = setStore({ notes: [summary('n1')] })
+    api.listTrash.mockResolvedValue([summary('t1', { title: '旧便笺' })])
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('回收站'))
+    await waitFor(() => expect(screen.getByText('旧便笺')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('恢复'))
+    await waitFor(() => expect(api.restoreNote).toHaveBeenCalledWith('t1'))
+    // 恢复后主列表与回收站计数都要更新
+    await waitFor(() => expect(actions.reload).toHaveBeenCalled())
+    expect(api.appInfo).toHaveBeenCalled()
   })
 })

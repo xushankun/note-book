@@ -266,3 +266,50 @@ describe('useReminders', () => {
     expect(dueReminders.mock.calls.length).toBe(before)
   })
 })
+
+describe('useReminders 通知模块异常', () => {
+  it('通知模块抛异常时降级为 toast，不让提醒消失', async () => {
+    // 未签名的应用调用通知插件可能直接抛错（权限被系统拒绝得更彻底）
+    const { store, toasts } = fakeStore()
+    isPermissionGranted.mockRejectedValue(new Error('plugin not available'))
+    dueReminders.mockResolvedValue([note({ remindAt: Date.now() - 1000 })])
+
+    renderHook(() => useReminders(store, () => {}))
+    await tick(3100)
+    await tick(20_000)
+
+    expect(sendNotification).not.toHaveBeenCalled()
+    // 关键：异常路径也必须让用户看见，而不是静默丢掉这条提醒
+    expect(toasts.length).toBeGreaterThan(0)
+    expect(String(toasts[0]?.[0])).toContain('提醒')
+  })
+
+  it('一开始没权限、请求后授权了，就走系统通知', async () => {
+    const { store, toasts } = fakeStore()
+    isPermissionGranted.mockResolvedValue(false)
+    requestPermission.mockResolvedValue('granted')
+    dueReminders.mockResolvedValue([note({ remindAt: Date.now() - 1000 })])
+
+    renderHook(() => useReminders(store, () => {}))
+    await tick(3100)
+    await tick(20_000)
+
+    expect(requestPermission).toHaveBeenCalled()
+    expect(sendNotification).toHaveBeenCalledTimes(1)
+    // 拿到权限就不必再弹应用内 toast
+    expect(toasts).toHaveLength(0)
+  })
+
+  it('同一轮里即使通知全失败，也仍然标记为已提醒（避免下次重复弹）', async () => {
+    const { store } = fakeStore()
+    isPermissionGranted.mockRejectedValue(new Error('boom'))
+    dueReminders.mockResolvedValue([note({ remindAt: Date.now() - 1000 })])
+
+    renderHook(() => useReminders(store, () => {}))
+    await tick(3100)
+    await tick(20_000)
+
+    // 不标记的话，这条提醒每 20 秒会再弹一次
+    expect(markReminderFired).toHaveBeenCalledWith('n1')
+  })
+})

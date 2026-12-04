@@ -167,6 +167,31 @@ describe('storeReducer', () => {
     expect(s.settings.fontSize).toBe('lg')
   })
 
+  it('notes 整体替换列表，不动其它字段', () => {
+    const prev = { ...INITIAL, current: note('a'), trash: [summary('t')] }
+    const s = storeReducer(prev, { type: 'notes', notes: [summary('x'), summary('y')] })
+
+    expect(s.notes.map((n) => n.id)).toEqual(['x', 'y'])
+    // 换列表不该把当前打开的便笺清掉 —— 那是另一个 action 的事
+    expect(s.current?.id).toBe('a')
+    expect(s.trash).toHaveLength(1)
+  })
+
+  it('current 可以设置与清空', () => {
+    const set = storeReducer(INITIAL, { type: 'current', note: note('n1') })
+    expect(set.current?.id).toBe('n1')
+    // 搜索无结果时要把编辑区清空，传 null 必须能生效
+    expect(storeReducer(set, { type: 'current', note: null }).current).toBeNull()
+  })
+
+  it('info 整体替换（条数、回收站数随数据变动刷新）', () => {
+    const s = storeReducer(INITIAL, { type: 'info', info: { ...info(), noteCount: 40, trashCount: 3 } })
+    expect(s.info?.noteCount).toBe(40)
+    expect(s.info?.trashCount).toBe(3)
+    // 不该顺手把 loading 改掉（首屏与刷新是两件事）
+    expect(s.loading).toBe(INITIAL.loading)
+  })
+
   it('trash 列表独立于主列表', () => {
     const s = storeReducer({ ...INITIAL, notes: [summary('a')] }, { type: 'trash', items: [summary('b')] })
     expect(s.notes).toHaveLength(1)
