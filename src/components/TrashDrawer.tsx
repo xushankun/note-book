@@ -99,7 +99,7 @@ export function TrashDrawer({ store, onClose, onChanged }: Props) {
 
       {confirm === 'empty' && (
         <Confirm
-          title={`清空回收站？`}
+          title="清空回收站？"
           body={`将永久删除 ${items.length} 条便笺，无法恢复。建议先做一次整库备份。`}
           ok="永久删除"
           danger

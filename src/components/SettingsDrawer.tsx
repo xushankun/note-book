@@ -225,12 +225,16 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
 
       <div className="sec">
         <div className="sec-t">快捷键</div>
-        <Row label="快速记录" desc="任意界面下唤出输入框">
-          <span className="val">
-            <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>N</kbd>
+        {/* 这里原本写着 Ctrl+Alt+N「任意界面下唤出输入框」，但那功能从来没实现过
+            —— 它需要 tauri-plugin-global-shortcut，至今没接。设置页写着它，
+            等于向用户承诺一个按了没反应的功能。本文件头的原则是「不隐藏降级」，
+            所以如实标出未实现，并给出当下可用的替代路径。 */}
+        <Row label="快速记录（全局）" desc="尚未实现，需要系统级快捷键插件">
+          <span className="val" style={{ color: 'var(--text-3)' }}>
+            暂不可用
           </span>
         </Row>
-        <Row label="应用内记录" desc="窗口已在前台时">
+        <Row label="应用内记录" desc="窗口已在前台时；窗口在托盘时用托盘菜单「记一条」">
           <span className="val">
             <kbd>Ctrl</kbd> <kbd>K</kbd>
           </span>

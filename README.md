@@ -156,7 +156,7 @@ WAL 模式。**不要直接复制 `notes.db`** —— 最近写入可能还在 `
 ## 测试
 
 ```bash
-npm test                     # 前端单元测试（221 条，纯逻辑 + 组件 + hook）
+npm test                     # 前端单元测试（305 条，纯逻辑 + 组件 + hook）
 npm run test:coverage        # 同上，并检查 lib 层的覆盖率门槛
 cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（37 条）
 node .shots/e2e.mjs          # 端到端（32 条），CDP 驱动真实 WebView2
@@ -173,7 +173,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 前端测试
 
-221 条，分三类：
+305 条，分三类：
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
@@ -188,6 +188,9 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `src/components/Sidebar.test.tsx` | 21 | 三种空状态文案、搜索高亮、颜色筛选、统计与徽标 |
 | `src/components/Editor.test.tsx` | 20 | 输入三处同步、**待办勾选回写正文**、保存状态指示 |
 | `src/components/TitleBar.test.tsx` | 7 | 关闭是 hide 到托盘而非 close |
+| `src/components/Overlays.test.tsx` | 37 | **Confirm 的 Esc/遮罩/Enter**、Drawer、右键菜单贴边与外部关闭、提醒浮层、Toast、撤销条 |
+| `src/components/TrashDrawer.test.tsx` | 17 | 加载态不显示「空」、**彻底删除与清空都要二次确认**、取消不执行、失败可重试 |
+| `src/components/SettingsDrawer.test.tsx` | 30 | **恢复必二次确认且提示自动备份**、自启失败如实回填、备份校验失败额外警告、WAL 合并后才开目录 |
 
 ### 覆盖率怎么说才诚实
 
@@ -195,22 +198,31 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 | 指标 | 数字 |
 |---|---|
-| 语句 / 行 | 51.5% |
-| 分支 | 94.3% |
-| 函数 | 86.9% |
+| 语句 / 行 | 84.5% |
+| 分支 | 94.2% |
+| 函数 | 93.1% |
 | `src/lib/*` | 100% |
+| `Overlays` / `TitleBar` / `SettingsDrawer` / `TrashDrawer` | 100% |
+| `Editor` | 99.0% |
+| `Sidebar` | 83.4% |
 | `useAutosave` / `useReminders` | 94.9% / 97.2% |
-| `Editor` / `TitleBar` / `Sidebar` | 99.0% / 100% / 83.4% |
-| `App.tsx` / `Overlays.tsx` / 各 Drawer | 0% |
+| `useStore`（hook 主体） | 41.4% |
+| `App.tsx` / `CaptureOverlay` / `HistoryDrawer` | 0% |
 
 **门槛只卡 `src/lib/` 五个文件**（全 100%），从 `vitest.config.ts` 的 glob 阈值生效。其余只统计、不设门槛，理由：
 
-- `App.tsx`、`Overlays.tsx`、各 Drawer 的逻辑主要是「把 store 和组件接起来」，它们的真实行为依赖 WebView2 的 IPC、定时器、窗口事件。单测里只能验证 mock 的调用顺序，那种「绿」没有意义。
+- 剩余零覆盖的三个文件（`App.tsx`、`CaptureOverlay`、`HistoryDrawer`）主要是「把 store 和组件接起来」，真实行为依赖 WebView2 的 IPC、定时器、窗口事件。单测里只能验证 mock 的调用顺序，那种「绿」没有意义。
 - 这部分归 e2e（32 条断言，跑真实内核）+ Rust 命令层测试（37 条）共同保证。
 
-所以不要再写「前端覆盖率 100%」—— 那只是五个纯逻辑文件的数字。要说「lib 层 100%，全 src 51.5%，组件与 App 由 e2e 覆盖」。
+所以不要再写「前端覆盖率 100%」—— 那只是五个纯逻辑文件的数字。要说「lib 层 100%，全 src 84.5%，App 与浮层由 e2e 覆盖」。
 
-> 组件的完整覆盖确实是缺口。补齐的优先级：`SettingsDrawer`（备份/恢复入口）> `TrashDrawer`（不可逆操作）> `Overlays`（提醒选择器）。这三个都涉及「点错了会丢数据」。
+> 曾经的缺口是 `SettingsDrawer` / `TrashDrawer` / `Overlays` 三个（都 0%），现在已补到 100%。
+> 补的过程中发现并修掉一个真问题：设置页写着 `Ctrl+Alt+N`「任意界面下唤出输入框」，
+> 但这个功能从来没实现过（缺 `tauri-plugin-global-shortcut`）。现在如实标为「暂不可用」
+> 并给出替代路径，另加了回归测试防止再写回去。
+
+> 剩下的待补：`CaptureOverlay`（快速记录浮层）与 `HistoryDrawer`（历史版本回滚）。
+> 后者涉及「覆盖当前正文」，优先于前者。
 
 ### Rust 测试
 
@@ -279,9 +291,9 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 | 层面 | 结果 | 是否在 CI |
 |---|---|---|
-| 前端单元测试 | 221 / 221 | ✅ |
+| 前端单元测试 | 305 / 305 | ✅ |
 | lib 层覆盖率 | 语句/分支/函数/行 全 100% | ✅ 硬门槛 |
-| 全 src 覆盖率 | 51.5%（如实统计，不设门槛） | ✅ 仅统计 |
+| 全 src 覆盖率 | 84.5%（如实统计，不设门槛） | ✅ 仅统计 |
 | Rust 测试 | 37 / 37 | ✅ |
 | 端到端（debug 版） | 32 / 32 | ✅ |
 | 备份恢复专项 | 14 / 14 | ✅ |
