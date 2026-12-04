@@ -9,6 +9,11 @@ mod error;
 mod model;
 mod tray;
 
+/// 命令层的行为测试。放这里而不是 tests/ 目录，因为 core / error 都是
+/// 私有模块，集成测试（外部 crate）访问不到。
+#[cfg(test)]
+mod commands_test;
+
 use std::sync::Mutex;
 
 use tauri::{Manager, WindowEvent};

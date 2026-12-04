@@ -103,18 +103,9 @@ class CDP {
   }
 }
 
-const DBQ = path.join(__dirname, 'dbq.py')
-function q(sql, db = DB) {
-  try {
-    const out = execSync(`python "${DBQ}" ${JSON.stringify(sql)} ${JSON.stringify(db)}`, {
-      encoding: 'utf8',
-      timeout: 15000,
-    })
-    return JSON.parse(out.trim())
-  } catch (e) {
-    return { error: String(e).slice(0, 160) }
-  }
-}
+const DBQ = null
+/** 解包 .nbbackup 用纯 Node 实现（scripts/unzip.mjs），不依赖 python。 */
+const UNZIP = path.join(ROOT, 'scripts', 'unzip.mjs')
 
 async function main() {
   try {
@@ -125,7 +116,8 @@ async function main() {
   for (const f of fs.readdirSync(TMP)) fs.rmSync(path.join(TMP, f), { recursive: true, force: true })
 
   spawn(EXE, [], {
-    env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9223' },
+    // 调试端口由构建时的 additionalBrowserArgs 打开（见 scripts/make-e2e-config.mjs）。
+    // 环境变量 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 会被 Tauri 覆盖，设了无效。
     stdio: 'ignore',
   })
 
@@ -133,7 +125,7 @@ async function main() {
   for (let i = 0; i < 45; i++) {
     await sleep(600)
     try {
-      const list = await getJSON('http://127.0.0.1:9223/json')
+      const list = await getJSON('http://127.0.0.1:9222/json')
       const page = list.find((t) => t.type === 'page')
       if (page) {
         wsUrl = page.webSocketDebuggerUrl
@@ -160,6 +152,18 @@ async function main() {
        } })()`,
     )
 
+  /** 活跃便笺列表；IPC 失败返回 null，方便断言里区分「0 条」与「查不到」 */
+  const live = async () => {
+    const r = await invoke('list_notes', { query: '', includeTrash: false })
+    return r.ok ? r.v : null
+  }
+
+  /** 正文含某关键词的活跃便笺 —— 替代原来的 SQL LIKE 查询 */
+  const withText = async (kw) => {
+    const r = await invoke('list_notes', { query: kw, includeTrash: false })
+    return r.ok ? r.v : null
+  }
+
   // ---- 造数据：先写一条特征内容 ----
   await cdp.eval("(()=>{const el=document.querySelector('#edBody');el.focus();el.setSelectionRange(el.value.length,el.value.length);})()")
   for (const ch of ' 【备份验证标记】') {
@@ -168,8 +172,8 @@ async function main() {
   }
   await sleep(1600) // 等 debounce + 落盘，模拟「刚保存就备份」
 
-  const inDb = q("SELECT COUNT(*) FROM notes WHERE content LIKE '%备份验证标记%'")
-  log(Array.isArray(inDb) && inDb[0] === 1, '测试数据已落盘', JSON.stringify(inDb))
+  const inDb = await withText('备份验证标记')
+  log(Array.isArray(inDb) && inDb.length === 1, '测试数据已落盘', inDb ? `命中 ${inDb.length} 条` : 'IPC 失败')
 
   // ---- 备份（立刻，不额外等待，验证 WAL 是否漏合并）----
   const bkPath = path.join(TMP, 'snap.nbbackup')
@@ -178,31 +182,44 @@ async function main() {
   log(fs.existsSync(bkPath) && fs.statSync(bkPath).size > 1000, '备份文件已生成', `${fs.existsSync(bkPath) ? fs.statSync(bkPath).size : 0} 字节`)
 
   // 备份内是否含刚写的内容（WAL 陷阱的核心验收）
-  // 用 python 的 zipfile 解包：Expand-Archive 只认 .zip 扩展名，
-  // 自定义 .nbbackup 会被拒绝，不能作为「文件是否有效」的判断依据。
+  // 用 scripts/unzip.mjs 解包：纯 Node（zlib），不依赖 python。
+  // 不能用 Expand-Archive —— 它按扩展名判类型，.nbbackup 会被拒绝。
   const checkDir = path.join(TMP, 'unzip')
   fs.mkdirSync(checkDir, { recursive: true })
-  const unzipScript = path.join(__dirname, 'unzip_bk.py')
+  let unzipErr = ''
   try {
-    execSync(`python "${unzipScript}" ${JSON.stringify(bkPath)} ${JSON.stringify(checkDir)}`, {
+    execSync(`node "${UNZIP}" ${JSON.stringify(bkPath)} ${JSON.stringify(checkDir)}`, {
       stdio: 'ignore',
       timeout: 30000,
     })
   } catch (e) {
-    console.log('  unzip failed:', String(e).slice(0, 100))
+    unzipErr = String(e).slice(0, 120)
+    console.log('  unzip failed:', unzipErr)
   }
   const unzippedDb = path.join(checkDir, 'notes.db')
   const hasManifest = fs.existsSync(path.join(checkDir, 'manifest.json'))
-  log(hasManifest, '备份内含 manifest.json')
+  log(hasManifest, '备份内含 manifest.json', unzipErr)
+
   if (fs.existsSync(unzippedDb)) {
-    const inBk = q("SELECT COUNT(*) FROM notes WHERE content LIKE '%备份验证标记%'", unzippedDb)
-    log(Array.isArray(inBk) && inBk[0] === 1, '刚保存的内容已含在备份里（WAL 未漏）', JSON.stringify(inBk))
+    // 解出的 notes.db 是独立文件，前端 IPC 查不到（连的是活跃库）。
+    // 这里不引 SQL 引擎，改为直接校验两点：
+    //   1. SQLite 文件魔数正确 —— 证明不是空壳或损坏文件
+    //   2. 文件里含特征字符串 —— 证明 WAL 里的最新写入已被合并进快照
+    // 第 2 点正是「刚保存就备份会不会漏」的核心验收。
+    const dbBuf = fs.readFileSync(unzippedDb)
+    const magic = dbBuf.subarray(0, 16).toString('latin1')
+    log(magic === 'SQLite format 3\u0000', '备份内 notes.db 是合法 SQLite 文件', JSON.stringify(magic.slice(0, 15)))
+
+    // 正文用 UTF-8 存储，直接在字节里找关键词
+    const hasMark = dbBuf.includes(Buffer.from('备份验证标记', 'utf8'))
+    log(hasMark, '刚保存的内容已含在备份里（WAL 未漏）', `${(dbBuf.length / 1024).toFixed(0)} KB`)
   } else {
-    log(false, '备份内 notes.db 可解出')
+    log(false, '备份内 notes.db 可解出', unzipErr)
   }
 
   // ---- 改坏数据，再从备份恢复 ----
-  const before = q('SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL')
+  const before = await live()
+  const beforeN = before ? before.length : -1
   // 删掉所有便笺（模拟误操作）
   await cdp.eval(`(async()=>{
     const list = await window.__TAURI_INTERNALS__.invoke('list_notes',{query:'',color:null,includeTrash:false});
@@ -213,22 +230,25 @@ async function main() {
     return true;
   })()`)
   await sleep(1000)
-  const emptied = q('SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL')
-  log(Array.isArray(emptied) && emptied[0] === 0, '已清空全部便笺（模拟误删）', JSON.stringify(emptied))
+  const emptied = await live()
+  log(emptied && emptied.length === 0, '已清空全部便笺（模拟误删）', emptied ? `${emptied.length} 条` : 'IPC 失败')
 
   // 恢复
   const rs = await invoke('restore_backup', { path: bkPath })
   log(rs.ok, '恢复命令执行成功', JSON.stringify(rs).slice(0, 200))
 
-  const afterRs = q('SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL')
+  // restore_backup 会替换数据库文件，前端缓存的连接可能失效，
+  // 重新拉一次列表前先等后端完成切库。
+  await sleep(600)
+  const afterRs = await live()
   log(
-    Array.isArray(afterRs) && Array.isArray(before) && afterRs[0] === before[0],
+    afterRs && beforeN >= 0 && afterRs.length === beforeN,
     '恢复后条数回到备份时的数量',
-    `${JSON.stringify(before)} -> ${JSON.stringify(afterRs)}`,
+    `${beforeN} -> ${afterRs ? afterRs.length : 'IPC 失败'}`,
   )
 
-  const markBack = q("SELECT COUNT(*) FROM notes WHERE content LIKE '%备份验证标记%'")
-  log(Array.isArray(markBack) && markBack[0] === 1, '恢复后特征内容仍在', JSON.stringify(markBack))
+  const markBack = await withText('备份验证标记')
+  log(markBack && markBack.length === 1, '恢复后特征内容仍在', markBack ? `${markBack.length} 条` : 'IPC 失败')
 
   // 自动备份文件应存在
   const autoFiles = fs.readdirSync(DATA).filter((f) => f.startsWith('notes-auto-') && f.endsWith('.nbbackup'))
@@ -237,14 +257,14 @@ async function main() {
   // ---- 损坏的备份必须被拒绝 ----
   const bad = path.join(TMP, 'broken.nbbackup')
   fs.writeFileSync(bad, Buffer.from('this is not a zip at all, just garbage bytes'))
-  const beforeBad = q('SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL')
+  const beforeBad = (await live())?.length ?? -1
   const badRs = await invoke('restore_backup', { path: bad })
   log(!badRs.ok, '损坏的备份被拒绝', String(badRs.e).slice(0, 120))
-  const afterBad = q('SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL')
+  const afterBad = (await live())?.length ?? -1
   log(
-    JSON.stringify(beforeBad) === JSON.stringify(afterBad),
+    beforeBad === afterBad && beforeBad >= 0,
     '拒绝损坏备份后现有数据未受影响',
-    `${JSON.stringify(beforeBad)} -> ${JSON.stringify(afterBad)}`,
+    `${beforeBad} -> ${afterBad}`,
   )
 
   // ---- 不存在的文件 ----

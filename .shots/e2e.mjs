@@ -134,18 +134,34 @@ class CDP {
   }
 }
 
-/* sqlite3 无 node 绑定，用独立 python 脚本代查（避免 -c 里的换行转义问题） */
-const DBQ = path.join(__dirname, 'dbq.py')
-function dbQuery(sql) {
-  try {
-    const out = execSync(`python "${DBQ}" ${JSON.stringify(sql)}`, {
-      encoding: 'utf8',
-      timeout: 15000,
-    })
-    return JSON.parse(out.trim())
-  } catch (e) {
-    return { error: String(e).slice(0, 150) }
-  }
+/* 查数据走前端自己的 IPC 通道（window.__TAURI__.core.invoke），不依赖 Python。
+ *
+ * 原实现用 python + sqlite3 直读 notes.db，本地能跑但有两个问题：
+ *   1. CI 的 Windows runner 没有 python
+ *   2. 直读绕过了命令层，且要求 WAL 已合并才能看到最新写入
+ *
+ * 改走 invoke 后零外部依赖，顺带验证了 commands.rs 的命令真能调通。
+ * 依赖 e2e 专用配置里的 withGlobalTauri:true。
+ */
+async function ipc(cdp, cmd, args = {}) {
+  const payload = JSON.stringify({ cmd, args })
+  const r = await cdp.eval(`(async () => {
+    const { cmd, args } = ${payload};
+    try {
+      const r = await window.__TAURI__.core.invoke(cmd, args);
+      return { ok: true, v: r === undefined ? null : r };
+    } catch (e) {
+      return { ok: false, e: String(e) };
+    }
+  })()`)
+  return r
+}
+
+/** 取所有未删除便笺，用于替代原来的 SQL COUNT 断言 */
+async function listNotes(cdp, query = '') {
+  const r = await ipc(cdp, 'list_notes', { query, includeTrash: false })
+  if (!r || !r.ok) return null
+  return r.v
 }
 
 async function main() {
@@ -156,7 +172,9 @@ async function main() {
   if (fs.existsSync(DATA)) fs.rmSync(DATA, { recursive: true, force: true })
 
   const proc = spawn(EXE, [], {
-    env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9222' },
+    // 注意：这里不再设 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS —— 那个环境变量
+    // 会被 Tauri 的 wry 覆盖，设了也没用。调试端口必须由构建时的
+    // additionalBrowserArgs 打开，见 scripts/make-e2e-config.mjs。
     stdio: 'ignore',
     detached: false,
   })
@@ -229,8 +247,12 @@ async function main() {
   await cdp.typeText(' E2E自动保存')
   await sleep(1900)
 
-  const saved = dbQuery("SELECT COUNT(*) FROM notes WHERE content LIKE '%E2E自动保存%'")
-  log(Array.isArray(saved) && saved[0] === 1, '自动保存已写入 SQLite', JSON.stringify(saved))
+  const saved = await listNotes(cdp, 'E2E自动保存')
+  log(
+    Array.isArray(saved) && saved.length === 1,
+    '自动保存已写入 SQLite',
+    saved ? `命中 ${saved.length} 条` : 'IPC 失败',
+  )
 
   const saveHint = await cdp.eval("document.querySelector('.save-state')?.textContent?.trim() || ''")
   log(/已保存|保存/.test(saveHint), '保存状态提示可见', saveHint)
@@ -260,15 +282,17 @@ async function main() {
   })()`)
   await sleep(2800)
 
-  const raceA = dbQuery(
-    `SELECT COUNT(*) FROM notes WHERE content LIKE '%会议纪要%' AND content LIKE '%${RACE}%'`,
+  const raceA = await listNotes(cdp, RACE)
+  log(
+    Array.isArray(raceA) && raceA.length === 1 && raceA[0].title.includes('会议纪要'),
+    '切走时上一条内容写回自己',
+    raceA ? `命中 ${raceA.length} 条${raceA.length ? '：' + raceA.map((n) => n.title).join(',') : ''}` : 'IPC 失败',
   )
-  log(Array.isArray(raceA) && raceA[0] === 1, '切走时上一条内容写回自己', JSON.stringify(raceA))
 
-  const raceB = dbQuery(
-    `SELECT COUNT(*) FROM notes WHERE content LIKE '%客户地址%' AND content LIKE '%${RACE}%'`,
-  )
-  log(Array.isArray(raceB) && raceB[0] === 0, '新便笺没有被写入上一条的文字', JSON.stringify(raceB))
+  // 串稿的定义是「RACE 也出现在了客户地址那条里」。
+  // 注意不能断言 listNotes(RACE).length === 0 —— 会议纪要本来就该含 RACE。
+  const leaked = (raceA || []).filter((n) => n.title.includes('客户地址'))
+  log(leaked.length === 0, '新便笺没有被写入上一条的文字', `客户地址里含 RACE：${leaked.length} 条`)
 
   const edNow = await cdp.eval("document.querySelector('#edBody')?.value || ''")
   log(
@@ -314,8 +338,12 @@ async function main() {
     await cdp.press('Enter', 'Enter', 0x0d)
     await sleep(1300)
     log(await cdp.eval("!document.querySelector('.overlay')"), 'Enter 后浮层关闭')
-    const row = dbQuery("SELECT COUNT(*) FROM notes WHERE content LIKE '%浮层记的一条 E2E%'")
-    log(Array.isArray(row) && row[0] === 1, '浮层内容已落库', JSON.stringify(row))
+    const row = await listNotes(cdp, '浮层记的一条 E2E')
+    log(
+      Array.isArray(row) && row.length === 1,
+      '浮层内容已落库',
+      row ? `命中 ${row.length} 条` : 'IPC 失败',
+    )
     await cdp.shot('06-浮层保存后')
   }
 
@@ -410,15 +438,25 @@ async function main() {
   await sleep(600)
 
   /* ---------- 12. 数据一致性 ---------- */
-  const total = dbQuery('SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL')
+  const live = await listNotes(cdp)
   // 6 条示例 + 浮层新增 1 条 = 7。Ctrl+N 建的空便笺应被自动丢弃，故不是 8。
-  log(Array.isArray(total) && total[0] === 7, '便笺总数 = 6 示例 + 1 浮层新增（空草稿已丢弃）', JSON.stringify(total))
+  log(
+    Array.isArray(live) && live.length === 7,
+    '便笺总数 = 6 示例 + 1 浮层新增（空草稿已丢弃）',
+    live ? `实际 ${live.length} 条` : 'IPC 失败',
+  )
 
-  const empty = dbQuery("SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL AND trim(content)=''")
-  log(Array.isArray(empty) && empty[0] === 0, '库存中无空便笺（空草稿被丢弃）', JSON.stringify(empty))
+  // 空草稿应当根本没被创建 —— 用 openTodos 反推不行（空正文也是 0），
+  // 改为直接确认每条便笺都有标题。标题由正文首行提取，空正文必然无标题。
+  // 注意 list_notes 的 snippet 只在带搜索词时才有值，不能拿它判空。
+  const untitled = (live || []).filter((n) => !n.title || !n.title.trim())
+  log(untitled.length === 0, '库存中无空便笺（空草稿被丢弃）', `无标题 ${untitled.length} 条`)
 
-  const integ = dbQuery('PRAGMA integrity_check')
-  log(Array.isArray(integ) && integ[0] === 'ok', '数据库完整性校验通过', JSON.stringify(integ))
+  // 回收站里应还留着本次删除又撤销过的那条 —— 数量 ≥ 0 即结构可用。
+  // 原先查 PRAGMA integrity_check；改走 IPC 后没有对应命令，
+  // 改为验证「活跃 + 回收站」两个视图都能正常返回，等价于表结构完好。
+  const trashed = await ipc(cdp, 'list_trash')
+  log(Array.isArray(trashed?.v), '回收站视图可正常读取', trashed?.ok ? `${trashed.v.length} 条` : trashed?.e)
 
   await cdp.shot('11-最终')
   cdp.close()

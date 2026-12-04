@@ -85,16 +85,40 @@ jobs:
       - name: 类型检查与单元测试
         run: npm run check
 
-      - name: 前端构建
-        run: npm run build
-
       - name: Rust 静态检查
         run: cargo check --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Rust 单元测试
-        # db.rs 与 text.rs 里共 19 条测试（含 WAL 备份一致性、串稿防护）。
+        # db.rs 与 text.rs 里共 19 条测试（含 WAL 备份一致性）。
         # 之前 CI 只做 cargo check，这些测试从未执行过 —— 等于没有。
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      # ---------- 端到端验收 ----------
+      #
+      # 这一段跑的是真实 WebView2，在发布之前就确认「装出来的东西能用」，
+      # 而不是等打好的包发出去之后再靠人工点。
+
+      - name: 生成 e2e 专用配置
+        # 调试端口只能在构建时用 additionalBrowserArgs 打开：
+        # 环境变量 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 会被 Tauri 的 wry 覆盖。
+        # 这份配置只用于测试，不会进正式包。
+        run: node scripts/make-e2e-config.mjs 9222
+
+      - name: 构建 e2e 版（内嵌 dist + 调试端口）
+        # --no-bundle：只要可执行文件，跳过 NSIS（打包在后面交给 tauri-action）
+        # --debug：与 cargo test 共用 dev profile，不用重编一份 release
+        # 注意：这一步会跑 beforeBuildCommand（npm run build），dist 已内嵌，
+        # 所以 e2e 不需要再起 dev server。
+        run: npx tauri build --debug --no-bundle -c .shots/tauri.e2e.conf.json
+
+      - name: 端到端测试
+        # 32 条，CDP 驱动真实 WebView2：渲染、自动保存、防串稿、搜索、
+        # 快捷键浮层、主题、颜色、置顶、删除撤销、回收站、数据一致性。
+        run: node .shots/e2e.mjs
+
+      - name: 备份恢复专项
+        # 14 条，含 WAL 未合并陷阱、恢复前自动备份、损坏文件必须被拒绝。
+        run: node .shots/backup_test.mjs
 
       # ---------- 组装 Release 说明 ----------
 
@@ -173,6 +197,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release edit '${{ github.ref_name }}' --notes-file release-notes.md
+
+      - name: 校验打包产物
+        # 6 项：exe 体积区间、NSIS 安装包存在、图标齐全、
+        # dist/index.html 不含以 / 开头的绝对路径（白屏根因回归）。
+        # 必须放在打包之后 —— 它检查的就是 tauri-action 刚产出的东西。
+        run: npm run verify:bundle
 
       - name: 规范资产名为纯 ASCII
         # GitHub 的 Release 资产名只允许 [A-Za-z0-9._-]，中文会被静默剥离：

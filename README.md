@@ -125,7 +125,7 @@ src-tauri/                Rust 后端
   src/commands.rs         命令层（薄，只做参数转换与加锁）
   src/tray.rs             托盘、窗口显隐、窗口状态持久化
 
-scripts/                  图标生成、产物校验
+scripts/                  图标生成、产物校验、e2e 配置生成、zip 解包
 .shots/                   端到端与专项测试脚本（截图产物不入库）
 ```
 
@@ -156,14 +156,24 @@ WAL 模式。**不要直接复制 `notes.db`** —— 最近写入可能还在 `
 ## 测试
 
 ```bash
-npm test                     # 纯函数单元测试（152 条）
+npm test                     # 前端纯函数单元测试（152 条）
 npm run test:coverage        # 同上，并检查覆盖率门槛
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（37 条）
 node .shots/e2e.mjs          # 端到端（32 条），CDP 驱动真实 WebView2
-node .shots/backup_test.mjs  # 备份恢复专项（13 条），含 WAL 陷阱与损坏文件
-npm run verify:bundle        # 打包产物校验（6 条）
+node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
+npm run verify:bundle        # 打包产物校验（6 项）
 ```
 
-单元测试分五组，全部是**纯函数**：
+**这些全部在 CI 里跑**（`release.yml` 的 20 个步骤），任一步失败都不会产出 Release：
+
+```
+单元测试 → Rust 检查与测试 → 构建 e2e 版 → 端到端 → 备份专项
+        → 打包 → 产物校验 → 发布
+```
+
+### 前端单元测试
+
+分六组，全部是**纯函数**：
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
@@ -178,27 +188,87 @@ npm run verify:bundle        # 打包产物校验（6 条）
 
 但这不意味着组件内逻辑就放任不管。组件里凡是**能脱离渲染的判断**（时间计算、文案拼装、边界处理）一律抽到 `src/lib/` 再测。`remindQuick.ts` 和 `sublabel.ts` 就是这么从 `Overlays.tsx` / `Sidebar.tsx` 里剥出来的 —— 剥之前它们没有任何测试，而 `sublabel.ts` 剥出来当天就抓到一个真实 bug（列表里显示「置顶 · 已置顶 · 16:25」）。
 
-覆盖率门槛（`vitest.config.ts`）钉死在这五个文件上：语句 / 分支 / 函数 / 行 全部 100%。门槛是硬的，覆盖不到 `npm run check` 就失败。
+覆盖率门槛（`vitest.config.ts`）钉死在这六个文件上：语句 / 分支 / 函数 / 行 全部 100%。门槛是硬的，覆盖不到 `npm run check` 就失败。
 
-端到端测试的原理：启动时设 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222`，再用 Chrome DevTools Protocol 直接操作 —— 跑的是真实浏览器内核，不是模拟环境。截图走 `Page.captureScreenshot`，不依赖窗口是否在最前。
+### Rust 测试
+
+37 条，分两层：
+
+| 位置 | 条数 | 覆盖什么 |
+|---|---|---|
+| `core/db.rs` | 11 | 建库、软删恢复、彻底删除、置顶排序、搜索、版本保留上限、**WAL 未合并时备份仍完整**、设置 JSON 损坏兜底 |
+| `core/text.rs` | 8 | 标题提取（去 Markdown 前缀、跳过空行、截断）、待办计数、摘要多字节处理 |
+| `commands_test.rs` | 18 | 命令层的**参数默认值语义**、导出 front-matter 拼装与转义、错误文案可读性、提醒状态迁移、备份恢复异常路径 |
+
+`commands_test.rs` 放在 `src/` 下而不是 `tests/` 目录，因为 `core` / `error` 是私有模块，外部集成测试访问不到。
+
+**这层测试上线当天就抓到 2 个真问题**：
+1. `empty_content_not_saved` 里的 `let db` 少了 `mut` —— 这个测试**从来没编译过**，证明此前 CI 确实没跑 `cargo test`
+2. `list()` 用 `!query.is_empty()` 判断，前端清空搜索框残留空格时列表会全空。改为先 `trim()`
+
+### 端到端测试
+
+32 条，跑的是真实 WebView2 内核。覆盖：首屏渲染、待办勾选、自动保存落库、**防串稿**、搜索高亮、Ctrl+K 浮层、主题切换、颜色标签、置顶、删除二次确认、撤销、回收站、数据一致性。
+
+数据校验走**前端自己的 IPC 通道**（`window.__TAURI__.core.invoke`），不直读 SQLite —— 零外部依赖（CI 的 Windows runner 没有 Python），且顺带验证了命令层真能调通。
+
+备份专项 14 条，重点是 WAL 陷阱：刚保存就备份，内容必须已在快照里。解包 `.nbbackup` 用 `scripts/unzip.mjs`（纯 Node zlib 实现的最小 zip 解析器），不用 `Expand-Archive` —— 后者按扩展名判类型，会拒绝 `.nbbackup`。
+
+端到端测试的原理：用 Chrome DevTools Protocol 直接操作真实浏览器内核，不是模拟环境。截图走 `Page.captureScreenshot`，不依赖窗口是否在最前。
+
+**开启调试端口的方式（踩过坑，别走弯路）**：
+
+必须在 `src-tauri/tauri.conf.json` 的窗口配置里加 `additionalBrowserArgs`：
+
+```json
+"app": {
+  "windows": [{
+    "label": "main",
+    "additionalBrowserArgs": "--remote-debugging-port=9222"
+  }]
+}
+```
+
+> **设环境变量 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 是无效的**。Tauri 的 wry 会自己传
+> `--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection`，一旦它显式传了浏览器参数，
+> WebView2 就不再读那个环境变量（[tauri-utils 文档][args] 明确写：*"By default wry passes
+> `--disable-features=...` so if you set this, you also need to disable these components by
+> yourself"*）。实测设了环境变量后查 `Get-CimInstance Win32_Process` 看 `msedgewebview2.exe`
+> 的命令行，里面根本没有 `--remote-debugging-port`。早期文档写的「设环境变量即可」是错的。
+>
+> 注意：加了 `additionalBrowserArgs` 会连带丢掉上面那三个 `--disable-features`，跑测试时
+> 无影响，但**不要把这行提交进仓库** —— 正式包不该开调试端口。
+
+[args]: https://docs.rs/tauri-utils/latest/tauri_utils/config/struct.WindowConfig.html#structfield.additional_browser_args
+
+跑 e2e 前还需要 `npm run dev` 起前端（debug 版连的是 `devUrl: http://localhost:1420`，不是内嵌 dist）。
 
 > Win32 `PostMessage` 对 WebView2 **无效**（消息到不了浏览器内核），早期用 PostMessage 的测试全是假失败，已废弃。
+>
+> 另一条备选路：不开 CDP，用 `PrintWindow(hwnd, hdc, 2)` 直接截窗口。第二个参数必须传
+> `PW_RENDERFULLCONTENT`（值为 2），否则 WebView2 的直合成表面截出来是空白。脚本见
+> `.shots/shot-win.ps1`。这条路只能截图，不能操作页面。
 
 **release 版和安装后的程序都要各跑一遍**。debug 版能过不代表交付物能过 —— 资源路径、图标、权限清单在 release 下才最终确定，白屏 bug 就只在 release 里出现。
 
 2026-12-04 的验收结果：
 
-| 层面 | 结果 |
-|---|---|
-| 单元测试 | 152 / 152 |
-| 单元测试覆盖率 | 语句/分支/函数/行 全 100% |
-| 端到端（debug 版） | 32 / 32 |
-| 端到端（release exe） | 32 / 32 |
-| 端到端（NSIS 安装后的程序） | 32 / 32 |
-| 备份恢复专项 | 13 / 13 |
-| `tsc --noEmit` | 零错误 |
-| `cargo check` | 零告警 |
-| 产物校验 | 6 / 6 |
+| 层面 | 结果 | 是否在 CI |
+|---|---|---|
+| 前端单元测试 | 152 / 152 | ✅ |
+| 前端覆盖率 | 语句/分支/函数/行 全 100% | ✅ 硬门槛 |
+| Rust 测试 | 37 / 37 | ✅ |
+| 端到端（debug 版） | 32 / 32 | ✅ |
+| 备份恢复专项 | 14 / 14 | ✅ |
+| 端到端（release exe） | 32 / 32 | 手动 |
+| 端到端（NSIS 安装后的程序） | 32 / 32 | 手动 |
+| `tsc --noEmit` | 零错误 | ✅ |
+| `cargo check` | 零告警 | ✅ |
+| 产物校验 | 6 / 6 | ✅ |
+
+> release exe 与安装后的程序仍需手动各跑一遍。debug 能过不代表交付物能过 ——
+> 资源路径、图标、权限清单在 release 下才最终确定，白屏 bug 就只在 release 里出现。
+> 这两项因为要装 NSIS 包、依赖 GitHub 下载，没塞进流水线。
 
 ## 发版
 

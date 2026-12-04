@@ -137,6 +137,9 @@ impl Db {
             sql.push_str(" AND deleted_at IS NULL");
         }
 
+        // 搜索词先 trim：前端清空搜索框时可能残留空格，若按「非空即筛选」
+        // 处理，用户会看到列表突然全空 —— 那是 bug 不是功能。
+        let query = query.trim();
         if !query.is_empty() {
             sql.push_str(" AND content LIKE ?");
             args.push(Box::new(format!("%{}%", escape_like(query))));
@@ -943,7 +946,7 @@ mod tests {
 
     #[test]
     fn empty_content_not_saved() {
-        let db = tmp_db();
+        let mut db = tmp_db();
         assert!(db.create("   ", None).is_err());
     }
 
