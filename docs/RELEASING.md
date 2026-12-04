@@ -25,7 +25,12 @@ npm version patch --no-git-tag-version   # 0.1.0 → 0.1.1
 
 `--no-git-tag-version` 让 npm 只改版本号，不自动提交、不打 tag —— 我们要自己控制这两步，因为还需要同步另外两个文件。
 
-> `Cargo.toml` 改了版本，`Cargo.lock` 也会跟着变（`notes-book` 条目），记得一起提交。CI 用 `cargo check --locked`，锁文件不同步会直接失败。
+> **`Cargo.lock` 必须跟着改。** `Cargo.toml` 里 `[package] version` 一变，`Cargo.lock`
+> 里 `name = "notes-book"` 那条的 `version` 也要同步。CI 用 `cargo check --locked`，
+> 锁文件不同步会直接失败，报 `cannot update the lock file ... because --locked was passed`。
+>
+> 本地 `cargo check`（不带 `--locked`）会**自动**帮你改锁文件，所以很容易「本地过了、
+> CI 挂了」。改完版本号后跑一次 `cargo check --locked` 才能确认。
 
 ## 发版
 
@@ -34,19 +39,23 @@ npm version patch --no-git-tag-version   # 0.1.0 → 0.1.1
 npm version patch --no-git-tag-version
 # 手动改 src-tauri/tauri.conf.json 与 src-tauri/Cargo.toml
 
-# 2. 本地先过一遍质量门（可选，但建议）
-npm run check
-cargo check --locked --manifest-path src-tauri/Cargo.toml
+# 2. 让 Cargo.lock 跟上（关键，漏了 CI 必挂）
+cargo check --manifest-path src-tauri/Cargo.toml    # 会自动更新锁文件
+cargo check --locked --manifest-path src-tauri/Cargo.toml  # 确认锁文件已同步
 
-# 3. 写发布说明（可选，不写则按提交记录自动生成）
+# 3. 本地先过一遍质量门（建议全跑，CI 跑的就是这些）
+npm run check
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+# 4. 写发布说明（可选，不写则按提交记录自动生成）
 #    docs/release-notes/v0.1.1.md
 
-# 4. 提交并打标签
-git add -A
+# 5. 提交并打标签
+git add -A   # 注意把 Cargo.lock 一起加上
 git commit -m "chore: 发布 v0.1.1"
 git tag v0.1.1
 
-# 5. 一起推上去
+# 6. 一起推上去
 git push origin main --tags
 ```
 
@@ -86,21 +95,29 @@ git push origin main --tags
 
 ```
 tag 推送
-  ├─ 校验 tag 与三处版本号一致     ← 不一致就停在这里
+  ├─ 校验 tag 与三处版本号一致          ← 不一致就停在这里
   ├─ npm ci
-  ├─ npm run check（类型 + 单元测试）
-  ├─ npm run build（前端）
+  ├─ npm run check（类型 + 152 条单元测试 + 覆盖率门槛）
   ├─ cargo check --locked
+  ├─ cargo test --locked（37 条）
+  ├─ 生成 e2e 专用配置（打开 WebView2 调试端口）
+  ├─ tauri build --debug --no-bundle（内嵌 dist，不需要 dev server）
+  ├─ e2e.mjs（32 条，真实 WebView2）
+  ├─ backup_test.mjs（14 条，WAL 陷阱 / 损坏备份拒绝）
   ├─ 组装 Release 说明（手写文件优先，否则 git log）
   ├─ tauri-action：构建 NSIS 安装包 + 创建 Release
-  └─ gh release edit：用仓库文件覆盖正文，保证逐字一致
+  ├─ gh release edit：用仓库文件覆盖正文，保证逐字一致
+  ├─ verify:bundle（6 项：体积、图标、前端资源相对路径）
+  └─ 规范化资产名为纯 ASCII
 ```
 
-前面五个是**质量门**：任何一步失败都不会产出 Release。宁可发布失败，不要发出一个跑不起来的安装包。
+前 14 步是**质量门**：任何一步失败都不会产出 Release。宁可发布失败，不要发出一个跑不起来的安装包。
 
-耗时参考：首次约 12–15 分钟（要编译全部 Rust 依赖），命中缓存后 5–8 分钟。
+耗时参考：首次约 12–15 分钟（要编译全部 Rust 依赖），命中缓存后 8–12 分钟（多了 e2e 与备份测试，比只跑单元测试时慢约 2 分钟）。
 
 ## 出问题怎么办
+
+**`cannot update the lock file ... --locked was passed`**：`Cargo.lock` 没跟版本号同步。见上文「版本号」一节。
 
 **版本号不一致**：流水线日志会打印三处实际值，改齐后删掉 tag 重推。
 
@@ -109,7 +126,9 @@ git tag -d v0.1.1                 # 删本地
 git push origin :refs/tags/v0.1.1 # 删远程
 ```
 
-**构建成功但页面白屏**：这是历史上真实出现过的 bug，根因是前端资源用了绝对路径。Tauri 走 `tauri://localhost` 自定义协议，`/assets/x.js` 会解析到协议根而 404。`vite.config.ts` 里的 `base: './'` 不能删。
+**e2e 在 CI 上连不上 CDP**：Windows runner 是无声卡的 headless 会话，但 WebView2 仍能创建窗口。若持续失败，先在本地以同样命令重放：`node scripts/make-e2e-config.mjs 9222 && npx tauri build --debug --no-bundle -c .shots/tauri.e2e.conf.json && node .shots/e2e.mjs`。
+
+**构建成功但页面白屏**：这是历史上真实出现过的 bug，根因是前端资源用了绝对路径。Tauri 走 `tauri://localhost` 自定义协议，`/assets/x.js` 会解析到协议根而 404。`vite.config.ts` 里的 `base: './'` 不能删。`verify:bundle` 里有一项专门守这个。
 
 **Release 创建了但没附件**：检查 `tauri-action` 那一步的日志，通常是 `args: --bundles nsis` 没匹配上 `tauri.conf.json` 的 `bundle.targets`。
 
