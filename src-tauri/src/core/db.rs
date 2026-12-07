@@ -52,6 +52,17 @@ impl Db {
                 .unwrap_or_else(|| PathBuf::from(".")),
         };
         db.migrate()?;
+
+        // 回收站 30 天自动清理。放在启动时做一次：
+        //
+        // 这个函数原本就写好了，注释也写着「启动时调一次」，但**从来没有人调用**
+        // —— 等于一条只增不减的回收站，而 PRD 的「30 天保留」成了空话。
+        // 2026-12-07 核对文档时才发现。
+        //
+        // 刻意用 `let _ =` 忽略结果：清理失败（磁盘只读、库损坏）不能挡住启动，
+        // 用户打开应用是为了写东西，不是为了看删除历史过期。
+        let _ = db.cleanup_trash();
+
         Ok(db)
     }
 
@@ -246,20 +257,7 @@ impl Db {
 
         let tx = self.conn.transaction()?;
         // 落盘前把上一版存为历史版本
-        if !old.content.trim().is_empty() {
-            tx.execute(
-                "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
-                params![id, old.content, now],
-            )?;
-            // 只保留最近 5 版
-            tx.execute(
-                "DELETE FROM versions WHERE note_id = ?1 AND id NOT IN (
-                    SELECT id FROM versions WHERE note_id = ?1
-                    ORDER BY created_at DESC, id DESC LIMIT ?2
-                 )",
-                params![id, MAX_VERSIONS],
-            )?;
-        }
+        Self::push_version(&tx, id, &old.content, now)?;
 
         tx.execute(
             "UPDATE notes SET content = ?1, updated_at = ?2 WHERE id = ?3",
@@ -466,6 +464,34 @@ impl Db {
 
     // ---------- 历史版本 ----------
 
+    /// 往版本表里塞一条旧内容，并把超额的旧版本裁掉。
+    ///
+    /// 抽出来是因为有两条写入路径：`save()` 落盘前存旧版，
+    /// `restore_version()` 覆盖前存当前版。当初只有 `save()` 里写了裁剪，
+    /// `restore_version()` 那份是另抄一遍的，抄丢了 DELETE —— 于是
+    /// 「反复恢复旧版本」会让版本表一直长（`versions()` 查询自带 LIMIT 5，
+    /// 界面上完全看不出来）。两处共用这一份，就不会再各写各的。
+    ///
+    /// 空白内容直接跳过：历史面板里堆一串空白条目没有意义。
+    fn push_version(conn: &Connection, note_id: &str, content: &str, now: i64) -> AppResult<()> {
+        if content.trim().is_empty() {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
+            params![note_id, content, now],
+        )?;
+        // 只保留最近 5 版
+        conn.execute(
+            "DELETE FROM versions WHERE note_id = ?1 AND id NOT IN (
+                SELECT id FROM versions WHERE note_id = ?1
+                ORDER BY created_at DESC, id DESC LIMIT ?2
+             )",
+            params![note_id, MAX_VERSIONS],
+        )?;
+        Ok(())
+    }
+
     pub fn versions(&self, note_id: &str) -> AppResult<Vec<VersionItem>> {
         let mut stmt = self.conn.prepare(
             "SELECT content, created_at FROM versions
@@ -491,12 +517,8 @@ impl Db {
         let cur = cur.ok_or_else(|| AppError::NotFound(format!("便笺 {note_id}")))?;
 
         let tx = self.conn.transaction()?;
-        if !cur.content.trim().is_empty() {
-            tx.execute(
-                "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
-                params![note_id, cur.content, now],
-            )?;
-        }
+        // 先把当前内容存成一条版本，恢复才可反悔
+        Self::push_version(&tx, note_id, &cur.content, now)?;
         tx.execute(
             "UPDATE notes SET content = ?1, updated_at = ?2 WHERE id = ?3",
             params![content, now, note_id],
@@ -1002,6 +1024,76 @@ mod tests {
         assert_eq!(vs.len(), MAX_VERSIONS as usize);
     }
 
+    /// 恢复到历史版本之后，版本表也必须守住 5 版上限。
+    ///
+    /// `save()` 插入后会顺手 DELETE 掉超额的，`restore_version()` 是另一条
+    /// 独立的写入路径，当初漏了这一步。因为 `versions()` 查询自带
+    /// `LIMIT 5`，界面上永远只看到 5 条，**从 UI 完全看不出异常** ——
+    /// 只有直接数表里的行才会暴露：反复「恢复旧版本」会让这张表一直长。
+    #[test]
+    fn restore_version_keeps_versions() {
+        let mut db = tmp_db();
+        let n = db.create("v1", None, false).unwrap();
+        for i in 2..=7 {
+            db.save(&n.id, &format!("v{i}")).unwrap();
+        }
+        // 反复恢复到最早的那一版，每恢复一次就多插一条版本记录
+        for _ in 0..6 {
+            db.restore_version(&n.id, "v1").unwrap();
+        }
+
+        let rows: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM versions WHERE note_id = ?1",
+                params![n.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rows, MAX_VERSIONS,
+            "版本表涨到 {rows} 条，restore_version 没有裁剪"
+        );
+    }
+
+    /// 恢复语义：当前内容先入库，正文才被覆盖。
+    ///
+    /// 也就是「改错了能反悔」这件事必须双向 —— 恢复本身也要可反悔，
+    /// 否则点一下「恢复此版本」就把刚写的东西永久弄丢了。
+    #[test]
+    fn restore_version_saves_current_first() {
+        let mut db = tmp_db();
+        let n = db.create("原始", None, false).unwrap();
+        db.save(&n.id, "第二版").unwrap();
+
+        db.restore_version(&n.id, "原始").unwrap();
+
+        assert_eq!(db.get(&n.id).unwrap().unwrap().content, "原始");
+        let vs = db.versions(&n.id).unwrap();
+        assert!(
+            vs.iter().any(|v| v.content == "第二版"),
+            "被覆盖掉的「第二版」应留在历史里，实际版本表：{:?}",
+            vs.iter().map(|v| &v.content).collect::<Vec<_>>()
+        );
+    }
+
+    /// 空正文不写版本记录 —— 免得历史面板里堆一串空白条目。
+    #[test]
+    fn restore_version_skips_empty_current() {
+        let mut db = tmp_db();
+        let n = db.create("原始", None, false).unwrap();
+        db.restore_version(&n.id, "改过的").unwrap();
+
+        // 恢复完之后当前内容非空，但假设用户把它清空再恢复一次
+        db.save(&n.id, "   ").unwrap();
+        let before = db.versions(&n.id).unwrap().len();
+        db.restore_version(&n.id, "原始").unwrap();
+        // 只该多出「改过的」那条，空白的「   」不占版本
+        let after = db.versions(&n.id).unwrap();
+        assert_eq!(after.len(), before + 1);
+        assert!(after.iter().all(|v| !v.content.trim().is_empty()));
+    }
+
     #[test]
     fn trash_and_restore() {
         let mut db = tmp_db();
@@ -1021,6 +1113,115 @@ mod tests {
         db.purge(&n.id).unwrap();
         assert!(db.versions(&n.id).unwrap().is_empty());
         assert!(db.get(&n.id).unwrap().is_none());
+    }
+
+    /// 回收站 30 天自动清理。
+    ///
+    /// 这个函数原本是**死代码** —— 写好了、注释也写着「启动时调一次」，
+    /// 但 `Db::open()` 里没有调用，全仓也搜不到第二个引用。
+    /// 结果回收站只增不减，而 PRD 承诺的「30 天保留」是空话。
+    ///
+    /// 直接改 deleted_at 到 31 天前，避免测试里等时间。
+    #[test]
+    fn cleanup_trash_purges_older_than_30_days() {
+        let mut db = tmp_db();
+
+        let old = db.create("31 天前删的", None, false).unwrap();
+        db.trash(&old.id).unwrap();
+        // 31 天前
+        let old_ts = Utc::now().timestamp_millis() - 31 * 86_400_000;
+        db.conn
+            .execute(
+                "UPDATE notes SET deleted_at = ?1 WHERE id = ?2",
+                params![old_ts, old.id],
+            )
+            .unwrap();
+
+        let recent = db.create("刚删的", None, false).unwrap();
+        db.trash(&recent.id).unwrap();
+
+        let alive = db.create("还在的", None, false).unwrap();
+
+        let removed = db.cleanup_trash().unwrap();
+        assert_eq!(removed, 1, "只该清掉那条 31 天前的");
+
+        // 过期的那条连历史版本一起没了
+        assert!(db.get(&old.id).unwrap().is_none());
+        assert!(db.versions(&old.id).unwrap().is_empty());
+
+        // 刚删的仍在回收站，可以恢复
+        assert!(db.get(&recent.id).unwrap().is_some());
+        assert_eq!(db.list("", None, true).unwrap().len(), 1);
+
+        // 正常便笺不受影响
+        assert!(db.get(&alive.id).unwrap().is_some());
+    }
+
+    /// **这条才是真正能抓住「忘记调用」的测试。**
+    ///
+    /// 上面那条直接调 `cleanup_trash()`，只能证明函数本身正确 ——
+    /// 把 `Db::open()` 里那行注释掉，它照样绿。实测确认过：反向验证时
+    /// 前一条不掉红，正是因为它绕过了「有没有被调用」这个关键环节。
+    ///
+    /// 所以这里必须走 `open()`：写库 → 关闭 → 把 deleted_at 改成 31 天前
+    /// → 重新 `open()` → 断言那条已被清掉。忘接调用，这条立刻红。
+    #[test]
+    fn open_runs_cleanup_trash() {
+        let p = std::env::temp_dir().join(format!("nb-test-cleanup-{}.db", new_id()));
+
+        // 第一次打开：造一条已删除的便笺
+        let id = {
+            let mut db = Db::open(&p).unwrap();
+            let n = db.create("会被清掉的", None, false).unwrap();
+            db.trash(&n.id).unwrap();
+            n.id
+        };
+
+        // 直接改磁盘上的 deleted_at 到 31 天前（绕过 API，免得要等一个月）
+        {
+            let conn = rusqlite::Connection::open(&p).unwrap();
+            let ts = Utc::now().timestamp_millis() - 31 * 86_400_000;
+            conn.execute(
+                "UPDATE notes SET deleted_at = ?1 WHERE id = ?2",
+                params![ts, id],
+            )
+            .unwrap();
+        }
+
+        // 第二次打开：open() 内部应当已经跑过 cleanup
+        let db = Db::open(&p).unwrap();
+        assert!(
+            db.get(&id).unwrap().is_none(),
+            "Db::open 没有执行 cleanup_trash —— 回收站的 30 天保留是空话"
+        );
+    }
+
+    /// 清理失败不能挡住启动。这里用一个只读的库模拟「删不掉」，
+    /// 确认 `open_default` 那条路径不会因为 cleanup 出错而 panic。
+    ///
+    /// 直接测 `cleanup_trash` 在只读库上返回 Err 即可 —— `Db::open` 里
+    /// 用的是 `let _ =`，只要有 Err 就被吞掉。
+    #[test]
+    fn cleanup_trash_error_is_tolerated_not_fatal() {
+        let mut db = tmp_db();
+        let n = db.create("删掉的", None, false).unwrap();
+        db.trash(&n.id).unwrap();
+        let old_ts = Utc::now().timestamp_millis() - 31 * 86_400_000;
+        db.conn
+            .execute(
+                "UPDATE notes SET deleted_at = ?1 WHERE id = ?2",
+                params![old_ts, n.id],
+            )
+            .unwrap();
+
+        // 只读连接上的 DELETE 会失败
+        db.conn.pragma_update(None, "query_only", true).unwrap();
+        let r = db.cleanup_trash();
+        assert!(r.is_err(), "只读库上清理应当报错");
+
+        // 关键断言：报错之后库仍然可用，数据没有被半途改坏
+        db.conn.pragma_update(None, "query_only", false).unwrap();
+        assert!(db.get(&n.id).unwrap().is_some(), "失败时不该删掉任何东西");
     }
 
     #[test]

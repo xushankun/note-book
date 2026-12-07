@@ -41,12 +41,23 @@ npx tauri signer generate -w ~/.tauri/notes-book.key
 不设环境变量时 `tauri build` 会跳过签名步骤，产出的包客户端装不上。本地验证打包要这样：
 
 ```bash
-export TAURI_SIGNING_PRIVATE_KEY="$HOME/.tauri/notes-book.key"
+export TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/notes-book.key)"
 export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
 npm run tauri build
 ```
 
 CI 里由 Secret 自动注入，无需干预。
+
+> **路径要用 `cat` 读出来，别直接写路径。** `export TAURI_SIGNING_PRIVATE_KEY="$HOME/.tauri/notes-book.key"`
+> 传的是**路径字符串**而不是密钥内容，tauri 会把它当密钥解析然后失败（或静默产出坏签名）。
+
+> **重打包前先删旧的 `.sig`。** 这个坑真实踩过：v0.1.3 本地重打了一次包，
+> `.sig` 还是上一次的（16:33），`.exe` 已经是新的（17:04）。两个文件同时在
+> `bundle/nsis/` 下，文件名叫法一致，很容易被一起传上去 —— 而签名对不上，
+> **所有用户都会装不上更新**。CI 里有「校验更新签名产物」这一步兜住（会比对
+> 签名里的版本号），但本地手工传包没有任何保护。
+>
+> 手工传包前务必确认：`(Get-Item *.exe).LastWriteTime` 与 `.sig` 是同一次构建。
 
 ## 版本号
 
@@ -157,7 +168,10 @@ tag 推送
 > 具体条数不写在这里 —— 手写数字必然漂移（这个位置曾长期写着「152 条」而实际是 415）。
 > 要查当前数量，跑 `npm run check` 或看 README 的测试表。
 
-前 14 步是**质量门**：任何一步失败都不会产出 Release。宁可发布失败，不要发出一个跑不起来的安装包。
+从「校验 tag 与版本号」到「规范化资产名」全部是**质量门**：任何一步失败都不会产出 Release。
+宁可发布失败，不要发出一个跑不起来的安装包。
+
+（这里刻意不写「前 N 步」—— 步骤会增删，写死数字必然漂移。以上面那张图为准。）
 
 耗时参考：首次约 12–15 分钟（要编译全部 Rust 依赖），命中缓存后 8–12 分钟（多了 e2e 与备份测试，比只跑单元测试时慢约 2 分钟）。
 
