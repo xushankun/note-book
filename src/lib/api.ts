@@ -7,8 +7,10 @@ import type {
   ColorKey,
   Note,
   NoteSummary,
+  PendingUpdate,
   RestoreResult,
   Settings,
+  UpdateCheck,
   VersionItem,
 } from '../types'
 
@@ -83,4 +85,28 @@ export const api = {
   appInfo: () => invoke<AppInfo>('app_info'),
 
   frontendReady: () => invoke<void>('frontend_ready'),
+
+  // ---------- 应用更新 ----------
+
+  /** 查远程 Release。联网请求，失败会抛错（调用方要给出可操作提示）。 */
+  checkUpdate: () => invoke<UpdateCheck>('check_update'),
+
+  /** 读磁盘上已下载的更新。null = 没有缓存。 */
+  pendingUpdate: () => invoke<PendingUpdate | null>('pending_update'),
+
+  /**
+   * 下载更新。进度通过 `update://progress` 事件推送，不在这里返回。
+   * notes 会被一并存进缓存，供「暂不更新」之后再次查看。
+   */
+  downloadUpdate: (u: { version: string; url: string; size: number; sha256: string | null; notes: string }) =>
+    invoke<PendingUpdate>('download_update', u),
+
+  /** 启动安装器。返回后应立即退出进程，否则安装器覆盖不了 exe。 */
+  installUpdate: () => invoke<void>('install_update'),
+
+  /** 丢掉已下载的更新（连同安装包）。 */
+  discardUpdate: () => invoke<void>('discard_update'),
+
+  /** 退出进程。与关窗不同：关窗只是收进托盘，进程还在。 */
+  quitForUpdate: () => invoke<void>('quit_for_update'),
 }

@@ -688,6 +688,142 @@ kbd {
 .note-box .li { display: flex; gap: 6px; margin-top: 5px; }
 .note-box .li::before { content: '·'; color: var(--text-3); flex: 0 0 auto; }
 
+/* ---------- 更新 ---------- */
+
+.upd-panel {
+  margin-top: 10px;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-2);
+}
+
+/* 成功态（已是最新 / 安装中）不抢眼，只在左边给一道色条 */
+.upd-panel.upd-ok {
+  border-left: 3px solid var(--accent);
+}
+
+/* 待安装态需要被注意到：用户可能已经跳过好几次了 */
+.upd-panel.upd-ready {
+  border-color: var(--accent);
+}
+
+.upd-panel.upd-err {
+  border-color: var(--danger-soft);
+  border-left: 3px solid var(--danger);
+}
+
+.upd-title {
+  font-size: 13px;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.upd-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 20px;
+  background: var(--hover);
+  color: var(--text-2);
+  letter-spacing: 0.02em;
+}
+
+.upd-tag.new {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.upd-sub {
+  font-size: 11.5px;
+  color: var(--text-3);
+  margin-top: 4px;
+  line-height: 1.65;
+}
+
+.upd-hint {
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.7;
+  margin-top: 8px;
+}
+
+/* 更新日志：限高 + 滚动。Release 正文可能很长（v0.1.1 就写了三千多字），
+   全展开会把设置页撑成一条没有尽头的长条。 */
+.upd-notes {
+  margin-top: 9px;
+  max-height: 210px;
+  overflow-y: auto;
+  padding-right: 4px;
+  font-size: 12px;
+  line-height: 1.72;
+  color: var(--text-2);
+}
+
+.upd-notes .upd-h {
+  font-weight: 500;
+  color: var(--text);
+  margin: 9px 0 3px;
+  font-size: 12px;
+}
+
+.upd-notes .upd-h:first-child { margin-top: 0; }
+
+.upd-notes .upd-li {
+  display: flex;
+  gap: 6px;
+  margin: 2px 0;
+}
+
+.upd-notes .upd-li::before {
+  content: '·';
+  color: var(--text-3);
+  flex: 0 0 auto;
+}
+
+.upd-notes .upd-p { margin: 3px 0; }
+
+.upd-notes-empty {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.upd-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 11px;
+}
+
+/* 进度条。高度做小（4px），因为它是辅助信息，不该比按钮更显眼。 */
+.upd-bar {
+  height: 4px;
+  border-radius: 3px;
+  background: var(--hover);
+  overflow: hidden;
+  margin-top: 9px;
+}
+
+.upd-bar-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 3px;
+  transition: width 0.16s linear;
+}
+
+/* 总长度未知时的占位动画：来回滑动，避免看起来像卡死在 0% */
+.upd-bar-fill.indet {
+  width: 38%;
+  animation: upd-slide 1.15s ease-in-out infinite;
+}
+
+@keyframes upd-slide {
+  0% { margin-left: -38%; }
+  100% { margin-left: 100%; }
+}
+
 /* ---------- 提示 ---------- */
 
 .toast-wrap {

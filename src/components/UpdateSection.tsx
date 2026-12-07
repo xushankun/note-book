@@ -1,0 +1,363 @@
+/** 设置页的「更新」区块。
+ *
+ * 状态机（用户视角只有这一条主线）：
+ *
+ *   idle ──点「检查更新」──► checking ──┬─ 已最新 ──► upToDate
+ *                                       ├─ 有新版 ──► available ──下载──► downloading
+ *                                       └─ 出错 ────► error
+ *
+ *   downloading ──成功──► ready ──┬─「立即更新」──► installing ──► 进程退出
+ *                                 └─「暂不更新」──► ready（缓存保留）
+ *
+ * 关键约束：ready 状态必须能从磁盘恢复。用户在下载完关掉应用、
+ * 第二天再打开，设置页仍要显示「v0.1.2 已下载，可立即更新」。
+ * 所以初始状态由后端的 pending_update 决定，不依赖本次会话的内存。
+ */
+
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { api } from '../lib/api'
+import type { DownloadProgress, PendingUpdate, UpdateCheck } from '../types'
+import { EVENT_UPDATE_PROGRESS } from '../types'
+import type { Store } from '../hooks/useStore'
+import { IconDownload } from './icons'
+
+interface Props {
+  store: Store
+  /** 当前版本，用于「已是最新」文案 */
+  currentVersion: string | null
+}
+
+type Phase = 'idle' | 'checking' | 'upToDate' | 'available' | 'downloading' | 'ready' | 'installing'
+
+/** 启动安装器后、退出进程前的等待时间。导出是为了让测试对齐，不用猜。 */
+export const QUIT_DELAY_MS = 260
+
+function mb(bytes: number): string {
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+/** 更新日志用 markdown 写，但这里不做完整渲染：
+ * 只把 ### 标题、- 列表、`代码` 这几种最常见的语法处理掉，
+ * 其余按纯文本显示。引一个 markdown 库为这点内容不值得。 */
+function NotesBody({ text }: { text: string }) {
+  if (!text.trim()) {
+    return <div className="upd-notes-empty">这个版本没有附更新说明。</div>
+  }
+  return (
+    <div className="upd-notes">
+      {text.split(/\r?\n/).map((line, i) => {
+        const t = line.trim()
+        if (!t) return <div key={i} style={{ height: 6 }} />
+        if (t.startsWith('### ')) {
+          return (
+            <div key={i} className="upd-h">
+              {t.slice(4)}
+            </div>
+          )
+        }
+        if (t.startsWith('## ')) {
+          return (
+            <div key={i} className="upd-h">
+              {t.slice(3)}
+            </div>
+          )
+        }
+        if (t.startsWith('- ')) {
+          return (
+            <div key={i} className="upd-li">
+              {t.slice(2)}
+            </div>
+          )
+        }
+        // 代码块标记不显示，内容照常当普通行（更新日志里的代码块多为命令）
+        if (t.startsWith('```')) return null
+        return (
+          <div key={i} className="upd-p">
+            {t}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+export function UpdateSection({ store, currentVersion }: Props) {
+  const { actions } = store
+  const [phase, setPhase] = useState<Phase>('idle')
+  const [check, setCheck] = useState<UpdateCheck | null>(null)
+  const [pending, setPending] = useState<PendingUpdate | null>(null)
+  const [progress, setProgress] = useState<DownloadProgress | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  /** 组件卸载后不再 setState，否则 React 会警告（长下载中途关抽屉就会遇到）。 */
+  const alive = useRef(true)
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
+
+  // 打开设置页先看磁盘上有没有已下载的更新 —— 有就直接进 ready，
+  // 这样「昨天下了、今天再装」不用重新下载。
+  useEffect(() => {
+    void api
+      .pendingUpdate()
+      .then((p) => {
+        if (!alive.current || !p) return
+        setPending(p)
+        setPhase('ready')
+      })
+      .catch(() => {
+        // 读缓存失败不影响主流程（比如目录权限异常），静默降级到 idle
+      })
+  }, [])
+
+  // 订阅下载进度。只在下拉期间有效，卸载时解绑。
+  useEffect(() => {
+    let un: UnlistenFn | undefined
+    void listen<DownloadProgress>(EVENT_UPDATE_PROGRESS, (e) => {
+      if (!alive.current) return
+      setProgress(e.payload)
+    }).then((fn) => {
+      un = fn
+    })
+    return () => {
+      un?.()
+    }
+  }, [])
+
+  const doCheck = useCallback(async () => {
+    setPhase('checking')
+    setError(null)
+    try {
+      const r = await api.checkUpdate()
+      if (!alive.current) return
+      setCheck(r)
+
+      // 远端有更新且本地已缓存同一版本 → 直接进 ready，
+      // 不必让用户再点一次下载（他已经下过了）
+      const cached = await api.pendingUpdate().catch(() => null)
+      if (!alive.current) return
+      if (cached) {
+        setPending(cached)
+      }
+
+      if (r.available) {
+        setPhase(cached && cached.version === r.latest ? 'ready' : 'available')
+      } else {
+        setPhase('upToDate')
+        // 已经是最新时，磁盘上残留的旧版本缓存应该清掉：
+        // 它比当前版本还旧，留着既占地方又可能被误点安装
+        if (cached) {
+          void api.discardUpdate().catch(() => {})
+          setPending(null)
+        }
+      }
+    } catch (e) {
+      if (!alive.current) return
+      setError(String(e))
+      setPhase('idle')
+    }
+  }, [])
+
+  const doDownload = useCallback(async () => {
+    if (!check) return
+    setPhase('downloading')
+    setError(null)
+    setProgress({ downloaded: 0, total: check.size })
+    try {
+      const p = await api.downloadUpdate({
+        version: check.latest,
+        url: check.url,
+        size: check.size,
+        sha256: check.sha256,
+        notes: check.notes,
+      })
+      if (!alive.current) return
+      setPending(p)
+      setProgress(null)
+      setPhase('ready')
+      actions.toast(`v${p.version} 已下载`, '可以现在更新，也可以稍后再更新')
+    } catch (e) {
+      if (!alive.current) return
+      setProgress(null)
+      setError(String(e))
+      setPhase('available')
+    }
+  }, [check, actions])
+
+  const doInstall = useCallback(async () => {
+    setPhase('installing')
+    setError(null)
+    try {
+      await api.installUpdate()
+      actions.toast('正在安装更新', '应用即将关闭，安装完成后请重新打开')
+      // 给 toast 一点时间渲染，再退出。安装器已经在跑了，
+      // 这里只是让本进程让出 exe 的占用。
+      //
+      // 延迟值单独导出：测试要断言「先渲染提示、后退出」这个顺序，
+      // 硬编码在组件里会让测试只能靠猜。260ms 够 React 提交一次渲染，
+      // 又不至于让用户觉得点了没反应。
+      window.setTimeout(() => {
+        void api.quitForUpdate().catch(() => {})
+      }, QUIT_DELAY_MS)
+    } catch (e) {
+      if (!alive.current) return
+      setError(String(e))
+      setPhase('ready')
+    }
+  }, [actions])
+
+  /** 暂不更新：只改 UI 状态，磁盘缓存一点不动。 */
+  const postpone = useCallback(() => {
+    actions.toast('已跳过本次更新', '安装包已保留，随时可在设置里点「立即更新」')
+    setPhase('ready')
+  }, [actions])
+
+  const discard = useCallback(async () => {
+    try {
+      await api.discardUpdate()
+      if (!alive.current) return
+      setPending(null)
+      setPhase(check?.available ? 'available' : 'idle')
+      actions.toast('已删除下载的安装包')
+    } catch (e) {
+      actions.toast('删除失败', String(e))
+    }
+  }, [actions, check])
+
+  const pct =
+    progress && progress.total > 0
+      ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100))
+      : null
+
+  const busy = phase === 'downloading' || phase === 'installing' || phase === 'checking'
+
+  return (
+    <div className="sec">
+      <div className="sec-t">更新</div>
+
+      {/* ---- 版本行 ---- */}
+      <div className="row">
+        <div>
+          <div className="lbl">当前版本</div>
+          <div className="desc">
+            {currentVersion ? `v${currentVersion}` : '—'}
+            {pending ? ` · 已下载 v${pending.version}` : ''}
+          </div>
+        </div>
+        <button className="btn" disabled={busy} onClick={() => void doCheck()}>
+          {phase === 'checking' ? '检查中…' : '检查更新'}
+        </button>
+      </div>
+
+      {/* ---- 已是最新 ---- */}
+      {phase === 'upToDate' && check && (
+        <div className="upd-panel upd-ok">
+          <div className="upd-title">
+            已是最新版本
+            <span className="upd-tag">v{check.current}</span>
+          </div>
+          <div className="upd-sub">当前已是最新版本，无需更新。</div>
+        </div>
+      )}
+
+      {/* ---- 发现新版本（未下载）---- */}
+      {phase === 'available' && check && (
+        <div className="upd-panel">
+          <div className="upd-title">
+            发现新版本
+            <span className="upd-tag new">v{check.latest}</span>
+          </div>
+          <div className="upd-sub">
+            当前 v{check.current} · 安装包 {mb(check.size)}
+          </div>
+          <NotesBody text={check.notes} />
+          <div className="upd-actions">
+            <button className="btn" onClick={() => void doDownload()}>
+              <IconDownload size={15} />
+              下载更新
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ---- 下载中 ---- */}
+      {phase === 'downloading' && (
+        <div className="upd-panel">
+          <div className="upd-title">正在下载 v{check?.latest}</div>
+          <div className="upd-bar">
+            <div
+              className={`upd-bar-fill${pct === null ? ' indet' : ''}`}
+              style={pct === null ? undefined : { width: `${pct}%` }}
+            />
+          </div>
+          <div className="upd-sub">
+            {progress
+              ? pct === null
+                ? `${mb(progress.downloaded)} / ${mb(progress.total)}`
+                : `${pct}% · ${mb(progress.downloaded)} / ${mb(progress.total)}`
+              : '准备中…'}
+          </div>
+        </div>
+      )}
+
+      {/* ---- 已下载，等用户决定 ---- */}
+      {phase === 'ready' && pending && (
+        <div className="upd-panel upd-ready">
+          <div className="upd-title">
+            v{pending.version} 已下载
+            <span className="upd-tag new">待安装</span>
+          </div>
+          <div className="upd-sub">
+            安装包 {mb(pending.size)} 已保存在本地，随时可以安装。
+          </div>
+          {pending.notes && <NotesBody text={pending.notes} />}
+          <div className="upd-actions">
+            <button className="btn" onClick={() => void doInstall()}>
+              立即更新
+            </button>
+            <button className="btn ghost" onClick={postpone}>
+              暂不更新
+            </button>
+            <button className="btn ghost" onClick={() => void discard()}>
+              删除安装包
+            </button>
+          </div>
+          <div className="upd-hint">
+            点「立即更新」后应用会关闭并自动完成安装，重新打开即是新版本。便笺数据不受影响。
+          </div>
+        </div>
+      )}
+
+      {/* ---- 安装中 ---- */}
+      {phase === 'installing' && (
+        <div className="upd-panel upd-ok">
+          <div className="upd-title">正在安装…</div>
+          <div className="upd-sub">应用即将关闭，请稍候重新打开。</div>
+        </div>
+      )}
+
+      {/* ---- 错误 ---- */}
+      {error && (
+        <div className="upd-panel upd-err">
+          <div className="upd-title">出错了</div>
+          <div className="upd-sub" style={{ whiteSpace: 'pre-wrap' }}>
+            {error}
+          </div>
+          <div className="upd-actions">
+            <button className="btn ghost" onClick={() => setError(null)}>
+              知道了
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="upd-hint" style={{ marginTop: 8 }}>
+        更新包会做 SHA256 与数字签名双重校验，校验不通过不会安装。
+      </div>
+    </div>
+  )
+}

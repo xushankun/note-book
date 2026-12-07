@@ -25,6 +25,13 @@ chrono = { version = "0.4", features = ["serde"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 open = "5"
 
+# 应用更新：HTTP + 哈希 + 签名校验
+# ureq 而非 reqwest：只需要同步请求，不需要 tokio 运行时；
+# 体积小一个数量级，且 ureq 3 自带 rustls，不依赖系统 OpenSSL。
+ureq = { version = "3", features = ["json"] }
+sha2 = "0.10"
+minisign-verify = "0.3"
+
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 

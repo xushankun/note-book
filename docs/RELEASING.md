@@ -6,6 +6,48 @@
 
 这样设计的原因：`main` 上随时可能有不完整的提交，而 tag 是一次明确的"我要发这个版本"的声明。把发布权从"提交"收窄到"打标签"，等于把"能构建"和"该发布"分开。
 
+## 更新签名（重要，且只有一次）
+
+应用内「检查更新」靠**数字签名**判断安装包是不是我们发的。没有签名，客户端会拒绝安装 —— 这是防止有人伪造一个"新版本"把你的数据带走。
+
+签名用 minisign 密钥对：
+
+- **公钥**内置在 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`，随安装包分发，公开无妨
+- **私钥**只存在于两处：你的本机 `~/.tauri/notes-book.key`，以及 GitHub 仓库 Secret
+
+### 首次配置（已完成，此处仅备查）
+
+```bash
+npx tauri signer generate -w ~/.tauri/notes-book.key
+# 把 ~/.tauri/notes-book.key.pub 的内容填进 tauri.conf.json 的 pubkey
+# 把 ~/.tauri/notes-book.key 的全文（含 BEGIN/END 行）填进 GitHub Secret
+```
+
+仓库 → Settings → Secrets and variables → Actions，需要两个：
+
+| Secret | 值 |
+|---|---|
+| `TAURI_SIGNING_PRIVATE_KEY` | 私钥文件全文 |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 私钥密码；生成时没设密码就留空字符串 |
+
+> **私钥丢了会怎样**：已发布的客户端只认旧公钥，你换新密钥对之后，那些客户端永远收不到更新（会一直提示"签名校验未通过"）。只能让用户手动重新下载安装包。
+>
+> 所以 `~/.tauri/notes-book.key` 必须备份 —— 至少再存一份到密码管理器或离线介质。它比代码重要。
+
+> **私钥绝不能进仓库**。`.gitignore` 里没有它（因为它在用户目录下，本来就不在仓库范围内），但别手动 `cp` 进去。
+
+### 本地打包也要签名
+
+不设环境变量时 `tauri build` 会跳过签名步骤，产出的包客户端装不上。本地验证打包要这样：
+
+```bash
+export TAURI_SIGNING_PRIVATE_KEY="$HOME/.tauri/notes-book.key"
+export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
+npm run tauri build
+```
+
+CI 里由 Secret 自动注入，无需干预。
+
 ## 版本号
 
 三处必须一致，否则流水线在第一个质量门就失败：
@@ -105,7 +147,8 @@ tag 推送
   ├─ e2e.mjs（真实 WebView2）
   ├─ backup_test.mjs（WAL 陷阱 / 损坏备份拒绝）
   ├─ 组装 Release 说明（手写文件优先，否则 git log）
-  ├─ tauri-action：构建 NSIS 安装包 + 创建 Release
+  ├─ tauri-action：构建 NSIS 安装包 + 签名 + 创建 Release
+  ├─ 校验更新签名产物（.sig 存在、格式对、公钥对得上）
   ├─ gh release edit：用仓库文件覆盖正文，保证逐字一致
   ├─ verify:bundle（体积、图标、前端资源相对路径）
   └─ 规范化资产名为纯 ASCII

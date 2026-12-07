@@ -1,8 +1,9 @@
 //! 对前端暴露的命令层。这一层只做参数转换与状态加锁，业务逻辑在 core/。
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 use crate::core::db::Db;
+use crate::core::update::{self, DownloadProgress, PendingUpdate, UpdateCheck};
 use crate::model::{
     AppInfo, BackupResult, Note, NoteSummary, RemindState, RestoreResult, Settings, VersionItem,
 };
@@ -216,4 +217,123 @@ pub fn frontend_ready(app: AppHandle) -> Result<(), String> {
         let _ = w.set_focus();
     }
     Ok(())
+}
+
+// ---------- 应用更新 ----------
+//
+// 前端只负责展示与转发，所有判断都在 core::update 里：
+// 版本比较、下载校验、缓存有效性。命令层不重复实现这些逻辑，
+// 否则「界面上说已是最新」和「实际有新版」就可能因为两处判断不一致而打架。
+
+/// 下载进度事件名。前端 `listen(EVENT_UPDATE_PROGRESS, ...)` 对接。
+const EVENT_UPDATE_PROGRESS: &str = "update://progress";
+
+/// 取数据目录。更新缓存放在数据目录下，与 notes.db 同级。
+fn data_dir_of(state: &State<'_, AppState>) -> Result<std::path::PathBuf, String> {
+    let guard = state.db.lock().map_err(|e| format!("数据库锁不可用：{e}"))?;
+    Ok(guard.data_dir().to_path_buf())
+}
+
+/// 内置公钥。与 tauri.conf.json 里的一致，用于校验安装包签名。
+///
+/// 这里再写一份而不从配置读：配置是运行时文件，理论上可被替换；
+/// 编译期常量才是「改不了」的信任根。两处都改才生效，改错一处签名就过不了，
+/// 属于「失败得响亮」而不是「悄悄放宽」。
+const UPDATE_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIxQjkwOEZBRjVGMENCMkIKUldRcnkvRDErZ2k1c2NnU1Bpby9mOENDSDBGNWI2MWdobHQ0SHUwcVZxRnhYV0NWRVFsQjNNRy8K";
+
+/// 检查更新。`available` 决定前端显示「已是最新」还是「发现新版本」。
+#[tauri::command]
+pub async fn check_update(state: State<'_, AppState>) -> Result<UpdateCheck, String> {
+    let dir = data_dir_of(&state)?;
+    let current = env!("CARGO_PKG_VERSION");
+    tauri::async_runtime::spawn_blocking(move || update::check(current, &dir))
+        .await
+        .map_err(|e| format!("检查更新任务失败：{e}"))?
+        .map_err(|e| e.to_string())
+}
+
+/// 读已下载但未安装的更新。返回 None 表示磁盘上没有缓存。
+#[tauri::command]
+pub fn pending_update(state: State<'_, AppState>) -> Result<Option<PendingUpdate>, String> {
+    let dir = data_dir_of(&state)?;
+    Ok(update::load_pending(&dir))
+}
+
+/// 下载更新。
+///
+/// 下载是阻塞 IO，必须放 spawn_blocking，否则会卡住 Tauri 的主线程 ——
+/// 表现就是整个窗口无响应（Windows 会把它标成「未响应」）。
+///
+/// 进度通过事件推送而不是回调返回值：一次下载几十次进度更新，
+/// 用 invoke 的返回值表达不了过程，只能用事件。
+#[tauri::command]
+pub async fn download_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    version: String,
+    url: String,
+    size: u64,
+    sha256: Option<String>,
+    notes: String,
+) -> Result<PendingUpdate, String> {
+    let dir = data_dir_of(&state)?;
+
+    // 下新版前清旧包，避免 updates/ 越堆越多
+    update::prune_old(&dir, Some(&version));
+
+    let handle = app.clone();
+    let mut pending = tauri::async_runtime::spawn_blocking(move || {
+        update::download(
+            &version,
+            &url,
+            size,
+            sha256.as_deref(),
+            &dir,
+            UPDATE_PUBKEY,
+            |p: DownloadProgress| {
+                // 进度事件发失败不算错误：窗口可能刚好关掉了，下载本身该继续
+                let _ = handle.emit(EVENT_UPDATE_PROGRESS, p);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("下载任务失败：{e}"))?
+    .map_err(|e| e.to_string())?;
+
+    // 更新日志在下载时一并存下来：用户选了「暂不更新」，
+    // 明天再打开设置页仍要能看到「这次要更新什么」，不能只剩一个版本号。
+    pending.notes = notes;
+    let dir2 = data_dir_of(&state)?;
+    update::save_pending(&dir2, &pending).map_err(|e| e.to_string())?;
+
+    Ok(pending)
+}
+
+/// 启动安装器。成功返回后前端应立刻关闭窗口/退出应用。
+#[tauri::command]
+pub async fn install_update(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = data_dir_of(&state)?;
+    let pending = update::load_pending(&dir)
+        .ok_or_else(|| "没有已下载的更新。请先下载".to_string())?;
+
+    tauri::async_runtime::spawn_blocking(move || update::install(&pending))
+        .await
+        .map_err(|e| format!("安装任务失败：{e}"))?
+        .map_err(|e| e.to_string())
+}
+
+/// 丢弃已下载的更新（用户主动清理）。
+#[tauri::command]
+pub fn discard_update(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = data_dir_of(&state)?;
+    update::clear_pending(&dir).map_err(|e| e.to_string())
+}
+
+/// 退出应用，交给安装器接手。
+///
+/// 单独的 `exit` 而不是复用前端 `window.close()`：那个是「收进托盘」，
+/// 进程还活着，安装器就没法覆盖 exe，更新会静默失败。
+#[tauri::command]
+pub fn quit_for_update(app: AppHandle) {
+    app.exit(0);
 }

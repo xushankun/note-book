@@ -67,6 +67,44 @@ export interface RestoreResult {
   sourceCount: number
 }
 
+/** 检查更新的结果。与 Rust 的 UpdateCheck 一一对应。 */
+export interface UpdateCheck {
+  /** 远端是否有比当前更新的版本 */
+  available: boolean
+  /** 本地版本 */
+  current: string
+  /** 远端最新版本（已去掉 v 前缀） */
+  latest: string
+  /** Release 正文，即更新日志；可能为空 */
+  notes: string
+  /** 安装包下载地址 */
+  url: string
+  /** 安装包字节数 */
+  size: number
+  /** 安装包 SHA256（可能为空：老版本 Release 没有 digest） */
+  sha256: string | null
+  /** 该版本是否已经在本地缓存 */
+  downloaded: boolean
+}
+
+/** 已下载但尚未安装的更新。缓存常驻，随时可装。 */
+export interface PendingUpdate {
+  version: string
+  /** 安装包绝对路径 */
+  installer: string
+  size: number
+  sha256: string | null
+  /** 下载时一并存下的更新日志，暂不更新也还能看到改了什么 */
+  notes: string
+  downloadedAt: number
+}
+
+/** 下载进度（事件 payload） */
+export interface DownloadProgress {
+  downloaded: number
+  total: number
+}
+
 export const COLORS: ColorKey[] = ['yellow', 'blue', 'green', 'pink', 'orange', 'purple']
 
 export const COLOR_LABEL: Record<ColorKey, string> = {
@@ -80,3 +118,6 @@ export const COLOR_LABEL: Record<ColorKey, string> = {
 
 /** 后端事件名。与 tray.rs 的常量保持一致。 */
 export const EVENT_CAPTURE = 'tray://capture'
+
+/** 下载进度事件。与 commands.rs 的 EVENT_UPDATE_PROGRESS 保持一致。 */
+export const EVENT_UPDATE_PROGRESS = 'update://progress'

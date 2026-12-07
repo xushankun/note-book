@@ -53,6 +53,14 @@ const api = vi.hoisted(() => ({
   restoreVersion: vi.fn(),
   getSettings: vi.fn(),
   updateSettings: vi.fn(),
+  // 设置抽屉里的 UpdateSection 一挂载就会调这几个。缺了会在
+  // 「点设置打开抽屉」这类与更新无关的用例里抛 not a function。
+  pendingUpdate: vi.fn(async () => null),
+  checkUpdate: vi.fn(),
+  downloadUpdate: vi.fn(),
+  installUpdate: vi.fn(),
+  discardUpdate: vi.fn(),
+  quitForUpdate: vi.fn(),
 }))
 vi.mock('./lib/api', () => ({ api }))
 

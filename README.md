@@ -169,9 +169,9 @@ npm run regress -- --no-e2e  # 单元 + Rust（改后端时用）
 ════════════════════════════════════════
  回归结果  通过   3/3 层   64s
 ════════════════════════════════════════
- ✓ 单元    415 条通过      覆盖 98.53%    24.9s
- ✓ e2e   32/32 通过                    35.6s
- ✓ Rust  40 条通过                     3.3s
+ ✓ 单元    440 条通过      覆盖 98.24%    21.0s
+ ✓ e2e   41/41 通过                    35.6s
+ ✓ Rust  72 条通过                     3.3s
 ════════════════════════════════════════
 ```
 
@@ -193,7 +193,7 @@ e2e 只在「源码比 exe 新」时才构建（否则直接跑，36 秒），�
 ```bash
 npm run check                # 类型检查 + 单元测试 + 覆盖率门槛
 npm run e2e:dev              # 端到端（自动按需构建，35~60s）
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（40 条）
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（72 条）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（6 项）
 ```
@@ -213,7 +213,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 前端测试
 
-415 条，分三类：
+440 条，分三类：
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
@@ -232,6 +232,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `src/components/Overlays.test.tsx` | 37 | **Confirm 的 Esc/遮罩/Enter**、Drawer、右键菜单贴边与外部关闭、提醒浮层、Toast、撤销条 |
 | `src/components/TrashDrawer.test.tsx` | 17 | 加载态不显示「空」、**彻底删除与清空都要二次确认**、取消不执行、失败可重试 |
 | `src/components/SettingsDrawer.test.tsx` | 30 | **恢复必二次确认且提示自动备份**、自启失败如实回填、备份校验失败额外警告、WAL 合并后才开目录 |
+| `src/components/UpdateSection.test.tsx` | 25 | **「暂不更新」绝不删缓存**、重启后仍能装已下载的包、最新时清理旧包、下载失败可重试、安装失败不假装成功、下载进度与不确定进度 |
 | `src/components/CaptureOverlay.test.tsx` | 14 | **中文输入法选词时 Enter 不提交**、Shift+Enter 换行、空内容不产生空便笺、长内容截到 40 字 |
 | `src/components/HistoryDrawer.test.tsx` | 14 | 回滚必确认且写明「当前内容会保留」、回滚的是选中那版而非第一条、失败不关闭 |
 | `src/App.test.tsx` | 43 | 快捷键分发、**Ctrl+Z 在正文框里不抢编辑器撤销**、删除→撤销、搜索后编辑区跟随、托盘事件、关窗前落盘、右键改色、抽屉回滚后刷新 |
@@ -279,13 +280,14 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### Rust 测试
 
-37 条，分两层：
+72 条，分两层：
 
 | 位置 | 条数 | 覆盖什么 |
 |---|---|---|
 | `core/db.rs` | 11 | 建库、软删恢复、彻底删除、置顶排序、搜索、版本保留上限、**WAL 未合并时备份仍完整**、设置 JSON 损坏兜底 |
 | `core/text.rs` | 8 | 标题提取（去 Markdown 前缀、跳过空行、截断）、待办计数、摘要多字节处理 |
 | `commands_test.rs` | 18 | 命令层的**参数默认值语义**、导出 front-matter 拼装与转义、错误文案可读性、提醒状态迁移、备份恢复异常路径 |
+| `core/update.rs` | 35 | 版本比较（多位数字、v 前缀、预发布后缀）、资产挑选不误匹配相邻版本、SHA256 已知向量、**真实 tauri 签名的通过与被篡改拒绝**、pending 缓存的往返/失效/清理、真实网络检查更新 |
 
 `commands_test.rs` 放在 `src/` 下而不是 `tests/` 目录，因为 `core` / `error` 是私有模块，外部集成测试访问不到。
 

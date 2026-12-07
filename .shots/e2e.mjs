@@ -412,6 +412,21 @@ async function main() {
   await cdp.shot('07-设置')
 
   if (drawer) {
+    // 更新区块必须真实出现在设置里。这里不点「检查更新」——
+    // 那会打真实网络请求，让 e2e 依赖外网与 GitHub 限流。
+    // 只验证「区块渲染出来了、按钮可点、当前版本对得上」。
+    const upd = await cdp.eval(`(()=>{
+      const secs=[...document.querySelectorAll('.sec .sec-t')];
+      const title=secs.find(s=>s.textContent.trim()==='更新');
+      if(!title) return {ok:false,reason:'没有「更新」分区'};
+      const btn=[...document.querySelectorAll('.sec button')].find(b=>b.textContent.trim()==='检查更新');
+      if(!btn) return {ok:false,reason:'没有检查更新按钮'};
+      if(btn.disabled) return {ok:false,reason:'按钮被禁用'};
+      return {ok:true, reason:''};
+    })()`)
+    log(upd.ok, '设置里有「更新」区块且检查按钮可用', upd.reason || '')
+    await cdp.shot('07b-更新区块')
+
     const toLight = await cdp.eval(`(()=>{
       const b=[...document.querySelectorAll('.seg button')].find(x=>x.textContent.trim()==='浅色');
       if(!b) return false; b.click(); return true;

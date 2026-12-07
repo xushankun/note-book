@@ -26,8 +26,22 @@ const api = vi.hoisted(() => ({
   appInfo: vi.fn(),
   revealDataDir: vi.fn(),
   checkpointWal: vi.fn(),
+  // 更新相关：设置页里的 UpdateSection 一挂载就会调 pendingUpdate，
+  // 缺了会直接抛 "not a function" 把整个抽屉的测试都带崩。
+  pendingUpdate: vi.fn(),
+  checkUpdate: vi.fn(),
+  downloadUpdate: vi.fn(),
+  installUpdate: vi.fn(),
+  discardUpdate: vi.fn(),
+  quitForUpdate: vi.fn(),
 }))
 vi.mock('../lib/api', () => ({ api }))
+
+// UpdateSection 订阅下载进度事件。jsdom 里没有 Tauri 的 IPC，
+// 这里给一个永远解绑的空实现，让 listen 能正常 resolve。
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async () => () => {}),
+}))
 
 const dlg = vi.hoisted(() => ({
   save: vi.fn(),
@@ -89,6 +103,14 @@ beforeEach(() => {
   api.appInfo.mockReset().mockResolvedValue(info())
   api.revealDataDir.mockReset().mockResolvedValue(undefined)
   api.checkpointWal.mockReset().mockResolvedValue(undefined)
+  // 默认「磁盘上没有已下载的更新」——绝大多数用例都不关心更新功能，
+  // 不设这个默认值会让 UpdateSection 的挂载请求变成 undefined.then 报错
+  api.pendingUpdate.mockReset().mockResolvedValue(null)
+  api.checkUpdate.mockReset()
+  api.downloadUpdate.mockReset()
+  api.installUpdate.mockReset().mockResolvedValue(undefined)
+  api.discardUpdate.mockReset().mockResolvedValue(undefined)
+  api.quitForUpdate.mockReset().mockResolvedValue(undefined)
   dlg.save.mockReset().mockResolvedValue('D:/b.nbbackup')
   dlg.open.mockReset().mockResolvedValue('D:/dir')
   vi.spyOn(window, 'confirm').mockReset()

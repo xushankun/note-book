@@ -180,9 +180,17 @@ jobs:
       # ---------- 打包并发布 ----------
 
       - name: 构建安装包并创建 Release
+        # 同时产出更新签名：createUpdaterArtifacts 已开（tauri.conf.json），
+        # 私钥通过 TAURI_SIGNING_PRIVATE_KEY 注入，tauri 会为 NSIS 包生成
+        # `note-book_<版本>_x64-setup.exe.sig`，客户端内置公钥校验该签名。
+        #
+        # 私钥绝不能进仓库。缺 Secret 时这一步会失败 —— 这是刻意的：
+        # 没有签名的包客户端会拒绝安装，发出去等于白发。
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: '便笺 v${{ steps.version.outputs.version }}'
@@ -190,6 +198,55 @@ jobs:
           releaseDraft: false
           prerelease: false
           args: --bundles nsis
+
+      - name: 校验更新签名产物
+        # 三件事一起查：
+        #   1. .sig 真的产出了（签名步骤没被静默跳过）
+        #   2. .sig 里能解出 tauri 签名格式（不是空文件/半截文件）
+        #   3. 签名里的版本号与 tag 一致（防止拿旧包签名）
+        #
+        # 注意：这一步在「资产改名」之前，此时文件名还是 NSIS 的原始中文名
+        # （便笺_0.1.1_x64-setup.exe），改名是后面 `gh api PATCH` 才做的。
+        # 所以这里按 *.sig 通配找，不硬编码前缀 —— 硬编码会让本该通过的步骤误报。
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ steps.version.outputs.version }}'
+          $dir = 'src-tauri/target/release/bundle/nsis'
+
+          $sigs = @(Get-ChildItem $dir -Filter *.sig -ErrorAction SilentlyContinue)
+          if ($sigs.Count -eq 0) {
+            throw "没有产出 .sig。检查仓库 Secret TAURI_SIGNING_PRIVATE_KEY 是否已配置"
+          }
+          if ($sigs.Count -gt 1) {
+            throw "产出了 $($sigs.Count) 个签名，无法确定哪个对应安装包：$($sigs.Name -join ', ')"
+          }
+
+          $sig = $sigs[0]
+          $raw = (Get-Content $sig.FullName -Raw).Trim()
+          if ($raw.Length -lt 100) {
+            throw ".sig 内容过短（$($raw.Length) 字符），签名可能是空的"
+          }
+
+          # 解开 base64，验证是 tauri 的 minisign 签名结构
+          $text = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($raw))
+          if ($text -notmatch 'untrusted comment: signature from tauri secret key') {
+            throw ".sig 解出来不像 tauri 签名。前 80 字符：$($text.Substring(0,[Math]::Min(80,$text.Length)))"
+          }
+          if ($text -notmatch "version:$([regex]::Escape($ver))") {
+            throw ".sig 里的版本不是 $ver。很可能是打错包或复用了旧产物。签名内容：$text"
+          }
+
+          # 签名对应的安装包必须真的存在
+          $exeName = $sig.Name -replace '\.sig$', ''
+          $exe = Join-Path $dir $exeName
+          if (-not (Test-Path $exe)) {
+            throw "有签名但找不到对应安装包：$exeName"
+          }
+
+          Write-Output "签名校验通过：$($sig.Name)"
+          Write-Output ("  安装包 {0:N2} MB" -f ((Get-Item $exe).Length / 1MB))
+          Write-Output "  签名 $($raw.Length) 字符，版本 $ver"
 
       - name: 写入完整 Release 说明
         # Release 正文以仓库内的 Markdown 为准，保证线上文案与版本库逐字一致。
@@ -261,9 +318,30 @@ jobs:
             throw "仍有 $($bad.Count) 个资产名没改成 ASCII：$($bad.name -join ', ')"
           }
 
+          # 更新链路的硬约束：.sig 必须与 .exe 同名（只多一个 .sig 后缀）。
+          # 客户端是拿安装包 URL 直接拼 `.sig` 去取的，两者名字不一致就永远取不到签名，
+          # 表现是「下载完成但校验失败」——这一步在这里先拦住。
+          #
+          # 单独加这条是因为曾经踩过：重命名只处理 `^_` 开头的资产，
+          # `便笺_0.1.1_x64-setup.exe.sig` 上传后变成 `_0.1.1_x64-setup.exe.sig`，
+          # 会被一起改名成 `note-book_0.1.1_x64-setup.exe.sig`；
+          # 但如果哪天 tauri 换了签名文件的命名方式，这里就会静默失配。
+          $exeNames = @($after.assets | Where-Object { $_.name -like '*.exe' } | ForEach-Object { $_.name })
+          $sigNames = @($after.assets | Where-Object { $_.name -like '*.sig' } | ForEach-Object { $_.name })
+          foreach ($e in $exeNames) {
+            if ($sigNames -notcontains "$e.sig") {
+              throw "安装包 $e 没有同名签名 $e.sig。当前签名资产：$($sigNames -join ', ')。客户端会因取不到签名而拒绝安装"
+            }
+          }
+          if ($sigNames.Count -eq 0) {
+            throw '没有任何 .sig 资产。更新功能会完全失效'
+          }
+
           Write-Output ''
           Write-Output '=== 最终资产 ==='
           gh release view $tag --json assets --jq '.assets[] | "\(.name)  \(.size) bytes"'
+          Write-Output ''
+          Write-Output "配对检查通过：$($sigNames.Count) 个签名与安装包一一对应"
 
       - name: 汇总产物
         shell: pwsh

@@ -11,6 +11,7 @@ import type { FontSize, ThemeMode } from '../types'
 import type { Store } from '../hooks/useStore'
 import { Drawer, IconPin, Row, Seg } from './Overlays'
 import { IconDownload, IconFolder, ICON } from './icons'
+import { UpdateSection } from './UpdateSection'
 
 interface Props {
   store: Store
@@ -253,16 +254,18 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
 
       <div className="sec">
         <div className="sec-t">关于</div>
-        <Row label={info ? `便笺 ${info.version}` : '便笺'} desc="本地存储，不联网，无账号">
+        <Row label={info ? `便笺 ${info.version}` : '便笺'} desc="本地存储，数据不离开这台电脑">
           <span className="val">Tauri + SQLite</span>
         </Row>
         <div className="note-box" style={{ marginTop: 8 }}>
           <b>数据完全在你的电脑上</b>
-          <div className="li">不上传任何内容，不需要登录</div>
+          <div className="li">便笺内容不上传；只有你点「检查更新」时才会访问 GitHub</div>
           <div className="li">卸载前请先做一次整库备份</div>
           <div className="li">备份文件是 zip 封装，内含数据库和清单</div>
         </div>
       </div>
+
+      <UpdateSection store={store} currentVersion={info?.version ?? null} />
 
       <div style={{ padding: '16px 0 8px', textAlign: 'center', color: 'var(--text-3)', fontSize: 11 }}>
         <IconPin size={ICON.sm} /> 便笺 · 随手记，随时找

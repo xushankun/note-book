@@ -126,6 +126,13 @@ pub fn run() {
             commands::reveal_data_dir,
             commands::app_info,
             commands::frontend_ready,
+            // 应用更新
+            commands::check_update,
+            commands::pending_update,
+            commands::download_update,
+            commands::install_update,
+            commands::discard_update,
+            commands::quit_for_update,
         ])
         .run(tauri::generate_context!())
         .expect("便笺启动失败");
