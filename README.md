@@ -155,16 +155,56 @@ WAL 模式。**不要直接复制 `notes.db`** —— 最近写入可能还在 `
 
 ## 测试
 
+### 日常回归（改完代码就跑这个）
+
 ```bash
-npm test                     # 前端单元测试（415 条，纯逻辑 + 组件 + hook + App）
-npm run test:coverage        # 同上，并检查 lib 层的覆盖率门槛
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（37 条）
-node .shots/e2e.mjs          # 端到端（32 条），CDP 驱动真实 WebView2
+npm run regress              # 完整：单元 + e2e + Rust
+npm run regress -- --fast    # 只单元（约 25s，改前端时用）
+npm run regress -- --no-e2e  # 单元 + Rust（改后端时用）
+```
+
+输出是一张表，不是滚屏：
+
+```
+════════════════════════════════════════
+ 回归结果  通过   3/3 层   64s
+════════════════════════════════════════
+ ✓ 单元    415 条通过      覆盖 98.53%    24.9s
+ ✓ e2e   32/32 通过                    35.6s
+ ✓ Rust  40 条通过                     3.3s
+════════════════════════════════════════
+```
+
+耗时说明（重要，否则会误以为脚本慢）：
+
+| 场景 | 耗时 |
+|---|---|
+| 没改代码 / 只改前端 | **约 25s**（快档）/ **约 64s**（完整，构建被跳过） |
+| 改了前端组件 | 约 60s（e2e 重建前端 + 断言） |
+| 改了 Rust，首次 | 约 340s（dev 与 test 两个 profile 各编一次） |
+| 改了 Rust，之后 | 约 64s |
+
+`cargo test` 用 test profile，`tauri build --debug` 用 dev profile，产物不共享且互相让缓存失效。
+这是 Cargo 的固有行为，单次完整回归无法低于这个量级。脚本能做的是：
+e2e 只在「源码比 exe 新」时才构建（否则直接跑，36 秒），以及把两层各自编一次而不是编三次。
+
+### 分项命令
+
+```bash
+npm run check                # 类型检查 + 单元测试 + 覆盖率门槛
+npm run e2e:dev              # 端到端（自动按需构建，35~60s）
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（40 条）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（6 项）
 ```
 
-**这些全部在 CI 里跑**（`release.yml` 的 21 个步骤），任一步失败都不会产出 Release：
+> **端到端测试不会碰你的真实便笺。** 它通过 `NOTESBOOK_DATA_DIR` 把数据目录
+> 指向 `.shots/.tmp/data`，每次运行前只清空那个目录。
+> `%LOCALAPPDATA%\NotesBook` 里的真实数据全程不受影响。
+> 相关实现：`.shots/lib/testenv.mjs`（断言测试目录不等于真实目录，不等才运行）
+> 与 `src-tauri/src/core/db.rs` 的 `data_dir()`。
+
+**这些全部在 CI 里跑**（`release.yml`），任一步失败都不会产出 Release：
 
 ```
 单元测试 → Rust 检查与测试 → 构建 e2e 版 → 端到端 → 备份专项
@@ -221,7 +261,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 - 98.5% 是**单元测试打出来的**，剩下的 1.5% 是 jsdom 里做不到的东西：
   真实布局（`getBoundingClientRect` 恒为 0）、pointer capture、
   以及某些只有在 WebView2 里才会走到的分支。
-- 这些归 e2e（32 条断言，跑真实内核）+ Rust 命令层测试（37 条）保证。
+- 这些归 e2e（跑真实 WebView2）+ Rust 命令层测试保证。
 
 所以不要再写「前端覆盖率 100%」—— 那只是五个纯逻辑文件的数字。要说「lib 层 100%，全 src 98.5%，端到端另算」。
 

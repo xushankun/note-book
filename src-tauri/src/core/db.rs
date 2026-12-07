@@ -918,7 +918,20 @@ fn rand_u16() -> u16 {
     (h.finish() & 0xffff) as u16
 }
 
+/// 数据目录：`%LOCALAPPDATA%\NotesBook`
+///
+/// `NOTESBOOK_DATA_DIR` 可以整体覆盖这个位置，只给自动化测试用。
+/// 为什么必须有这个开关：端到端脚本启动前会清空数据目录以保证用例从干净状态开始。
+/// 没有覆盖能力时，那个「清空」删的是真实用户的便笺 —— README 还教人直接
+/// `node .shots/e2e.mjs`，等于给了个一键删数据的命令。
+///
+/// 用环境变量而不是 cfg(test)：端到端跑的是真实 exe，不是测试构建。
 pub fn data_dir() -> AppResult<PathBuf> {
+    if let Ok(dir) = std::env::var("NOTESBOOK_DATA_DIR") {
+        if !dir.trim().is_empty() {
+            return Ok(PathBuf::from(dir));
+        }
+    }
     let base = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|_| std::env::var("APPDATA").map(PathBuf::from))
@@ -1056,5 +1069,51 @@ mod tests {
             .unwrap();
         let s = db.settings();
         assert_eq!(s.theme, "system");
+    }
+
+    /* ---------- 数据目录覆盖 ----------
+     *
+     * 这几条测试改的是进程级环境变量，而 cargo test 默认多线程并行。
+     * 两个测试同时 set_var 会互相踩，所以统一拿这把锁串行化。
+     * 项目里其它测试不读 data_dir()，因此锁只需要覆盖这三条。
+     */
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn data_dir_honors_env_override() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let target = std::env::temp_dir().join("nb-override-honored");
+        std::env::set_var("NOTESBOOK_DATA_DIR", &target);
+        let got = data_dir().unwrap();
+        std::env::remove_var("NOTESBOOK_DATA_DIR");
+        assert_eq!(got, target);
+    }
+
+    #[test]
+    fn data_dir_ignores_blank_override() {
+        // 空白值必须当作「没设」，否则会把数据写到当前目录下
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("NOTESBOOK_DATA_DIR", "   ");
+        let got = data_dir().unwrap();
+        std::env::remove_var("NOTESBOOK_DATA_DIR");
+        assert!(got.ends_with("NotesBook"), "空白覆盖没有回退：{}", got.display());
+    }
+
+    #[test]
+    fn open_default_writes_into_override_dir() {
+        // 端到端脚本真正依赖的行为：exe 起来后数据库落在被覆盖的目录里
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("nb-override-{}", new_id()));
+        std::env::set_var("NOTESBOOK_DATA_DIR", &dir);
+        let result = (|| -> AppResult<()> {
+            let mut db = Db::open_default()?;
+            db.create("覆盖目录里的第一条", None)?;
+            assert_eq!(db.db_path(), dir.join("notes.db"));
+            assert!(dir.join("notes.db").exists());
+            Ok(())
+        })();
+        std::env::remove_var("NOTESBOOK_DATA_DIR");
+        let _ = fs::remove_dir_all(&dir);
+        result.unwrap();
     }
 }

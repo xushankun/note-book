@@ -97,19 +97,22 @@ git push origin main --tags
 tag 推送
   ├─ 校验 tag 与三处版本号一致          ← 不一致就停在这里
   ├─ npm ci
-  ├─ npm run check（类型 + 152 条单元测试 + 覆盖率门槛）
+  ├─ npm run check（类型检查 + 全部单元测试 + 覆盖率门槛）
   ├─ cargo check --locked
-  ├─ cargo test --locked（37 条）
+  ├─ cargo test --locked（全部 Rust 测试）
   ├─ 生成 e2e 专用配置（打开 WebView2 调试端口）
   ├─ tauri build --debug --no-bundle（内嵌 dist，不需要 dev server）
-  ├─ e2e.mjs（32 条，真实 WebView2）
-  ├─ backup_test.mjs（14 条，WAL 陷阱 / 损坏备份拒绝）
+  ├─ e2e.mjs（真实 WebView2）
+  ├─ backup_test.mjs（WAL 陷阱 / 损坏备份拒绝）
   ├─ 组装 Release 说明（手写文件优先，否则 git log）
   ├─ tauri-action：构建 NSIS 安装包 + 创建 Release
   ├─ gh release edit：用仓库文件覆盖正文，保证逐字一致
-  ├─ verify:bundle（6 项：体积、图标、前端资源相对路径）
+  ├─ verify:bundle（体积、图标、前端资源相对路径）
   └─ 规范化资产名为纯 ASCII
 ```
+
+> 具体条数不写在这里 —— 手写数字必然漂移（这个位置曾长期写着「152 条」而实际是 415）。
+> 要查当前数量，跑 `npm run check` 或看 README 的测试表。
 
 前 14 步是**质量门**：任何一步失败都不会产出 Release。宁可发布失败，不要发出一个跑不起来的安装包。
 

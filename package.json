@@ -12,7 +12,10 @@
     "test:coverage": "vitest run --coverage",
     "icons": "node scripts/generate-icons.mjs",
     "verify:bundle": "node scripts/verify-bundle.mjs",
+    "e2e:dev": "node scripts/e2e-dev.mjs",
     "check": "npm run typecheck && npm run test:coverage",
+    "regress:fast": "npm run check",
+    "regress": "node scripts/regress.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

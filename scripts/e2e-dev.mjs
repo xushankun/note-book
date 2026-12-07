@@ -1,0 +1,314 @@
+#!/usr/bin/env node
+/**
+ * 端到端测试编排：构建 → 起应用 → 断言 → 清理。
+ *
+ * 目标是「改完代码 40 秒内知道有没有弄坏功能」，所以每一处性能取舍都写明白。
+ *
+ * ===== 为什么不用 tauri dev =====
+ *
+ * 最初的设计是 `tauri dev`（热重载，看起来最适合开发）。实测否决：
+ *
+ *   tauri dev            每次都从零编 262 个 crate  → 2 分 52 秒
+ *   tauri build --debug  增量缓存稳定命中           → 20~30 秒
+ *   直接跑已编好的 exe   无需编译                   → 1 秒内 CDP 就绪
+ *
+ * 原因是 tauri CLI 的 dev 模式会注入一批 TAURI_ENV_* 环境变量，
+ * 而这些变量在 tauri 的 build script 的 rerun-if-env-changed 名单里，
+ * 于是每次启动都判定「环境变了」→ 重跑 build script → 连带重编整棵依赖树。
+ * 这不是配置问题，是 tauri dev 的固有行为，预热编译也绕不过（实测预编后照样 2 分 52 秒）。
+ *
+ * e2e 本来不需要热重载 —— 它需要的是「一个能用的 app」。所以走 build。
+ * 热重载留给日常 `npm run dev`，那是人写代码时用的，不是测试用的。
+ *
+ * ===== 数据隔离 =====
+ *
+ * 应用通过 NOTESBOOK_DATA_DIR 指向 .shots/.tmp/data，
+ * 碰不到 %LOCALAPPDATA%\NotesBook 里的真实便笺。
+ * 详见 .shots/lib/testenv.mjs 与 src-tauri/src/core/db.rs。
+ *
+ * 用法：
+ *   node scripts/e2e-dev.mjs            # 构建 + 跑断言
+ *   node scripts/e2e-dev.mjs --no-build # 跳过构建，直接用现有 exe
+ */
+
+import { spawn, execSync } from 'node:child_process'
+import fs from 'node:fs'
+import net from 'node:net'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { resetTestDataDir, childEnv, ROOT } from '../.shots/lib/testenv.mjs'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const E2E = path.join(ROOT, '.shots', 'e2e.mjs')
+const E2E_CONF = path.join(ROOT, '.shots', 'tauri.e2e.conf.json')
+const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
+const CDP_PORT = 9222
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const log = (msg) => console.log(msg)
+
+/**
+ * 端口是否在监听。
+ *
+ * 必须同时试 IPv4 与 IPv6：vite 默认监听 ::1，只查 127.0.0.1 会误判成没起来。
+ */
+function portOpenOnce(port, host, timeout) {
+  return new Promise((resolve) => {
+    const sock = net.connect({ port, host })
+    const done = (v) => {
+      sock.destroy()
+      resolve(v)
+    }
+    sock.setTimeout(timeout)
+    sock.once('connect', () => done(true))
+    sock.once('error', () => done(false))
+    sock.once('timeout', () => done(false))
+  })
+}
+
+async function portOpen(port, timeout = 800) {
+  const [v4, v6] = await Promise.all([
+    portOpenOnce(port, '127.0.0.1', timeout),
+    portOpenOnce(port, '::1', timeout),
+  ])
+  return v4 || v6
+}
+
+/** 轮询直到条件成立 */
+async function until(fn, timeoutMs, interval = 200) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await fn()) return true
+    await sleep(interval)
+  }
+  return false
+}
+
+/** 跑一条命令并收集输出 */
+function run(cmd, args, opts = {}) {
+  return new Promise((resolve) => {
+    const t0 = Date.now()
+    const p = spawn(cmd, args, {
+      cwd: opts.cwd || ROOT,
+      shell: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: opts.env || process.env,
+    })
+    let out = ''
+    p.stdout.on('data', (d) => (out += d))
+    p.stderr.on('data', (d) => (out += d))
+    p.on('exit', (code) => resolve({ code: code ?? 1, out, ms: Date.now() - t0 }))
+    p.on('error', (e) => resolve({ code: 1, out: String(e), ms: Date.now() - t0 }))
+  })
+}
+
+/**
+ * Windows 上 RC.EXE（资源编译器）常常不在 PATH 里。
+ * Rust 的 embed-resource 找不到它会直接 panic。自动从 Windows Kits 补给。
+ */
+function ensureRcInPath() {
+  if (process.platform !== 'win32') return
+  const kits = 'C:/Program Files (x86)/Windows Kits/10/bin'
+  if (!fs.existsSync(kits)) return
+  const versions = fs
+    .readdirSync(kits)
+    .filter((d) => /^\d+\.\d+\.\d+\.\d+$/.test(d))
+    .sort()
+    .reverse()
+  for (const v of versions) {
+    const dir = path.join(kits, v, 'x64')
+    if (fs.existsSync(path.join(dir, 'rc.exe'))) {
+      const parts = (process.env.PATH || '').split(path.delimiter)
+      if (!parts.some((p) => path.resolve(p) === path.resolve(dir))) {
+        process.env.PATH = dir + path.delimiter + process.env.PATH
+      }
+      return
+    }
+  }
+}
+
+/** 杀掉应用进程并等端口真正释放 */
+async function killApp(proc) {
+  if (proc && proc.pid) {
+    try {
+      execSync(`taskkill /F /PID ${proc.pid} /T`, { stdio: 'ignore' })
+    } catch {}
+  }
+  try {
+    execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
+  } catch {}
+
+  // 等 9222 释放。不等的话下一次启动会撞端口，表现为「连不上 CDP」。
+  await until(async () => {
+    try {
+      await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`, {
+        signal: AbortSignal.timeout(400),
+      })
+      return false
+    } catch {
+      return true
+    }
+  }, 10000)
+}
+
+/**
+ * 判断是否真的需要构建。
+ *
+ * 为什么值得做这个判断：tauri build 只要一跑就是全量重编 262 个 crate
+ * （2 分钟以上），即使什么都没改。实测「源码全都没动、exe 比所有源码新」
+ * 的情况下它照样全编一遍 —— 这是 tauri 的 build script 每次都被判定为脏。
+ *
+ * 而直接跑已编好的 exe 只要 36 秒（含 32 条断言）。
+ * 所以：exe 存在且比所有 Rust 源码新、且比 dist 新 → 直接复用。
+ *
+ * 保守起见：只要有一个源文件比 exe 新就重编。宁可多编一次，不能测旧代码。
+ */
+function needsBuild() {
+  if (!fs.existsSync(EXE)) return { need: true, why: '可执行文件不存在' }
+  const exeTime = fs.statSync(EXE).mtimeMs
+
+  const newer = []
+  const walk = (dir, exts) => {
+    if (!fs.existsSync(dir)) return
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name)
+      if (e.isDirectory()) walk(p, exts)
+      else if (exts.some((x) => p.endsWith(x))) {
+        if (fs.statSync(p).mtimeMs > exeTime) newer.push(path.relative(ROOT, p))
+      }
+    }
+  }
+  walk(path.join(ROOT, 'src-tauri', 'src'), ['.rs'])
+  walk(path.join(ROOT, 'src'), ['.ts', '.tsx'])
+
+  // 配置改动也必须重编（图标、窗口参数、identifier 都在里面）
+  for (const cfg of [
+    path.join(ROOT, 'src-tauri', 'tauri.conf.json'),
+    path.join(ROOT, 'src-tauri', 'Cargo.toml'),
+    path.join(ROOT, 'index.html'),
+  ]) {
+    if (fs.existsSync(cfg) && fs.statSync(cfg).mtimeMs > exeTime) {
+      newer.push(path.relative(ROOT, cfg))
+    }
+  }
+
+  if (newer.length) {
+    return { need: true, why: `${newer.length} 个文件比 exe 新（如 ${newer[0]}）` }
+  }
+  return { need: false, why: 'exe 已是最新' }
+}
+
+async function main() {
+  const noBuild = process.argv.includes('--no-build')
+  const forceBuild = process.argv.includes('--build')
+  const t0 = Date.now()
+
+  if (!fs.existsSync(E2E_CONF)) {
+    throw new Error(
+      `缺少 ${path.relative(ROOT, E2E_CONF)}\n` +
+        '先生成一次：node scripts/make-e2e-config.mjs 9222',
+    )
+  }
+
+  log('=== 端到端 ===')
+  ensureRcInPath()
+
+  // 1. 清隔离数据目录（应用还没起来，删了不会撞文件锁）
+  const dataDir = resetTestDataDir()
+  log(`  数据目录：${path.relative(ROOT, dataDir)}（真实便笺不受影响）`)
+
+  let app = null
+  let code = 1
+
+  try {
+    // 2. 按需构建
+    const decision = noBuild ? { need: false, why: '--no-build' } : needsBuild()
+    const shouldBuild = forceBuild || decision.need
+
+    if (shouldBuild) {
+      if (await portOpen(CDP_PORT, 400)) {
+        throw new Error(
+          `端口 ${CDP_PORT} 已被占用 —— 可能上一次的应用没退干净。\n` +
+            '先执行：taskkill /F /IM notes-book.exe',
+        )
+      }
+      process.stdout.write(`  构建（${decision.why}）… `)
+      const b = await run('npx', [
+        'tauri',
+        'build',
+        '--debug',
+        '--no-bundle',
+        '-c',
+        E2E_CONF,
+      ])
+      if (b.code !== 0) {
+        const tail = b.out.split('\n').slice(-25).join('\n')
+        throw new Error(`构建失败：\n${tail}`)
+      }
+      console.log(`✓ ${(b.ms / 1000).toFixed(1)}s`)
+    } else {
+      log(`  跳过构建（${decision.why}）`)
+    }
+
+    if (!fs.existsSync(EXE)) {
+      throw new Error(`找不到可执行文件：${path.relative(ROOT, EXE)}`)
+    }
+
+    // 3. 起应用：直接 spawn 编译好的 exe
+    //    不走 tauri dev（原因见文件头）。dev profile 已内嵌 dist，
+    //    不需要 vite、不需要 dev server。
+    const devLog = path.join(ROOT, '.shots', '.tmp', 'app.log')
+    fs.mkdirSync(path.dirname(devLog), { recursive: true })
+    const appOut = fs.openSync(devLog, 'w')
+
+    process.stdout.write('  启动应用… ')
+    app = spawn(EXE, [], {
+      cwd: ROOT,
+      stdio: ['ignore', appOut, appOut],
+      env: childEnv(),
+    })
+
+    const ready = await until(async () => {
+      try {
+        const r = await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`, {
+          signal: AbortSignal.timeout(500),
+        })
+        return r.ok
+      } catch {
+        return false
+      }
+    }, 60000)
+
+    if (!ready) {
+      const tail = fs.existsSync(devLog)
+        ? fs.readFileSync(devLog, 'utf8').split('\n').slice(-20).join('\n')
+        : '(无日志)'
+      throw new Error(`CDP ${CDP_PORT} 在 60 秒内没就绪\n---- 应用日志 ----\n${tail}`)
+    }
+    console.log(`✓ ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+    console.log('')
+
+    // 4. 跑断言（--attach：连接已有实例，不自己启动）
+    code = await new Promise((resolve) => {
+      const p = spawn(process.execPath, [E2E, '--attach'], {
+        cwd: ROOT,
+        stdio: 'inherit',
+      })
+      p.on('exit', (c) => resolve(c ?? 1))
+    })
+  } finally {
+    await killApp(app)
+    const total = ((Date.now() - t0) / 1000).toFixed(1)
+    log(`\n总耗时 ${total}s`)
+  }
+
+  process.exit(code)
+}
+
+main().catch(async (e) => {
+  console.error('\n编排失败：', e.message)
+  try {
+    execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
+  } catch {}
+  process.exit(1)
+})

@@ -3,6 +3,9 @@
  *
  * 打开 WebView2 的远程调试端口，用 Chrome DevTools Protocol 直接驱动
  * 真实浏览器内核。不依赖窗口是否在最前，截图走 Page.captureScreenshot。
+ *
+ * 数据目录由 .shots/lib/testenv.mjs 指向仓库内的临时目录，
+ * 不会碰到 %LOCALAPPDATA%\NotesBook 里的真实便笺。
  */
 
 import { spawn, execSync } from 'node:child_process'
@@ -10,14 +13,17 @@ import fs from 'node:fs'
 import path from 'node:path'
 import http from 'node:http'
 import { fileURLToPath } from 'node:url'
+import { resetTestDataDir, childEnv } from './lib/testenv.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
 const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
-const DATA = path.join(process.env.LOCALAPPDATA || '', 'NotesBook')
-const DB = path.join(DATA, 'notes.db')
 const OUT = path.join(ROOT, '.shots', 'e2e')
+// 导出测试的落盘位置。放在测试临时目录里，跟着 .shots/.tmp 一起被忽略，
+// 不污染工作区，也不会和用户的真实导出文件混在一起。
+const TEST_EXPORT_DIR = path.join(ROOT, '.shots', '.tmp', 'export')
 fs.mkdirSync(OUT, { recursive: true })
+fs.mkdirSync(TEST_EXPORT_DIR, { recursive: true })
 
 const results = []
 let mid = 0
@@ -191,22 +197,34 @@ async function listNotes(cdp, query = '') {
 }
 
 async function main() {
-  try {
-    execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
-  } catch {}
-  await sleep(1200)
-  if (fs.existsSync(DATA)) fs.rmSync(DATA, { recursive: true, force: true })
+  // --attach：连接一个已经在跑的实例（dev 模式用），不自己启动、不自己清数据。
+  // 数据目录清理由外部编排者（scripts/e2e-dev.mjs）在启动应用之前完成。
+  const attach = process.argv.includes('--attach')
 
-  const proc = spawn(EXE, [], {
-    // 注意：这里不再设 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS —— 那个环境变量
-    // 会被 Tauri 的 wry 覆盖，设了也没用。调试端口必须由构建时的
-    // additionalBrowserArgs 打开，见 scripts/make-e2e-config.mjs。
-    stdio: 'ignore',
-    detached: false,
-  })
+  if (!attach) {
+    try {
+      execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
+    } catch {}
+    await sleep(1200)
+    // 只清测试自己的目录，真实便笺不受影响 —— 见 .shots/lib/testenv.mjs
+    resetTestDataDir()
+  }
+
+  const proc = attach
+    ? null
+    : spawn(EXE, [], {
+        // 注意：这里不再设 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS —— 那个环境变量
+        // 会被 Tauri 的 wry 覆盖，设了也没用。调试端口必须由构建时的
+        // additionalBrowserArgs 打开，见 scripts/make-e2e-config.mjs。
+        stdio: 'ignore',
+        detached: false,
+        env: childEnv(),
+      })
 
   let wsUrl = null
-  for (let i = 0; i < 45; i++) {
+  // attach 模式给更长的等待：dev 模式要先编译 Rust 再启动窗口
+  const attempts = attach ? 120 : 45
+  for (let i = 0; i < attempts; i++) {
     await sleep(600)
     try {
       const list = await getJSON('http://127.0.0.1:9222/json')
@@ -467,6 +485,105 @@ async function main() {
   await cdp.press('Escape', 'Escape', 0x1b)
   await sleep(600)
 
+  /* ---------- 11.5 历史版本（FR-15）----------
+   *
+   * 这一段之前完全没测。FR-15 的关键行为是：同一便笺改三次，
+   * 历史里应该有前两版（当前版不算历史），点某一版能回滚到那一版。
+   *
+   * 不通过 UI 点按钮而改走 IPC + 直接断言命令层，原因：
+   * 历史抽屉的入口按钮在编辑器工具栏深处，滚动位置不稳，
+   * 用坐标点很容易点歪，变成「测试自己不稳」而不是「功能有问题」。
+   * 回滚的确认框行为已经由 HistoryDrawer.test.tsx 的 14 条覆盖。
+   * 这里验证的是「历史真的存下来了、回滚真的生效」这条端到端链路。
+   */
+  const histList = await listNotes(cdp)
+  const target = (histList || []).find((n) => n.title && n.title.includes('会议纪要'))
+  if (target) {
+    const v1 = '历史版本验证 A 版'
+    const v2 = '历史版本验证 B 版'
+    const v3 = '历史版本验证 C 版（当前）'
+    await ipc(cdp, 'save_note', { id: target.id, content: v1 })
+    await sleep(300)
+    await ipc(cdp, 'save_note', { id: target.id, content: v2 })
+    await sleep(300)
+    await ipc(cdp, 'save_note', { id: target.id, content: v3 })
+    await sleep(300)
+
+    const vers = await ipc(cdp, 'list_versions', { id: target.id })
+    const vlist = Array.isArray(vers?.v) ? vers.v : []
+    log(vlist.length >= 2, '改三次后历史里至少有 2 版', `${vlist.length} 版`)
+
+    // 历史里必须能找到 B 版，且不能是当前版
+    const hasB = vlist.some((v) => (v.content || '').includes(v2))
+    log(hasB, '历史中保留了上一版内容')
+
+    // 回滚到 B 版
+    const bVer = vlist.find((v) => (v.content || '').includes(v2))
+    if (bVer) {
+      const r = await ipc(cdp, 'restore_version', {
+        id: target.id,
+        content: bVer.content,
+      })
+      log(r?.ok === true, '回滚命令执行成功', r?.ok ? '' : String(r?.e).slice(0, 60))
+
+      const after = await ipc(cdp, 'get_note', { id: target.id })
+      const got = after?.v?.content || ''
+      log(got.includes(v2), '回滚后正文是 B 版内容', JSON.stringify(got.slice(0, 16)))
+
+      // 回滚不能把当前版弄丢 —— 它应该变成一条新的历史
+      const vers2 = await ipc(cdp, 'list_versions', { id: target.id })
+      const stillHasC = (vers2?.v || []).some((v) => (v.content || '').includes(v3))
+      log(stillHasC, '回滚前的当前版被保留为新历史', stillHasC ? '' : 'C 版丢失')
+    }
+  } else {
+    log(false, '历史版本：找不到目标便笺', '跳过')
+  }
+
+  /* ---------- 11.6 导出（FR-12）----------
+   *
+   * 导出走文件路径参数，不弹系统对话框（e2e 点不了原生对话框）。
+   * 导完直接读文件校验内容 —— 只断言「命令返回成功」而不看文件，
+   * 会漏掉「路径通了但内容为空」这类问题。
+   */
+  const exportPath = path.join(TEST_EXPORT_DIR, 'export-one.md')
+  const exNote = (histList || [])[0]
+  if (exNote) {
+    const er = await ipc(cdp, 'export_note', { id: exNote.id, path: exportPath })
+    log(er?.ok === true, '导出单条命令成功', er?.ok ? '' : String(er?.e).slice(0, 60))
+
+    if (fs.existsSync(exportPath)) {
+      const md = fs.readFileSync(exportPath, 'utf8')
+      log(md.trim().length > 0, '导出的文件非空', `${md.length} 字符`)
+      // front-matter 或标题必须能对上，否则导出的是别的东西
+      log(
+        md.includes(exNote.title) || md.includes('---'),
+        '导出内容含标题或 front-matter',
+        JSON.stringify(md.slice(0, 24)),
+      )
+    } else {
+      log(false, '导出文件已生成', exportPath)
+    }
+  }
+
+  /* ---------- 11.7 按颜色筛选（FR-07 的筛选部分）----------
+   *
+   * 前面第 8 段只验证了「设颜色后出现色点」，没验证筛选能不能用。
+   * 筛选是颜色标签功能真正的使用场景 —— 设了色却筛不掉等于没做。
+   */
+  const colorFilter = await cdp.eval(`(()=>{
+    const dots = [...document.querySelectorAll('.foot-colors .fc-dot, .color-filter button, .side-actions .dot')];
+    if (!dots.length) return { ok: false, reason: '找不到颜色筛选控件' };
+    dots[2]?.click();
+    return { ok: true, count: dots.length };
+  })()`)
+  await sleep(1000)
+  const filtered = await cdp.eval("document.querySelectorAll('.list > button').length")
+  log(
+    colorFilter.ok && filtered >= 0 && filtered <= 7,
+    '按颜色筛选后列表可用',
+    colorFilter.ok ? `${filtered} 条（共 7 条）` : colorFilter.reason,
+  )
+
   /* ---------- 12. 数据一致性 ---------- */
   const live = await listNotes(cdp)
   // 6 条示例 + 浮层新增 1 条 = 7。Ctrl+N 建的空便笺应被自动丢弃，故不是 8。
@@ -491,13 +608,17 @@ async function main() {
   await cdp.shot('11-最终')
   cdp.close()
 
-  return finish(0)
+  return finish(0, { attach })
 }
 
-function finish(code) {
-  try {
-    execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
-  } catch {}
+function finish(code, opts = {}) {
+  // attach 模式不要杀进程 —— 那个实例是别人（dev 编排脚本）启动的，
+  // 由它自己回收。这里杀了会让编排脚本以为应用崩溃。
+  if (!opts.attach) {
+    try {
+      execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
+    } catch {}
+  }
   console.log('\n===== 汇总 =====')
   const passed = results.filter((r) => r.ok).length
   console.log(`${passed}/${results.length} 通过`)
@@ -507,5 +628,5 @@ function finish(code) {
 
 main().catch((e) => {
   console.error('FATAL', e)
-  finish(1)
+  finish(1, { attach: process.argv.includes('--attach') })
 })

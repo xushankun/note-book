@@ -5,17 +5,21 @@
  *  - 刚保存就备份，内容必须完整（WAL 未合并陷阱）
  *  - 恢复前自动留一份当前数据
  *  - 损坏的备份必须被拒绝，且不能破坏现有数据
+ *
+ * 数据目录由 .shots/lib/testenv.mjs 指向仓库内的临时目录，
+ * 不会碰到 %LOCALAPPDATA%\NotesBook 里的真实便笺。
  */
 import { spawn, execSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import http from 'node:http'
 import { fileURLToPath } from 'node:url'
+import { resetTestDataDir, childEnv, TEST_DATA_DIR } from './lib/testenv.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
 const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
-const DATA = path.join(process.env.LOCALAPPDATA || '', 'NotesBook')
+const DATA = TEST_DATA_DIR
 const DB = path.join(DATA, 'notes.db')
 const TMP = path.join(ROOT, '.shots', 'bk')
 fs.mkdirSync(TMP, { recursive: true })
@@ -112,13 +116,14 @@ async function main() {
     execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
   } catch {}
   await sleep(1200)
-  if (fs.existsSync(DATA)) fs.rmSync(DATA, { recursive: true, force: true })
+  resetTestDataDir()
   for (const f of fs.readdirSync(TMP)) fs.rmSync(path.join(TMP, f), { recursive: true, force: true })
 
   spawn(EXE, [], {
     // 调试端口由构建时的 additionalBrowserArgs 打开（见 scripts/make-e2e-config.mjs）。
     // 环境变量 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 会被 Tauri 覆盖，设了无效。
     stdio: 'ignore',
+    env: childEnv(),
   })
 
   let wsUrl = null
