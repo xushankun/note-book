@@ -77,9 +77,20 @@ const main = async () => {
   console.log(JSON.stringify(r, null, 2))
 
   if (r && r.ok) {
+    // 期望值不写死：本机版本 == 线上最新 → available 必须为 false，
+    // 否则说明版本比较或资产匹配出了问题。写死具体版本号的话，
+    // 每发一版就得改这个脚本（v0.1.4 发版时就踩到了）。
+    const sameVersion = r.current === r.latest
+    const expected = !sameVersion
     console.log('\n判定：')
+    console.log('  本机版本   :', r.current)
     console.log('  最新版本   :', r.latest)
-    console.log('  有更新吗   :', r.available, '（已发 0.1.3 且本机也是 0.1.3，应为 false）')
+    console.log(
+      '  有更新吗   :',
+      r.available,
+      `（本机 ${r.current} / 线上 ${r.latest}，应为 ${expected}）`,
+      r.available === expected ? '✅' : '❌ 与期望不符',
+    )
     console.log('  资产 URL   :', r.url || '(无)')
     console.log('  资产大小   :', r.size, 'bytes')
   }
