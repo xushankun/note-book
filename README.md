@@ -170,8 +170,8 @@ npm run regress -- --no-e2e  # 单元 + Rust（改后端时用）
  回归结果  通过   3/3 层   64s
 ════════════════════════════════════════
  ✓ 单元    440 条通过      覆盖 98.24%    21.0s
- ✓ e2e   41/41 通过                    35.6s
- ✓ Rust  72 条通过                     3.3s
+ ✓ e2e   42/42 通过                    35.6s
+ ✓ Rust  75 条通过                     3.3s
 ════════════════════════════════════════
 ```
 
@@ -193,7 +193,7 @@ e2e 只在「源码比 exe 新」时才构建（否则直接跑，36 秒），�
 ```bash
 npm run check                # 类型检查 + 单元测试 + 覆盖率门槛
 npm run e2e:dev              # 端到端（自动按需构建，35~60s）
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（72 条）
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（75 条）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（6 项）
 ```
@@ -280,14 +280,14 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### Rust 测试
 
-72 条，分两层：
+75 条，分两层：
 
 | 位置 | 条数 | 覆盖什么 |
 |---|---|---|
 | `core/db.rs` | 11 | 建库、软删恢复、彻底删除、置顶排序、搜索、版本保留上限、**WAL 未合并时备份仍完整**、设置 JSON 损坏兜底 |
 | `core/text.rs` | 8 | 标题提取（去 Markdown 前缀、跳过空行、截断）、待办计数、摘要多字节处理 |
 | `commands_test.rs` | 18 | 命令层的**参数默认值语义**、导出 front-matter 拼装与转义、错误文案可读性、提醒状态迁移、备份恢复异常路径 |
-| `core/update.rs` | 35 | 版本比较（多位数字、v 前缀、预发布后缀）、资产挑选不误匹配相邻版本、SHA256 已知向量、**真实 tauri 签名的通过与被篡改拒绝**、pending 缓存的往返/失效/清理、真实网络检查更新 |
+| `core/update.rs` | 38 | 版本比较（多位数字、v 前缀、预发布后缀）、资产挑选不误匹配相邻版本、SHA256 已知向量、**真实 tauri 签名的通过与被篡改拒绝**、pending 缓存的往返/失效/清理、真实网络检查更新 |
 
 `commands_test.rs` 放在 `src/` 下而不是 `tests/` 目录，因为 `core` / `error` 是私有模块，外部集成测试访问不到。
 

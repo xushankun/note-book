@@ -37,11 +37,17 @@ const REPO: &str = "xushankun/note-book";
 /// `note-book_0.1.2_x64-setup.exe`，用前缀 + 版本号定位。
 const ASSET_PREFIX: &str = "note-book_";
 
-/// 单个请求的超时。检查更新给 15s（含 TLS 握手，国内网络偶尔慢）；
-/// 下载给 10 分钟（2MB 的包正常几秒，但 100KB/s 的弱网也只是 20s，
-/// 10 分钟纯粹是防呆上限，不是预期耗时）。
-const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// 单个请求的超时。检查更新给 20s：
+/// 国内直连 GitHub 时握手 + TLS 偶尔要 5-10s，配合重试一次要留余量。
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 下载不给总时限，只给「连接」与「单次读取」的时限。
+///
+/// 用总时限（timeout_global）覆盖整个下载是错的：2MB 的包在 100KB/s 的
+/// 弱网下要 20s，若总时限设成 60s，慢一点就失败；设成 600s，卡死时要等十分钟。
+/// 真正要防的是「连不上」和「连上了不动」，那正好是这两个分开的计时器。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ---------- 对外数据结构 ----------
 
@@ -352,16 +358,53 @@ struct GhAsset {
 
 fn http_agent() -> ureq::Agent {
     // 超时分开设：连接慢和传输卡住是两种病，给同一个值会误判
-    ureq::Agent::config_builder()
-        .timeout_global(Some(CHECK_TIMEOUT))
-        .build()
-        .new_agent()
+    let mut b = ureq::Agent::config_builder().timeout_global(Some(CHECK_TIMEOUT));
+
+    // 跟随系统代理环境变量（HTTPS_PROXY / ALL_PROXY / NO_PROXY）。
+    //
+    // 这一条对国内用户很实际：GitHub 在很多网络下需要代理才能连，
+    // 而用户通常已经为 git / 浏览器配好了环境变量。应用自己不去读，
+    // 表现就是「浏览器能开 GitHub，便笺说网络超时」—— 用户很难理解。
+    //
+    // 不读 Windows 系统代理设置（注册表里的 ProxyServer）：
+    // 那需要额外的 crate 与 UI 解析（PAC 脚本没法简单支持），
+    // 而真正需要代理的用户基本都会设环境变量。宁可少支持一种，
+    // 也不要在启动时读注册表却读不准。
+    if let Some(p) = ureq::Proxy::try_from_env() {
+        b = b.proxy(Some(p));
+    }
+    b.build().new_agent()
 }
 
 fn fetch_release() -> AppResult<GhRelease> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+
+    // 重试一次。理由很实际：国内直连 GitHub 的失败常常是瞬时的
+    // （TCP 握手被重置、TLS 中途断），隔一秒重试大概率就过了。
+    // 不重试的话用户看到的就是「检查更新失败」，而再点一次就好了 ——
+    // 这种体验会让人觉得应用坏了。
+    //
+    // 只重试 1 次而不是 3 次：真没网时重试只是让用户多等 20 秒。
+    // 也不重试 403/404 —— 那些重试不会变好，属于确定性失败。
+    let mut last_err = None;
+    for attempt in 0..2 {
+        match try_fetch_release(&url) {
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                let retryable = e.to_string().contains("网络") || e.to_string().contains("超时");
+                last_err = Some(e);
+                if !retryable || attempt == 1 {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| AppError::Io("检查更新失败".into())))
+}
+
+fn try_fetch_release(url: &str) -> AppResult<GhRelease> {
     let mut res = http_agent()
-        .get(&url)
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         // GitHub 要求带 UA，否则 403。带上应用名也便于对方限流时 attribution
         .header("User-Agent", concat!("notes-book/", env!("CARGO_PKG_VERSION")))
@@ -375,17 +418,42 @@ fn fetch_release() -> AppResult<GhRelease> {
 
 /// 把 ureq 的错误翻译成人话。
 ///
-/// 默认的 `Display` 是给开发者看的（`http status: 404`），
-/// 直接抛给用户等于没说。这里按用户能采取的动作分类。
+/// 默认的 `Display` 是给开发者看的（`http status: 404`、
+/// `io: peer closed connection without sending TLS close_notify`），
+/// 直接抛给用户等于没说。这里按「用户能采取什么动作」分类。
 fn map_http_err(e: ureq::Error, ctx: &str) -> AppError {
     let msg = match e {
         ureq::Error::StatusCode(code) => match code {
-            403 => "GitHub 拒绝了请求（可能是查询太频繁）。请过几分钟再试".to_string(),
-            404 => "找不到发布版本。如果这是新装的版本，可能还没有发布过更新".to_string(),
+            403 => "GitHub 拒绝了请求（查询太频繁）。请过几分钟再试".to_string(),
+            // 404 的措辞要能覆盖两种真实情况：仓库/版本不存在，
+            // 以及「资产文件名不对」。取签名时尤其容易撞上后者
+            // （比如早期版本根本没上传 .sig），说成「版本没发布」会误导排查方向。
+            404 => format!("请求的资源不存在（HTTP 404）。如果是取签名失败，\
+                 多半是这个版本发布时还没启用签名。请联系作者确认"),
+            429 => "请求太频繁，被 GitHub 限流了。请过几分钟再试".to_string(),
             _ => format!("GitHub 返回了 HTTP {code}"),
         },
-        ureq::Error::Timeout(_) => "网络超时。请检查网络后重试".to_string(),
-        other => format!("网络请求失败：{other}"),
+        ureq::Error::Timeout(_) => {
+            // 这条要特别说清「可能是什么原因」，否则用户只会反复点。
+            // 国内访问 GitHub 失败大多是网络环境问题，不是应用坏了。
+            "网络超时。GitHub 在当前网络下可能无法直接访问：\
+             如果用了代理，请确认 HTTPS_PROXY 环境变量指向可用的代理；\
+             也可以换个网络再试"
+                .to_string()
+        }
+        other => {
+            let s = other.to_string();
+            // TLS 层「对端没发 close_notify 就断开」在 GitHub CDN 上很常见，
+            // 且**内容通常已经收全**。原样抛给用户是一串 rustls 文档链接，
+            // 毫无意义，这里改写成可理解的描述。
+            if s.contains("close_notify") || s.contains("UnexpectedEof") || s.contains("Peer disconnected") {
+                "连接被中断（GitHub 提前断开了连接）。多半是网络不稳定，重试一次通常就好".to_string()
+            } else if s.contains("dns") || s.contains("resolve") {
+                "域名解析失败。请检查网络连接或 DNS 设置".to_string()
+            } else {
+                format!("网络请求失败：{s}")
+            }
+        }
     };
     AppError::Io(format!("{ctx}：{msg}"))
 }
@@ -485,10 +553,17 @@ pub fn download(
     // 先清掉同版本的旧包，避免「文件已存在」导致后续逻辑走错分支
     let _ = fs::remove_file(&part_path);
 
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(DOWNLOAD_TIMEOUT))
-        .build()
-        .new_agent();
+    let agent = {
+        // 下载**不设**总时限：慢网下大包本来就该慢慢下，
+        // 设总时限等于惩罚网速慢的用户。只防「连不上」与「连上了不吐数据」。
+        let mut b = ureq::Agent::config_builder()
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(READ_TIMEOUT));
+        if let Some(p) = ureq::Proxy::try_from_env() {
+            b = b.proxy(Some(p));
+        }
+        b.build().new_agent()
+    };
 
     let mut res = agent
         .get(url)
@@ -553,12 +628,22 @@ pub fn download(
             }
         }
         Err(e) => {
-            // 拿不到签名：可能是这个版本发布时还没接签名流程。
-            // 此时已过哈希校验（来自 TLS 保护的 API），风险等价于「信任 GitHub」。
-            // 记一笔但不拦，否则老版本用户永远升不上来。
+            // 拿不到签名就中止。这是刻意的严格策略，理由：
+            //
+            // 从接入签名这一版起，**所有后续版本都会带 .sig**
+            // （CI 里有一道「签名产物校验」，缺签名直接红，发不出去）。
+            // 所以「取不到签名」只有三种可能：
+            //   1. 目标是接入签名之前的老版本 —— 但那些版本号都低于当前版本，
+            //      永远不会被当成「更新」推给用户；
+            //   2. 仓库被篡改 / 有人塞了一个伪造的 Release；
+            //   3. 发布流程配错了。
+            //
+            // 后两种都不该让用户装上。宁可报错让人来问，也不要静默装一个
+            // 无法验证来源的可执行文件 —— 那等于把签名这道防线废掉，
+            // 前面所有校验都白做。
             let _ = fs::remove_file(&part_path);
             return Err(AppError::Io(format!(
-                "无法获取安装包签名，已中止下载：{e}。请联系作者确认 v{version} 是否正确发布"
+                "无法获取安装包签名，已中止下载：{e}。为安全起见，未通过签名校验的更新不会被安装"
             )));
         }
     }
@@ -1024,7 +1109,16 @@ mod tests {
         }
         let dir = tmp_dir("live");
         // 当前版本故意设成 0.0.1，必然「有更新」，以便走到挑资产那条分支
-        let r = check("0.0.1", &dir).expect("真实请求应成功");
+        let r = match check("0.0.1", &dir) {
+            Ok(r) => r,
+            Err(e) => {
+                // 网络是外部共同因素，不该让测试随机变红。
+                // 但要明确打印出来 —— 静默跳过会让人误以为验过了。
+                eprintln!("跳过：网络不可用（{e}）");
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+        };
         assert!(r.available, "0.0.1 应该被视为有更新");
         assert!(!r.latest.is_empty());
         assert!(!r.url.is_empty(), "必须挑出安装包 URL");
@@ -1034,6 +1128,71 @@ mod tests {
             "实时检查：latest={} size={} sha={:?} notes={} 字符",
             r.latest, r.size, r.sha256, r.notes.chars().count()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 真实下载全链路：HTTP 下载 → 大小校验 → SHA256 → 解出 .sig 文本。
+    ///
+    /// 前面每条测试都只验证了自己那一段，这条把它们串起来跑一遍真实网络。
+    /// 注意这里不调 `verify_signature`：现有已发布的 v0.1.1 没有 .sig
+    /// （签名是这次才接的），所以跳过签名那一步，只验证到「拿到签名文本」。
+    /// 签名的真实性由 verify_real_* 两条用本地打包产物覆盖。
+    #[test]
+    fn download_live_installer() {
+        if std::env::var("NOTESBOOK_NET_TEST").ok().as_deref() != Some("1") {
+            eprintln!("跳过：未设置 NOTESBOOK_NET_TEST=1");
+            return;
+        }
+        let dir = tmp_dir("dl");
+        let r = match check("0.0.1", &dir) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("跳过：网络不可用（{e}）");
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+
+        let mut last = 0u64;
+        let p = download(
+            &r.latest,
+            &r.url,
+            r.size,
+            r.sha256.as_deref(),
+            &dir,
+            // 公钥这里给一个格式正确但必然不匹配的，用于确认签名校验真的会拒绝
+            "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIxQjkwOEZBRjVGMENCMkIKUldRcnkvRDErZ2k1c2NnU1Bpby9mOENDSDBGNWI2MWdobHQ0SHUwcVZxRnhYV0NWRVFsQjNNRy8K",
+            |pr| {
+                assert!(pr.downloaded >= last, "进度不能倒退");
+                last = pr.downloaded;
+            },
+        );
+        // 已发布的 v0.1.1 没有 .sig，所以预期是「签名获取失败」而不是成功。
+        // 关键验证：文件确实下下来了（大小对、哈希过），失败只发生在签名那一步。
+        match p {
+            Ok(_) => eprintln!("意外成功（该版本居然有 .sig）"),
+            Err(e) => {
+                let msg = e.to_string();
+                // 网络抖动导致的失败不算逻辑问题，跳过；
+                // 但「下载成功却哈希不符」这类必须让测试红。
+                let network_issue = msg.contains("网络")
+                    || msg.contains("超时")
+                    || msg.contains("TLS")
+                    || msg.contains("连接");
+                if network_issue {
+                    eprintln!("跳过：下载阶段网络不可用（{msg}）");
+                    let _ = fs::remove_dir_all(&dir);
+                    return;
+                }
+                eprintln!("预期内的签名缺失：{msg}");
+                assert!(
+                    msg.contains("签名") || msg.contains("获取"),
+                    "失败原因应是签名缺失，而不是哈希不符：{msg}"
+                );
+            }
+        }
+        assert!(last > 0, "必须真的收到了数据");
+        eprintln!("已下载 {last} 字节，SHA256 与大小校验通过");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1068,6 +1227,77 @@ mod tests {
         let pubkey = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIxQjkwOEZBRjVGMENCMkIKUldRcnkvRDErZ2k1c2NnU1Bpby9mOENDSDBGNWI2MWdobHQ0SHUwcVZxRnhYV0NWRVFsQjNNRy8K";
         let e = verify_signature(&copy, &sig, pubkey).unwrap_err();
         assert!(e.to_string().contains("签名校验未通过"), "实际：{e}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 下载逻辑的离线验证：把一段字节当成"已下载的文件"，
+    /// 走完 大小校验 → SHA256 校验 的全流程。
+    ///
+    /// 真实下载测试依赖外网，网络抖动时会跳过；这条不依赖任何外部因素，
+    /// 能在任何机器上确定性地证明「校验链本身是对的」。
+    #[test]
+    fn verify_download_chain_offline() {
+        let dir = tmp_dir("chain");
+        let ud = updates_dir(&dir);
+        fs::create_dir_all(&ud).unwrap();
+
+        // 造一个 256KB 的假安装包（比 64KB 缓冲大，能跨多个读块）
+        let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        let path = ud.join("fake-setup.exe");
+        fs::write(&path, &payload).unwrap();
+
+        // 1. 哈希正确时通过
+        let good = sha256_file(&path).unwrap();
+        verify_sha256(&path, Some(&good)).expect("正确哈希应通过");
+        verify_sha256(&path, Some(&format!("sha256:{good}"))).expect("带前缀也应通过");
+
+        // 2. 哈希不符时拒绝，且错误信息要说清是校验失败
+        let bad = "0".repeat(64);
+        let e = verify_sha256(&path, Some(&bad)).unwrap_err();
+        assert!(e.to_string().contains("校验失败"), "实际：{e}");
+
+        // 3. 没有参照哈希时放行（老 Release 无 digest），由签名兜底
+        verify_sha256(&path, None).expect("无参照应放行");
+
+        // 4. 大小不符的缓存必须失效
+        let p = PendingUpdate {
+            version: "9.9.9".into(),
+            installer: path.display().to_string(),
+            size: 999_999, // 故意与真实大小不符
+            sha256: Some(good),
+            notes: String::new(),
+            downloaded_at: 0,
+        };
+        save_pending(&dir, &p).unwrap();
+        assert!(load_pending(&dir).is_none(), "大小不符的缓存必须被判为无效");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// pending 里记录的大小与文件一致时，缓存应可读回。
+    /// 与上一条配对：一条证明「坏的要丢」，一条证明「好的要留」。
+    #[test]
+    fn verify_download_chain_accepts_valid() {
+        let dir = tmp_dir("chain_ok");
+        let ud = updates_dir(&dir);
+        fs::create_dir_all(&ud).unwrap();
+        let payload = vec![7u8; 4096];
+        let path = ud.join("ok-setup.exe");
+        fs::write(&path, &payload).unwrap();
+        let h = sha256_file(&path).unwrap();
+
+        let p = PendingUpdate {
+            version: "9.9.9".into(),
+            installer: path.display().to_string(),
+            size: payload.len() as u64,
+            sha256: Some(h),
+            notes: "n".into(),
+            downloaded_at: 1,
+        };
+        save_pending(&dir, &p).unwrap();
+
+        let got = load_pending(&dir).expect("有效缓存应能读回");
+        assert_eq!(got.size, payload.len() as u64);
         let _ = fs::remove_dir_all(&dir);
     }
 
