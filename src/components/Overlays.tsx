@@ -297,9 +297,7 @@ export function Drawer({ title, onClose, children, footer }: DrawerProps) {
           </button>
         </div>
         <div className="drawer-body">{children}</div>
-        {footer && (
-          <div style={{ borderTop: '1px solid var(--border)', padding: '10px 18px' }}>{footer}</div>
-        )}
+        {footer && <div className="drawer-foot">{footer}</div>}
       </div>
     </>
   )
@@ -330,17 +328,28 @@ export function Seg<T extends string>({
 export function Row({
   label,
   desc,
+  descMono,
   children,
 }: {
   label: string
   desc?: string
+  /** desc 是否按「路径」排版：单行 + 省略号，完整值走 title 悬停查看。
+   *  数据库路径有 80+ 字符，不省略就会把右侧的值挤到第二行。 */
+  descMono?: boolean
   children?: React.ReactNode
 }) {
   return (
     <div className="row">
-      <div>
+      {/* row-main 必须包一层并允许收缩（min-width:0），
+          否则 desc 里的长路径会撑开这个 flex 子项，
+          把右侧的值挤成两行。见 index.css 里 .row 的注释。 */}
+      <div className="row-main">
         <div className="lbl">{label}</div>
-        {desc && <div className="desc">{desc}</div>}
+        {desc && (
+          <div className={descMono ? 'desc mono' : 'desc'} title={descMono ? desc : undefined}>
+            {desc}
+          </div>
+        )}
       </div>
       {children}
     </div>

@@ -217,7 +217,9 @@ export default function App() {
         e.preventDefault()
         void (async () => {
           try {
-            const n = await api.createNote('', null)
+            // allowEmpty: 新建就是要一条空白便笺 —— 不给 true 的话后端会
+            // 以「内容为空」拒绝，这个快捷键从上线起一直是坏的。
+            const n = await api.createNote('', null, true)
             await actions.reload()
             const full = await api.getNote(n.id)
             actions.setCurrent(full)

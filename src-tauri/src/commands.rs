@@ -41,13 +41,21 @@ pub fn save_note(state: State<'_, AppState>, id: String, content: String) -> Res
     with_db(&state, |db| db.save(&id, &content))
 }
 
+/// 新建便笺。
+///
+/// `allowEmpty`：见 `db::create` 的注释 —— 「新建一条」需要一条空白便笺，
+/// 「快速记录」则必须拒绝空内容。默认 false 保持原有严格行为，
+/// 只有明确要"开一张白纸"的调用方才传 true。
 #[tauri::command]
 pub fn create_note(
     state: State<'_, AppState>,
     content: String,
     color: Option<String>,
+    allow_empty: Option<bool>,
 ) -> Result<Note, String> {
-    with_db(&state, |db| db.create(&content, color.as_deref()))
+    with_db(&state, |db| {
+        db.create(&content, color.as_deref(), allow_empty.unwrap_or(false))
+    })
 }
 
 #[tauri::command]

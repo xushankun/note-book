@@ -218,7 +218,8 @@ export function Sidebar({
   function onNew() {
     void (async () => {
       try {
-        const n = await api.createNote('', null)
+        // allowEmpty: 新建就是要一条空白便笺。见 lib/api.ts 的注释。
+        const n = await api.createNote('', null, true)
         await actions.reload()
         onSelect(n.id)
         setTimeout(() => document.getElementById('edBody')?.focus(), 60)

@@ -415,16 +415,25 @@ async function main() {
     // 更新区块必须真实出现在设置里。这里不点「检查更新」——
     // 那会打真实网络请求，让 e2e 依赖外网与 GitHub 限流。
     // 只验证「区块渲染出来了、按钮可点、当前版本对得上」。
+    //
+    // 注意分区标题是「关于与更新」而不是「更新」——两者已合并为一组，
+    // 因为它们回答的是同一类问题（什么版本、在哪存数据、怎么更新）。
+    // 断言写全称：只找『更新』会漏掉合并后的实际标题。
     const upd = await cdp.eval(`(()=>{
       const secs=[...document.querySelectorAll('.sec .sec-t')];
-      const title=secs.find(s=>s.textContent.trim()==='更新');
-      if(!title) return {ok:false,reason:'没有「更新」分区'};
-      const btn=[...document.querySelectorAll('.sec button')].find(b=>b.textContent.trim()==='检查更新');
+      const title=secs.find(s=>s.textContent.trim()==='关于与更新');
+      if(!title) return {ok:false,reason:'没有「关于与更新」分区'};
+      const sec=title.parentElement;
+      const btn=[...sec.querySelectorAll('button')].find(b=>b.textContent.trim()==='检查更新');
       if(!btn) return {ok:false,reason:'没有检查更新按钮'};
       if(btn.disabled) return {ok:false,reason:'按钮被禁用'};
+      // 版本号必须和 package.json 一致，否则「当前已是最新」的判断会错
+      const txt=sec.textContent||'';
+      const ver=${JSON.stringify(JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version)};
+      if(!txt.includes(ver)) return {ok:false,reason:'版本号未显示或与 package.json 不一致：期望 ' + ver};
       return {ok:true, reason:''};
     })()`)
-    log(upd.ok, '设置里有「更新」区块且检查按钮可用', upd.reason || '')
+    log(upd.ok, '设置里有「关于与更新」区块且检查按钮可用', upd.reason || '')
     await cdp.shot('07b-更新区块')
 
     const toLight = await cdp.eval(`(()=>{

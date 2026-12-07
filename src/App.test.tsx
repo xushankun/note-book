@@ -281,7 +281,9 @@ describe('App 快捷键', () => {
     render(<App />)
 
     fireEvent.keyDown(window, { key: 'n', ctrlKey: true })
-    await waitFor(() => expect(api.createNote).toHaveBeenCalledWith('', null))
+    // 第三个参数 true 是这个测试的重点，不是噪音：Ctrl+N 要的是空白便笺，
+    // 漏传就会退回后端的「内容为空，不创建便笺」。曾因此坏过一个版本。
+    await waitFor(() => expect(api.createNote).toHaveBeenCalledWith('', null, true))
     await waitFor(() => expect(actions.setCurrent).toHaveBeenCalled())
   })
 

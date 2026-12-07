@@ -27,6 +27,8 @@ src-tauri/gen/schemas/
 # e2e 截图由测试运行时生成
 .shots/e2e/
 .shots/*.png
+# 界面审查用的临时截图（CDP 抓的局部放大图），不入库
+.shots/ui/
 # 端到端测试的隔离数据目录与临时产物（每次运行前清空重建）
 # 真实用户数据在 %LOCALAPPDATA%\NotesBook，与这里无关
 .shots/.tmp/

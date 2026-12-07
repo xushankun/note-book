@@ -9,7 +9,7 @@ import { api } from '../lib/api'
 import { stampName } from '../lib/text'
 import type { FontSize, ThemeMode } from '../types'
 import type { Store } from '../hooks/useStore'
-import { Drawer, IconPin, Row, Seg } from './Overlays'
+import { Drawer, Row, Seg } from './Overlays'
 import { IconDownload, IconFolder, ICON } from './icons'
 import { UpdateSection } from './UpdateSection'
 
@@ -141,7 +141,21 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
   }, [actions])
 
   return (
-    <Drawer title="设置" onClose={onClose}>
+    <Drawer
+      title="设置"
+      onClose={onClose}
+      footer={
+        <button
+          className="btn ghost block"
+          onClick={() => {
+            onRestored()
+            onClose()
+          }}
+        >
+          完成
+        </button>
+      }
+    >
       <div className="sec">
         <div className="sec-t">外观</div>
         <Row label="主题">
@@ -185,7 +199,7 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
 
       <div className="sec">
         <div className="sec-t">数据</div>
-        <Row label="便笺条数" desc={info?.dbPath}>
+        <Row label="便笺条数" desc={info?.dbPath} descMono>
           <span className="val">{info ? `${info.noteCount} 条` : '—'}</span>
         </Row>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
@@ -204,37 +218,36 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
             打开数据目录
           </button>
         </div>
-        <div className="note-box" style={{ marginTop: 10 }}>
+        <div className="note-box-hint">
           <b>日常备份用「整库备份」就够了</b>
-          <div className="li">
-            它会生成一个独立的备份文件，可以直接拿去另一台电脑恢复。
-          </div>
-          <div className="li" style={{ marginTop: 6 }}>
-            只有想自己拷 notes.db 时才需要下面的按钮：应用为了写入更快，会把最近几秒的
-            改动暂存在旁边的日志里，先合并再拷才完整。
-          </div>
-          <button
-            className="btn ghost"
-            style={{ marginTop: 8 }}
-            disabled={busy !== null}
-            onClick={() => void checkpoint()}
-          >
+          <div className="li">生成独立文件，可拿到另一台电脑恢复</div>
+        </div>
+        {/* 「合并后打开数据目录」说明排在这个按钮之后，不排在按钮之前。
+            之前把 <details> 放在按钮上方，用户先看到一句「为什么还有个
+            「合并后打开数据目录」」，而它解释的那个按钮还在下面没出现 ——
+            指代对象悬空。说明要紧跟被说明的东西。 */}
+        <div style={{ marginTop: 10 }}>
+          <button className="btn ghost" disabled={busy !== null} onClick={() => void checkpoint()}>
             {busy === 'ckpt' ? '合并中…' : '合并后打开数据目录'}
           </button>
         </div>
+        {/* 原来这里是一整段 100 多字的说明，把「数据」组撑到 300px 高。
+            折叠起来：想了解细节的人点开看，不想看的人不被打断。 */}
+        <details className="sec-note">
+          <summary>为什么还有个「合并后打开数据目录」</summary>
+          <div className="sec-note-body">
+            <div>
+              应用为了写入更快，会把最近几秒的改动暂存在数据库旁边的日志文件里。
+              直接拷 notes.db 可能丢掉最后几分钟的内容 —— 那个按钮负责先把日志合并进主文件。
+            </div>
+            <div className="li">只是想备份：用上面的「整库备份」，不用管这些</div>
+            <div className="li">想自己拷 notes.db：先点「合并后打开数据目录」再复制</div>
+          </div>
+        </details>
       </div>
 
       <div className="sec">
         <div className="sec-t">快捷键</div>
-        {/* 这里原本写着 Ctrl+Alt+N「任意界面下唤出输入框」，但那功能从来没实现过
-            —— 它需要 tauri-plugin-global-shortcut，至今没接。设置页写着它，
-            等于向用户承诺一个按了没反应的功能。本文件头的原则是「不隐藏降级」，
-            所以如实标出未实现，并给出当下可用的替代路径。 */}
-        <Row label="快速记录（全局）" desc="尚未实现，需要系统级快捷键插件">
-          <span className="val" style={{ color: 'var(--text-3)' }}>
-            暂不可用
-          </span>
-        </Row>
         <Row label="应用内记录" desc="窗口已在前台时；窗口在托盘时用托盘菜单「记一条」">
           <span className="val">
             <kbd>Ctrl</kbd> <kbd>K</kbd>
@@ -250,37 +263,39 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
             <kbd>Ctrl</kbd> <kbd>N</kbd>
           </span>
         </Row>
-      </div>
-
-      <div className="sec">
-        <div className="sec-t">关于</div>
-        <Row label={info ? `便笺 ${info.version}` : '便笺'} desc="本地存储，数据不离开这台电脑">
-          <span className="val">Tauri + SQLite</span>
-        </Row>
-        <div className="note-box" style={{ marginTop: 8 }}>
-          <b>数据完全在你的电脑上</b>
-          <div className="li">便笺内容不上传；只有你点「检查更新」时才会访问 GitHub</div>
-          <div className="li">卸载前请先做一次整库备份</div>
-          <div className="li">备份文件是 zip 封装，内含数据库和清单</div>
+        {/* 原来这里有一整行「快速记录（全局）— 尚未实现 — 暂不可用」。
+            把没做的功能摆成一行设置项，等于向用户承诺一个按了没反应的东西，
+            还占掉一整行视觉重量。改成末尾一句小字，说明现状与替代路径。 */}
+        <div className="sec-foot">
+          「任意界面下唤出输入框」的全局快捷键还没做。要随时记一条，点托盘图标选「记一条」。
         </div>
       </div>
 
-      <UpdateSection store={store} currentVersion={info?.version ?? null} />
+      <div className="sec">
+        {/* 「关于」与「更新」合并为一组。
+            理由：它们回答的是同一类问题 —— 这个应用是什么版本、在哪存数据、
+            怎么更新。拆成两组时，设置页末尾会有两条紧挨着的分隔线和两个标题
+            （「关于」「更新」），信息密度低、还多占 60~80px 垂直空间。 */}
+        <div className="sec-t">关于与更新</div>
+        {/* 版本号只在下面的 UpdateSection 里出现一次。
+            合并前这里是「便笺 0.1.3」，UpdateSection 里还有个「当前版本 v0.1.3」——
+            两个分区各自独立时看不出来，合并成一组后就是紧挨着两行同一个数字。
+            这行只讲「是什么、存在哪」，版本交给真正需要它的更新区。 */}
+        <Row label="便笺" desc="本地存储，数据不离开这台电脑">
+          <span className="val">Tauri + SQLite</span>
+        </Row>
+        {/* 同样折起来：这段是"装完读一次"的信息，不需要每次打开设置都占屏 */}
+        <details className="sec-note">
+          <summary>数据存在哪、会不会上传</summary>
+          <div className="sec-note-body">
+            <div className="li">便笺内容不上传；只有你点「检查更新」时才会访问 GitHub</div>
+            <div className="li">卸载前请先做一次整库备份</div>
+            <div className="li">备份文件是 zip 封装，内含数据库和清单</div>
+          </div>
+        </details>
 
-      <div style={{ padding: '16px 0 8px', textAlign: 'center', color: 'var(--text-3)', fontSize: 11 }}>
-        <IconPin size={ICON.sm} /> 便笺 · 随手记，随时找
+        <UpdateSection store={store} currentVersion={info?.version ?? null} />
       </div>
-
-      <button
-        className="btn ghost"
-        style={{ width: '100%' }}
-        onClick={() => {
-          onRestored()
-          onClose()
-        }}
-      >
-        完成
-      </button>
     </Drawer>
   )
 }

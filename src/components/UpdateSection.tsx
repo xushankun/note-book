@@ -12,6 +12,10 @@
  * 关键约束：ready 状态必须能从磁盘恢复。用户在下载完关掉应用、
  * 第二天再打开，设置页仍要显示「v0.1.2 已下载，可立即更新」。
  * 所以初始状态由后端的 pending_update 决定，不依赖本次会话的内存。
+ *
+ * 渲染位置：嵌在设置页的「关于」分组里，不自己带 .sec 外壳 ——
+ * 版本号、更新、数据说明本来就是同一件事（这个应用是什么、在哪、怎么更新），
+ * 拆成两个分组会让设置页多一条分隔线、多一个标题，纯属浪费垂直空间。
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -236,9 +240,7 @@ export function UpdateSection({ store, currentVersion }: Props) {
   const busy = phase === 'downloading' || phase === 'installing' || phase === 'checking'
 
   return (
-    <div className="sec">
-      <div className="sec-t">更新</div>
-
+    <div className="upd-sec">
       {/* ---- 版本行 ---- */}
       <div className="row">
         <div>

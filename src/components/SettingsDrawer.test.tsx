@@ -390,6 +390,33 @@ describe('SettingsDrawer 关闭', () => {
     expect(onRestored).toHaveBeenCalledTimes(1)
     expect(onClose).toHaveBeenCalledTimes(1)
   })
+
+  /* 「完成」按钮必须在抽屉底部固定条里，不能跟着内容滚。
+   *
+   * 设置页高约 1400px、视口 568px，按钮原来放在 drawer-body 末尾 ——
+   * 滚到中间时它早已在屏幕外，想关掉只能按 Esc 或点遮罩。
+   * 这条测试钉住两件事：它在 .drawer-foot 里，且有 .block（撑满 + 居中）。
+   */
+  it('「完成」放在固定底栏，并撑满可用宽度', () => {
+    renderSettings()
+    const btn = screen.getByText('完成')
+    expect(btn.closest('.drawer-foot')).toBeTruthy()
+    // 不能落在滚动区里，否则又变成"滚下去就找不到了"
+    expect(btn.closest('.drawer-body')).toBeNull()
+    // .btn 是 inline-flex，只有 .block 才能让它吃 width:100% 并居中
+    expect(btn.className).toContain('block')
+  })
+
+  /* 长说明折叠起来：设置页曾因为两段 100 多字的说明撑到 1400px 高，
+   * 把「导出/备份」这类常用操作埋在中间。折成 <details> 后默认收起。 */
+  it('长说明默认折叠，不占满屏', () => {
+    const { container } = renderSettings()
+    const details = Array.from(container.querySelectorAll('details.sec-note'))
+    expect(details.length).toBeGreaterThanOrEqual(2)
+    for (const d of details) {
+      expect((d as HTMLDetailsElement).open).toBe(false)
+    }
+  })
 })
 
 describe('SettingsDrawer 不承诺没做的功能', () => {
@@ -402,14 +429,20 @@ describe('SettingsDrawer 不承诺没做的功能', () => {
   it('不再宣称支持全局快捷键', () => {
     const { container } = renderSettings()
     expect(container.textContent).not.toContain('Ctrl+Alt+N')
-    expect(container.textContent).not.toContain('任意界面下唤出')
   })
 
-  it('如实标出全局记录不可用，并指出可用的替代路径', () => {
-    renderSettings()
-    expect(screen.getByText('暂不可用')).toBeTruthy()
+  it('如实说明全局快捷键还没做，并指出可用的替代路径', () => {
+    /* 原来这里是一整行 Row（标签 + 「暂不可用」），摆成设置项的样子；
+     * 现在改成组末尾一句小字。断言跟着走，但守的约束不变：
+     *   1. 必须明确说"没做"，不能让人以为能按
+     *   2. 必须给出当下可用的替代路径
+     */
+    const { container } = renderSettings()
+    const text = container.textContent ?? ''
+    expect(text).toMatch(/全局快捷键还没做/)
+    expect(text).not.toMatch(/暂不可用/)
     // 替代路径要写出来，否则用户只知道「不行」不知道「该怎么办」
-    expect(screen.getByText(/托盘菜单「记一条」/)).toBeTruthy()
+    expect(screen.getByText(/托盘图标选「记一条」/)).toBeTruthy()
   })
 
   it('Ctrl+K / Ctrl+F / Ctrl+N 这三条真实可用的仍然列出', () => {
@@ -418,5 +451,37 @@ describe('SettingsDrawer 不承诺没做的功能', () => {
     expect(keys).toContain('CtrlK')
     expect(keys).toContain('CtrlF')
     expect(keys).toContain('CtrlN')
+  })
+})
+
+/** 「关于」与「更新」合并后的约束。
+ *
+ * 合并的理由是「它们回答同一类问题」，但那也带来一个新风险：
+ * 两个区块各自都写过版本号，一旦并到一组里就会变成紧挨着两行同一个数字。
+ * 这条测试守的就是这个 —— 版本号在一屏里只该出现一次。
+ */
+describe('SettingsDrawer 关于与更新', () => {
+  it('合并成一个分区，不再有独立的「关于」「更新」两个标题', () => {
+    const { container } = renderSettings()
+    const titles = Array.from(container.querySelectorAll('.sec-t')).map((e) => e.textContent?.trim())
+    expect(titles).toContain('关于与更新')
+    expect(titles).not.toContain('关于')
+    expect(titles).not.toContain('更新')
+    // 合并的本意是少一条分隔线、少一个标题，标题数不能反而变多
+    expect(titles.filter((t) => t === '关于与更新')).toHaveLength(1)
+  })
+
+  it('版本号只出现一次（合并后最容易犯的重复）', () => {
+    const { container } = renderSettings()
+    const text = container.textContent ?? ''
+    // fakeStore 里的 info().version 是 0.1.1
+    const hits = text.match(/0\.1\.1/g) ?? []
+    expect(hits.length).toBe(1)
+  })
+
+  it('仍然保留「数据不上传」这条说明（合并不能把隐私说明弄丢）', () => {
+    const { container } = renderSettings()
+    expect(container.textContent).toMatch(/数据不离开这台电脑/)
+    expect(screen.getByText(/数据存在哪、会不会上传/)).toBeTruthy()
   })
 })

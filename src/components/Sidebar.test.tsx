@@ -293,7 +293,9 @@ describe('Sidebar 新建', () => {
 
     fireEvent.click(screen.getByTitle('新建一条（Ctrl N）'))
 
-    await waitFor(() => expect(createNote).toHaveBeenCalledWith('', null))
+    // 第三个参数 true：新建要的是空白便笺。漏传会被后端以「内容为空」拒绝，
+    // 正是这个按钮曾经点了就报错的根因。
+    await waitFor(() => expect(createNote).toHaveBeenCalledWith('', null, true))
     await waitFor(() => expect(onSelect).toHaveBeenCalledWith('brand-new'))
     // 新建后必须刷新列表，否则新便笺不出现在侧栏
     expect(reload).toHaveBeenCalled()

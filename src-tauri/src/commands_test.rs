@@ -8,6 +8,9 @@
 //!  2. **export_note 的 front-matter 拼装**：这是唯一在命令层拼字符串的地方，
 //!     引号转义错了会产出前端无法解析的 Markdown。
 //!  3. **错误映射**：core 的 AppError 要变成前端能读的字符串，不能是调试格式。
+//!  4. **`allow_empty` 的默认值与透传**：`create_note` 的第三个参数是
+//!     `Option<bool>`，前端漏传时落到 `false`。这条约定本身必须钉住 ——
+//!     曾经没有这个参数，一律拒绝空内容，让「新建」按钮和 Ctrl+N 从上线起就是坏的。
 //!
 //! 这里直接测 Db（命令层的函数签名带 `State<'_, AppState>`，构造它需要
 //! 完整的 Tauri App），但所有断言都断言在命令层真正依赖的行为上。
@@ -40,17 +43,39 @@ fn tmp_path(ext: &str) -> PathBuf {
 fn list_notes_empty_query_matches_all() {
     // 前端清空搜索框时传的是空串，必须等价于「不过滤」
     let mut db = tmp_db();
-    db.create("第一条", None).unwrap();
-    db.create("第二条", None).unwrap();
+    db.create("第一条", None, false).unwrap();
+    db.create("第二条", None, false).unwrap();
     assert_eq!(db.list("", None, false).unwrap().len(), 2);
+}
+
+/// `create_note` 的 `allow_empty.unwrap_or(false)` —— 前端漏传时不放行空内容。
+/// 这是刻意的保守默认：最坏结果是「新建被拒并弹提示」，而不是悄悄攒一堆空便笺。
+#[test]
+fn create_note_defaults_to_rejecting_empty() {
+    let mut db = tmp_db();
+    let allow_empty: Option<bool> = None;
+    let r = db.create("", None, allow_empty.unwrap_or(false));
+    assert!(r.is_err(), "漏传 allowEmpty 时必须维持严格校验");
+    assert!(r.unwrap_err().to_string().contains("内容为空"));
+}
+
+/// 两条「新建」入口（Sidebar 的 + 号、App 的 Ctrl+N）都传 `true`。
+/// 这条测试断言的是「开一张白纸」这个需求本身成立，与 UI 无关。
+#[test]
+fn create_note_allows_empty_when_explicitly_asked() {
+    let mut db = tmp_db();
+    let allow_empty = Some(true);
+    let n = db.create("", None, allow_empty.unwrap_or(false)).unwrap();
+    assert_eq!(n.content, "");
+    assert!(db.get(&n.id).unwrap().is_some(), "空便笺必须真的落库");
 }
 
 #[test]
 fn list_notes_whitespace_query_is_not_a_filter_on_title_only() {
     // 纯空格不该被当成「搜一个空格」，但也不该把标题里的空格吃掉导致误命中
     let mut db = tmp_db();
-    db.create("有 空格 的标题", None).unwrap();
-    db.create("另一条", None).unwrap();
+    db.create("有 空格 的标题", None, false).unwrap();
+    db.create("另一条", None, false).unwrap();
     let r = db.list("   ", None, false).unwrap();
     assert_eq!(r.len(), 2, "纯空格查询应等价于不过滤");
 }
@@ -59,7 +84,7 @@ fn list_notes_whitespace_query_is_not_a_filter_on_title_only() {
 fn export_note_produces_parseable_front_matter() {
     let mut db = tmp_db();
     // 注意：标题只取正文第一个非空行，"正文内容" 属于 content 而非 title
-    let n = db.create("标题\n正文内容", Some("yellow")).unwrap();
+    let n = db.create("标题\n正文内容", Some("yellow"), false).unwrap();
 
     // 复刻 commands::export_note 的拼装逻辑
     let note = db.get(&n.id).unwrap().unwrap();
@@ -87,7 +112,7 @@ fn export_note_produces_parseable_front_matter() {
 fn export_note_escapes_newline_in_title() {
     // 标题里若出现引号，{:?} 必须转义，否则 front-matter 会被撑破
     let mut db = tmp_db();
-    let n = db.create("带\"引号\"的标题", None).unwrap();
+    let n = db.create("带\"引号\"的标题", None, false).unwrap();
     let note = db.get(&n.id).unwrap().unwrap();
     let body = format!("---\ntitle: {:?}\n---\n\n{}", note.title, note.content);
     assert!(body.contains("\\\""), "引号未转义：{body}");
@@ -99,7 +124,7 @@ fn export_note_escapes_newline_in_title() {
 #[test]
 fn export_note_null_color_is_literal_null() {
     let mut db = tmp_db();
-    let n = db.create("无颜色", None).unwrap();
+    let n = db.create("无颜色", None, false).unwrap();
     let note = db.get(&n.id).unwrap().unwrap();
     let color = note.color.clone().unwrap_or_else(|| "null".into());
     assert_eq!(color, "null", "未分类便笺应导出成字面量 null");
@@ -108,8 +133,8 @@ fn export_note_null_color_is_literal_null() {
 #[test]
 fn export_all_writes_markdown_files() {
     let mut db = tmp_db();
-    db.create("导出一条\n内容 A", None).unwrap();
-    db.create("导出两条\n内容 B", None).unwrap();
+    db.create("导出一条\n内容 A", None, false).unwrap();
+    db.create("导出两条\n内容 B", None, false).unwrap();
 
     let dir = std::env::temp_dir().join(format!("nb-export-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -164,8 +189,8 @@ fn purge_nonexistent_id_is_not_fatal() {
 #[test]
 fn empty_trash_counts_deleted_only() {
     let mut db = tmp_db();
-    let a = db.create("留着", None).unwrap();
-    let b = db.create("要删", None).unwrap();
+    let a = db.create("留着", None, false).unwrap();
+    let b = db.create("要删", None, false).unwrap();
     db.trash(&b.id).unwrap();
 
     let n = db.empty_trash().unwrap();
@@ -177,7 +202,7 @@ fn empty_trash_counts_deleted_only() {
 #[test]
 fn toggle_pin_flips_both_ways() {
     let mut db = tmp_db();
-    let n = db.create("置顶测试", None).unwrap();
+    let n = db.create("置顶测试", None, false).unwrap();
     assert!(db.toggle_pin(&n.id).unwrap(), "第一次应为置顶");
     assert!(!db.toggle_pin(&n.id).unwrap(), "第二次应为取消置顶");
 }
@@ -185,7 +210,7 @@ fn toggle_pin_flips_both_ways() {
 #[test]
 fn set_color_accepts_null_to_clear() {
     let mut db = tmp_db();
-    let n = db.create("颜色测试", Some("blue")).unwrap();
+    let n = db.create("颜色测试", Some("blue"), false).unwrap();
     assert_eq!(db.get(&n.id).unwrap().unwrap().color.as_deref(), Some("blue"));
     db.set_color(&n.id, None).unwrap();
     assert_eq!(db.get(&n.id).unwrap().unwrap().color, None, "置 null 应清除颜色");
@@ -194,8 +219,8 @@ fn set_color_accepts_null_to_clear() {
 #[test]
 fn reminder_fired_and_missed_are_distinct() {
     let mut db = tmp_db();
-    let a = db.create("提醒 A", None).unwrap();
-    let b = db.create("提醒 B", None).unwrap();
+    let a = db.create("提醒 A", None, false).unwrap();
+    let b = db.create("提醒 B", None, false).unwrap();
     let at = chrono::Utc::now().timestamp_millis() + 60_000;
 
     db.set_reminder(&a.id, at).unwrap();
@@ -216,7 +241,7 @@ fn reminder_fired_and_missed_are_distinct() {
 #[test]
 fn due_reminders_respects_time_boundary() {
     let mut db = tmp_db();
-    let n = db.create("到点提醒", None).unwrap();
+    let n = db.create("到点提醒", None, false).unwrap();
     let now = chrono::Utc::now().timestamp_millis();
 
     db.set_reminder(&n.id, now + 60_000).unwrap();
@@ -232,7 +257,7 @@ fn due_reminders_respects_time_boundary() {
 #[test]
 fn clear_reminder_resets_state() {
     let mut db = tmp_db();
-    let n = db.create("取消提醒", None).unwrap();
+    let n = db.create("取消提醒", None, false).unwrap();
     db.set_reminder(&n.id, chrono::Utc::now().timestamp_millis() + 60_000)
         .unwrap();
     db.clear_reminder(&n.id).unwrap();
@@ -251,7 +276,7 @@ fn export_note_missing_id_reports_not_found() {
 #[test]
 fn backup_to_unwritable_path_fails_cleanly() {
     let mut db = tmp_db();
-    db.create("要备份的", None).unwrap();
+    db.create("要备份的", None, false).unwrap();
     // 用非法路径触发 IO 错误，确认返回 Err 而不是 panic
     let bad = PathBuf::from("\\\\?\\Z:\\definitely\\not\\here\\x.nbbackup");
     assert!(db.backup(&bad).is_err(), "不可写路径应返回错误");
@@ -260,7 +285,7 @@ fn backup_to_unwritable_path_fails_cleanly() {
 #[test]
 fn restore_backup_rejects_garbage() {
     let mut db = tmp_db();
-    db.create("现有数据", None).unwrap();
+    db.create("现有数据", None, false).unwrap();
 
     let bad = tmp_path("nbbackup");
     std::fs::write(&bad, b"not a zip").unwrap();

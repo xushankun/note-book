@@ -269,8 +269,22 @@ impl Db {
         Ok(true)
     }
 
-    pub fn create(&mut self, content: &str, color: Option<&str>) -> AppResult<Note> {
-        if content.trim().is_empty() {
+    /// 新建便笺。
+    ///
+    /// `allow_empty` 决定空内容是否放行，这个参数是必须的 —— 两条调用路径
+    /// 对空内容的期待正好相反：
+    ///
+    ///   - 「快速记录」浮层（CaptureOverlay）：空内容按 Enter 必须什么都不产生，
+    ///     否则用户误按一下就多一条空便笺。传 false。
+    ///   - 「新建一条」按钮 / Ctrl+N：用户要的就是一条空白便笺，随后在里面写。
+    ///     此时数据库里必须先有这条记录（id、时间戳都要有），否则没有地方可写。
+    ///     传 true。
+    ///
+    /// 之前只有一种行为（一律拒绝空内容），导致「新建」按钮和 Ctrl+N
+    /// 从上线起就是坏的 —— 点了就弹「内容为空，不创建便笺」。
+    /// 加这个参数是为了让两种意图都能表达，而不是把校验整个删掉。
+    pub fn create(&mut self, content: &str, color: Option<&str>, allow_empty: bool) -> AppResult<Note> {
+        if !allow_empty && content.trim().is_empty() {
             return Err(AppError::Invalid("内容为空，不创建便笺".into()));
         }
         if content.chars().count() > MAX_CONTENT_CHARS {
@@ -951,7 +965,7 @@ mod tests {
     #[test]
     fn create_and_list() {
         let mut db = tmp_db();
-        db.create("第一条便笺", None).unwrap();
+        db.create("第一条便笺", None, false).unwrap();
         let list = db.list("", None, false).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].title, "第一条便笺");
@@ -960,13 +974,27 @@ mod tests {
     #[test]
     fn empty_content_not_saved() {
         let mut db = tmp_db();
-        assert!(db.create("   ", None).is_err());
+        assert!(db.create("   ", None, false).is_err());
+    }
+
+    /// 「新建一条」/ Ctrl+N 走的就是这条路径：用户要一张白纸，
+    /// 先有记录才能写。`empty_content_not_saved` 只测了 `false` 分支，
+    /// 而真正出过事的是 `true` 分支 —— 曾经根本没有这个参数，
+    /// 一律拒绝空内容，导致新建按钮和快捷键从上线起就是坏的。
+    #[test]
+    fn empty_content_allowed_when_asked() {
+        let mut db = tmp_db();
+        let n = db.create("", None, true).unwrap();
+        assert_eq!(n.content, "");
+        assert_eq!(db.list("", None, false).unwrap().len(), 1);
+        // 空白字符同理 —— 不是「看起来空」，是真的要留白
+        assert!(db.create("   \n\t ", None, true).is_ok());
     }
 
     #[test]
     fn save_keeps_versions() {
         let mut db = tmp_db();
-        let n = db.create("v1", None).unwrap();
+        let n = db.create("v1", None, false).unwrap();
         for i in 2..=7 {
             db.save(&n.id, &format!("v{i}")).unwrap();
         }
@@ -977,7 +1005,7 @@ mod tests {
     #[test]
     fn trash_and_restore() {
         let mut db = tmp_db();
-        let n = db.create("要删的", None).unwrap();
+        let n = db.create("要删的", None, false).unwrap();
         db.trash(&n.id).unwrap();
         assert_eq!(db.list("", None, false).unwrap().len(), 0);
         assert_eq!(db.list("", None, true).unwrap().len(), 1);
@@ -988,7 +1016,7 @@ mod tests {
     #[test]
     fn purge_removes_versions() {
         let mut db = tmp_db();
-        let n = db.create("v1", None).unwrap();
+        let n = db.create("v1", None, false).unwrap();
         db.save(&n.id, "v2").unwrap();
         db.purge(&n.id).unwrap();
         assert!(db.versions(&n.id).unwrap().is_empty());
@@ -998,7 +1026,7 @@ mod tests {
     #[test]
     fn search_hits_body_not_only_title() {
         let mut db = tmp_db();
-        db.create("标题在这里\n正文提到金桥路 825 号", None).unwrap();
+        db.create("标题在这里\n正文提到金桥路 825 号", None, false).unwrap();
         let hit = db.list("金桥", None, false).unwrap();
         assert_eq!(hit.len(), 1);
         assert!(hit[0].snippet.as_ref().unwrap().contains("金桥"));
@@ -1007,15 +1035,15 @@ mod tests {
     #[test]
     fn search_is_case_insensitive() {
         let mut db = tmp_db();
-        db.create("ABC 测试", None).unwrap();
+        db.create("ABC 测试", None, false).unwrap();
         assert_eq!(db.list("abc", None, false).unwrap().len(), 1);
     }
 
     #[test]
     fn pinned_sorts_first() {
         let mut db = tmp_db();
-        let a = db.create("A", None).unwrap();
-        db.create("B", None).unwrap();
+        let a = db.create("A", None, false).unwrap();
+        db.create("B", None, false).unwrap();
         db.toggle_pin(&a.id).unwrap();
         let list = db.list("", None, false).unwrap();
         assert_eq!(list[0].title, "A");
@@ -1024,7 +1052,7 @@ mod tests {
     #[test]
     fn vacuum_backup_is_consistent_and_integrity_ok() {
         let mut db = tmp_db();
-        db.create("备份前写入的一条", None).unwrap();
+        db.create("备份前写入的一条", None, false).unwrap();
         let dest = std::env::temp_dir().join(format!("nb-test-{}.nbbackup", new_id()));
         let r = db.backup(&dest).unwrap();
         assert!(r.integrity_ok);
@@ -1037,7 +1065,7 @@ mod tests {
     fn wal_content_included_in_backup() {
         // 刚保存就备份，WAL 里还有未合并的写入；备份必须包含它
         let mut db = tmp_db();
-        let n = db.create("初始", None).unwrap();
+        let n = db.create("初始", None, false).unwrap();
         db.save(&n.id, "刚刚保存的最新内容 XYZ").unwrap();
         let dest = std::env::temp_dir().join(format!("nb-test-{}.nbbackup", new_id()));
         db.backup(&dest).unwrap();
@@ -1107,7 +1135,7 @@ mod tests {
         std::env::set_var("NOTESBOOK_DATA_DIR", &dir);
         let result = (|| -> AppResult<()> {
             let mut db = Db::open_default()?;
-            db.create("覆盖目录里的第一条", None)?;
+            db.create("覆盖目录里的第一条", None, false)?;
             assert_eq!(db.db_path(), dir.join("notes.db"));
             assert!(dir.join("notes.db").exists());
             Ok(())

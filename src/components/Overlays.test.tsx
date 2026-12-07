@@ -209,6 +209,43 @@ describe('Row 行', () => {
     )
     expect(screen.getByText('12 条')).toBeTruthy()
   })
+
+  /**
+   * 左侧文字必须包在 .row-main 里。
+   *
+   * 这不是结构洁癖：.row 是 flex，左侧那层如果不带 min-width:0 的容器，
+   * 长 desc（真实数据库路径有 80+ 字符）会把自己的 flex 子项撑开，
+   * 右侧的值被挤到第二行 —— 实际表现是「7 条」竖着排成「7」+「条」。
+   * jsdom 没有布局引擎，量不出宽度，只能钉住「结构对不对」。
+   */
+  it('左侧内容包在 row-main 里，防止长 desc 挤坏右侧值', () => {
+    const { container } = render(
+      <Row label="便笺条数" desc="C:\\studySpace\\agentStudy\\prototype\\note-book\\x.db">
+        <span className="val">7 条</span>
+      </Row>,
+    )
+    const main = container.querySelector('.row > .row-main')
+    expect(main).toBeTruthy()
+    // 值和 label 必须在不同分支，否则挤压时无法各自伸缩
+    expect(main?.querySelector('.lbl')?.textContent).toBe('便笺条数')
+    // 值不在 row-main 内部 —— 它是同级兄弟，才能各自独立收缩
+    expect(main?.querySelector('.val')).toBeNull()
+    expect(container.querySelector('.row > .val')?.textContent).toBe('7 条')
+  })
+
+  it('descMono 给 desc 加省略号类并把完整值放进 title', () => {
+    const long = 'C:\\studySpace\\agentStudy\\prototype\\note-book\\.shots\\.tmp\\data\\notes.db'
+    const { container } = render(<Row label="便笺条数" desc={long} descMono />)
+    const desc = container.querySelector('.desc')
+    expect(desc?.classList.contains('mono')).toBe(true)
+    // 视觉上被截断了，完整路径仍要能看到
+    expect(desc?.getAttribute('title')).toBe(long)
+  })
+
+  it('不传 descMono 时 desc 不加 mono 类（普通说明照常换行）', () => {
+    const { container } = render(<Row label="主题" desc="跟随系统" />)
+    expect(container.querySelector('.desc')?.classList.contains('mono')).toBe(false)
+  })
 })
 
 describe('Toast 与 ToastWrap', () => {

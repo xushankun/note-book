@@ -27,8 +27,18 @@ export const api = {
 
   saveNote: (id: string, content: string) => invoke<boolean>('save_note', { id, content }),
 
-  createNote: (content: string, color: ColorKey | null = null) =>
-    invoke<Note>('create_note', { content, color }),
+  /**
+   * 新建便笺。
+   *
+   * `allowEmpty` 必须由调用方想清楚再传：
+   *   - 「快速记录」浮层：false。空内容按 Enter 不能产生空便笺。
+   *   - 「新建一条」/ Ctrl+N：true。用户要的就是一张白纸，得先有记录才能写。
+   *
+   * 默认 false，保持后端原有的严格校验；漏传时最坏结果是"新建被拒并提示"，
+   * 而不是悄悄多出一堆空便笺。
+   */
+  createNote: (content: string, color: ColorKey | null = null, allowEmpty = false) =>
+    invoke<Note>('create_note', { content, color, allowEmpty }),
 
   deleteNote: (id: string) => invoke<void>('delete_note', { id }),
 

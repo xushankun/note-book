@@ -1,10 +1,11 @@
 /** 内联图标。不引图标库：数量少，手写更小且完全可控。
  *
  *  尺寸阶梯（不是随手写的数字）：
+ *    XS = 11  待办勾选（放在 13px 方框里，必须小于框）
  *    SM = 15  列表行内、搜索框、次级按钮
  *    MD = 17  26px 图标按钮（工具栏、侧栏头部）
  *    LG = 24  空状态插画
- *    XS = 11  窗口控制按钮、待办勾选
+ *    WIN = 15 窗口控制按钮（最小化/最大化/关闭）
  *
  *  为什么默认值比早期版本大：
  *    图标设计在 24×24 栅格上，但路径内容只占中间约 60%（例如搜索圆 r=7，
@@ -13,6 +14,13 @@
  *
  *  描边：strokeWidth 定义在 24 栅格上，实际视觉宽度 = sw × size / 24。
  *    14px 配 sw=2 只有 1.17px，发虚；17px 配 1.8 得到 1.28px，更实但不糊。
+ *
+ *  窗口按钮为什么单独一档（WIN = 15）：
+ *    原来是 11px 配 sw=1.6，渲染出来 0.73px —— 比一个物理像素还细。
+ *    抗锯齿把这一像素摊成两三个半透明像素，结果是线条发灰、整体显小发虚。
+ *    Windows 自己的标题栏按钮是 10px 图标 + 1px 实线，看起来比原来那个"实"。
+ *    改成 15px 配 sw=1.25（渲染 0.78px，但笔画长度增加 36%，视觉重量足够），
+ *    既跟 34px 的标题栏成比例，也不至于比系统按钮更抢眼。
  */
 
 interface P {
@@ -26,6 +34,8 @@ export const ICON = {
   sm: 15,
   md: 17,
   lg: 24,
+  /** 窗口控制按钮专用。见文件头「窗口按钮为什么单独一档」 */
+  win: 15,
 } as const
 
 const base = (size: number) => ({
@@ -131,26 +141,26 @@ export const IconChevronDown = ({ size = ICON.sm, sw = 2 }: P) => (
 
 /* 窗口控制：Win11 原生约 10~11px，但描边比 1.3 更实，
  * 否则在深色标题栏上会显得虚。 */
-export const IconMinimize = ({ size = ICON.xs, sw = 1.6 }: P) => (
+export const IconMinimize = ({ size = ICON.win, sw = 1.25 }: P) => (
   <svg {...base(size)} strokeWidth={sw}>
     <path d="M4 12h16" />
   </svg>
 )
 
-export const IconMaximize = ({ size = ICON.xs, sw = 1.6 }: P) => (
+export const IconMaximize = ({ size = ICON.win, sw = 1.25 }: P) => (
   <svg {...base(size)} strokeWidth={sw}>
     <rect x="5" y="5" width="14" height="14" rx="1.5" />
   </svg>
 )
 
-export const IconRestoreDown = ({ size = ICON.xs, sw = 1.6 }: P) => (
+export const IconRestoreDown = ({ size = ICON.win, sw = 1.25 }: P) => (
   <svg {...base(size)} strokeWidth={sw}>
     <rect x="4" y="8" width="12" height="12" rx="1.5" />
     <path d="M8 8V5.5A1.5 1.5 0 019.5 4H18a1.5 1.5 0 011.5 1.5V14a1.5 1.5 0 01-1.5 1.5h-2.5" />
   </svg>
 )
 
-export const IconClose = ({ size = ICON.xs, sw = 1.6 }: P) => (
+export const IconClose = ({ size = ICON.win, sw = 1.25 }: P) => (
   <svg {...base(size)} strokeWidth={sw}>
     <path d="M18 6L6 18M6 6l12 12" />
   </svg>
