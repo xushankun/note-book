@@ -255,7 +255,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 覆盖率怎么说才诚实
 
-`npm run test:coverage` 统计 `src` 下**全部**源码，真实数字（v0.1.3，由 v8 provider 实测）：
+`npm run test:coverage` 统计 `src` 下**全部**源码，真实数字（v0.1.4，由 v8 provider 实测）：
 
 | 指标 | 数字 |
 |---|---|
@@ -362,7 +362,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 **release 版和安装后的程序都要各跑一遍**。debug 版能过不代表交付物能过 —— 资源路径、图标、权限清单在 release 下才最终确定，白屏 bug 就只在 release 里出现。
 
-2026-12-07（v0.1.3）的验收结果：
+2026-12-07（v0.1.4）的验收结果：
 
 | 层面 | 结果 | 是否在 CI |
 |---|---|---|
