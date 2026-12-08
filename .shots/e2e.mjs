@@ -568,25 +568,53 @@ async function main() {
    * 导出走文件路径参数，不弹系统对话框（e2e 点不了原生对话框）。
    * 导完直接读文件校验内容 —— 只断言「命令返回成功」而不看文件，
    * 会漏掉「路径通了但内容为空」这类问题。
+   *
+   * 单条导出只有 `.txt` 一种（FR-12 决策：不做 `.md` + front matter，
+   * 那条路是给 Obsidian / 版本管理用的，本产品不需要）。
+   * 这里除了内容，还要验两条只在 e2e 能验的东西：
+   *   - 真的带 UTF-8 BOM（记事本不乱码的前提）
+   *   - 真的用 CRLF（记事本不把整段挤成一行）
+   * 这两点在 Rust 单测里测的是 render_txt 的返回值，这里测的是
+   * 「写进磁盘的那个文件」—— 中间还隔着一次 fs::write。
    */
-  const exportPath = path.join(TEST_EXPORT_DIR, 'export-one.md')
+  const exportPath = path.join(TEST_EXPORT_DIR, 'export-one.txt')
   const exNote = (histList || [])[0]
   if (exNote) {
-    const er = await ipc(cdp, 'export_note', { id: exNote.id, path: exportPath })
-    log(er?.ok === true, '导出单条命令成功', er?.ok ? '' : String(er?.e).slice(0, 60))
+    const er = await ipc(cdp, 'export_note_txt', { id: exNote.id, path: exportPath })
+    log(er?.ok === true, '导出单条 txt 命令成功', er?.ok ? '' : String(er?.e).slice(0, 60))
 
     if (fs.existsSync(exportPath)) {
-      const md = fs.readFileSync(exportPath, 'utf8')
-      log(md.trim().length > 0, '导出的文件非空', `${md.length} 字符`)
-      // front-matter 或标题必须能对上，否则导出的是别的东西
+      const raw = fs.readFileSync(exportPath)
+      log(raw.length > 3, '导出的文件非空', `${raw.length} 字节`)
       log(
-        md.includes(exNote.title) || md.includes('---'),
-        '导出内容含标题或 front-matter',
-        JSON.stringify(md.slice(0, 24)),
+        raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf,
+        '带 UTF-8 BOM（记事本才不会按 GBK 打开）',
+        raw.slice(0, 3).toString('hex'),
+      )
+      const text = raw.slice(3).toString('utf8')
+      log(!text.includes('\uFFFD'), 'BOM 之后是合法 UTF-8，无替换符')
+      log(text.includes('\r\n'), '换行已转成 CRLF')
+      // 每个 \n 前面都必须紧跟 \r，否则就是残留的裸 LF
+      const bareLf = (text.match(/(?<!\r)\n/g) || []).length
+      log(bareLf === 0, '无裸 LF 残留', bareLf > 0 ? `${bareLf} 处` : '')
+      // 标题为空时 includes('') 恒为 true，那条断言会假绿 —— 先确保标题非空
+      const hasTitle = (exNote.title || '').trim().length > 0
+      log(
+        hasTitle && text.includes(exNote.title),
+        '正文含标题',
+        hasTitle ? JSON.stringify(text.slice(0, 24)) : '目标便笺标题为空，无法断言',
       )
     } else {
       log(false, '导出文件已生成', exportPath)
     }
+
+    // 不存在的 id 必须报错而不是静默写个空文件
+    const bad = await ipc(cdp, 'export_note_txt', {
+      id: 'no-such-note-id',
+      path: path.join(TEST_EXPORT_DIR, 'never.txt'),
+    })
+    log(bad?.ok === false, '导出不存在的 id 会报错', bad?.ok ? '竟然成功了' : '')
+    log(!fs.existsSync(path.join(TEST_EXPORT_DIR, 'never.txt')), '失败时不留空文件')
   }
 
   /* ---------- 11.6b 拖放导入 txt / md ----------

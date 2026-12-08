@@ -98,8 +98,6 @@ export const api = {
   // 数据
   exportAll: (path: string) => invoke<number>('export_all', { path }),
 
-  exportNote: (id: string, path: string) => invoke<void>('export_note', { id, path }),
-
   /** 单条便笺存成纯文本（UTF-8 with BOM，CRLF）。不带 front matter。 */
   exportNoteTxt: (id: string, path: string) => invoke<void>('export_note_txt', { id, path }),
 

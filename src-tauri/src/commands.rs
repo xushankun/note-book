@@ -230,33 +230,21 @@ pub fn export_all(state: State<'_, AppState>, path: String) -> Result<usize, Str
     })
 }
 
-#[tauri::command]
-pub fn export_note(state: State<'_, AppState>, id: String, path: String) -> Result<(), String> {
-    with_db(&state, |db| {
-        let note = db.get(&id)?.ok_or_else(|| crate::error::AppError::NotFound(id.clone()))?;
-        let body = format!(
-            "---\ntitle: {:?}\ncreated: {}\nupdated: {}\ncolor: {}\npinned: {}\n---\n\n{}",
-            note.title,
-            note.created_at,
-            note.updated_at,
-            note.color.clone().unwrap_or_else(|| "null".into()),
-            note.pinned,
-            note.content
-        );
-        std::fs::write(&path, body)?;
-        Ok(())
-    })
-}
-
 /// 把单条便笺另存为纯文本。
 ///
-/// 和 `export_note` 的区别：那个导出的是 Markdown，带一段 YAML front matter，
-/// 是给「喂给别的笔记软件 / 版本管理」用的。这里的诉求是「拷给同事、贴进记事本、
-/// 放进 U 盘」，front matter 只会成为噪音。所以只写标题 + 正文。
+/// **单条只提供 `.txt` 一种格式**（2026-12-08 决定）。原先还有一个
+/// `export_note` 导出带 YAML front matter 的 `.md`，但它从来没接过 UI ——
+/// 前端 `api.exportNote` 定义了却全局无人调用，是死代码。
+/// 与其为消灭死代码硬加一个菜单项，不如删掉：个人便笺分享走的是
+/// 粘贴正文或存 txt，`.md` + front matter 那条路是给「喂给 Obsidian /
+/// 版本管理」的开发者场景，这个产品不需要。整库导出仍然是 `.md`
+/// （见 `export_all`），那才是装机迁移的主路径。
 ///
 /// **写 UTF-8 with BOM**：Windows 记事本到现在的「UTF-8」选项在某些版本上
 /// 仍会按本地编码（GBK）打开无 BOM 的 UTF-8，中文全变乱码。加 BOM 是
 /// 唯一能让记事本、Word、WPS、VS Code 全部正确识别的写法。
+/// 代价是若日后要导入给 git 或 Markdown 解析器，得有意识地剥掉 BOM ——
+/// 所以**不要**把这个格式用于 `.md`。
 #[tauri::command]
 pub fn export_note_txt(state: State<'_, AppState>, id: String, path: String) -> Result<(), String> {
     with_db(&state, |db| {

@@ -175,7 +175,6 @@ pub fn run() {
             commands::get_settings,
             commands::update_settings,
             commands::export_all,
-            commands::export_note,
             commands::export_note_txt,
             commands::import_files,
             commands::backup_database,

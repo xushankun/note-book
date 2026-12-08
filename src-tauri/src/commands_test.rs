@@ -5,12 +5,13 @@
 //!  1. **参数默认值语义**：前端传 `null` / `undefined` / `""` 时落到什么值。
 //!     `list_notes` 的 `color: Option<String>` 收到空串时必须当「不筛选」，
 //!     否则前端清空筛选后列表会变成空。
-//!  2. **export_note 的 front-matter 拼装**：这是唯一在命令层拼字符串的地方，
-//!     引号转义错了会产出前端无法解析的 Markdown。
-//!  3. **错误映射**：core 的 AppError 要变成前端能读的字符串，不能是调试格式。
-//!  4. **`allow_empty` 的默认值与透传**：`create_note` 的第三个参数是
+//!  2. **错误映射**：core 的 AppError 要变成前端能读的字符串，不能是调试格式。
+//!  3. **`allow_empty` 的默认值与透传**：`create_note` 的第三个参数是
 //!     `Option<bool>`，前端漏传时落到 `false`。这条约定本身必须钉住 ——
 //!     曾经没有这个参数，一律拒绝空内容，让「新建」按钮和 Ctrl+N 从上线起就是坏的。
+//!
+//! 单条 txt 导出的拼装逻辑在 `commands.rs` 的 `txt_tests` 内联模块里测
+//! （`render_txt` 是私有函数，同模块才够得着）。
 //!
 //! 这里直接测 Db（命令层的函数签名带 `State<'_, AppState>`，构造它需要
 //! 完整的 Tauri App），但所有断言都断言在命令层真正依赖的行为上。
@@ -78,56 +79,6 @@ fn list_notes_whitespace_query_is_not_a_filter_on_title_only() {
     db.create("另一条", None, false).unwrap();
     let r = db.list("   ", None, false).unwrap();
     assert_eq!(r.len(), 2, "纯空格查询应等价于不过滤");
-}
-
-#[test]
-fn export_note_produces_parseable_front_matter() {
-    let mut db = tmp_db();
-    // 注意：标题只取正文第一个非空行，"正文内容" 属于 content 而非 title
-    let n = db.create("标题\n正文内容", Some("yellow"), false).unwrap();
-
-    // 复刻 commands::export_note 的拼装逻辑
-    let note = db.get(&n.id).unwrap().unwrap();
-    let body = format!(
-        "---\ntitle: {:?}\ncreated: {}\nupdated: {}\ncolor: {}\npinned: {}\n---\n\n{}",
-        note.title,
-        note.created_at,
-        note.updated_at,
-        note.color.clone().unwrap_or_else(|| "null".into()),
-        note.pinned,
-        note.content
-    );
-
-    assert!(body.starts_with("---\n"), "缺少 front-matter 起始分隔符");
-    assert!(body.contains("title: \"标题\""), "标题应为首行：{body}");
-    assert!(body.contains("color: yellow"));
-    assert!(body.contains("pinned: false"));
-    // 正文完整保留在 front-matter 之后
-    assert!(body.contains("标题\n正文内容"), "正文丢失：{body}");
-    let parts: Vec<&str> = body.split("---").collect();
-    assert!(parts.len() >= 3, "front-matter 结构被破坏：{body}");
-}
-
-#[test]
-fn export_note_escapes_newline_in_title() {
-    // 标题里若出现引号，{:?} 必须转义，否则 front-matter 会被撑破
-    let mut db = tmp_db();
-    let n = db.create("带\"引号\"的标题", None, false).unwrap();
-    let note = db.get(&n.id).unwrap().unwrap();
-    let body = format!("---\ntitle: {:?}\n---\n\n{}", note.title, note.content);
-    assert!(body.contains("\\\""), "引号未转义：{body}");
-    let after_first = &body[body.find("title:").unwrap()..];
-    let meta = &after_first[..after_first.find("\n---").unwrap()];
-    assert_eq!(meta.lines().count(), 1, "front-matter 里 title 应只占一行：{meta}");
-}
-
-#[test]
-fn export_note_null_color_is_literal_null() {
-    let mut db = tmp_db();
-    let n = db.create("无颜色", None, false).unwrap();
-    let note = db.get(&n.id).unwrap().unwrap();
-    let color = note.color.clone().unwrap_or_else(|| "null".into());
-    assert_eq!(color, "null", "未分类便笺应导出成字面量 null");
 }
 
 #[test]
@@ -264,13 +215,6 @@ fn clear_reminder_resets_state() {
     let got = db.get(&n.id).unwrap().unwrap();
     assert_eq!(got.remind_at, None);
     assert_eq!(got.remind_state, RemindState::None);
-}
-
-#[test]
-fn export_note_missing_id_reports_not_found() {
-    // commands::export_note 里 `db.get(&id)?` 为 None 时转成 NotFound
-    let db = tmp_db();
-    assert!(db.get("no-such-note").unwrap().is_none());
 }
 
 #[test]
