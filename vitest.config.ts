@@ -29,6 +29,11 @@ export default defineConfig({
        * 一个不参与分母的测试撑「lib 层 100%」的门面。fonts.ts 是纯常量，
        * 列进来成本为零，但能防住以后往里加逻辑却忘了配测试。
        *
+       * api.ts 也是同一个毛病（2026-12-08 补，第六次）：它有 37 个命令封装、
+       * 147 行，一直不在分母里，于是「lib 层 100%」是在**没有它**的情况下
+       * 算出来的。补上 api.test.ts 后它才真正进入统计 —— 那份测试钉死的是
+       * 「命令名与参数键是否和后端对得上」，属于跨语言契约，不是凑数。
+       *
        * 排除 types.ts 与 main.tsx：前者是纯类型声明（没有可执行语句），
        * 后者只有三行挂载代码。把它们算进分母没有信息量。
        *
@@ -44,6 +49,7 @@ export default defineConfig({
         'src/lib/sublabel.ts',
         'src/lib/version.ts',
         'src/lib/fonts.ts',
+        'src/lib/api.ts',
         'src/hooks/**/*.ts',
         'src/components/**/*.tsx',
         'src/App.tsx',
@@ -63,6 +69,7 @@ export default defineConfig({
         'src/lib/sublabel.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/version.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/fonts.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
+        'src/lib/api.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
       },
     },
   },
