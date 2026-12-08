@@ -225,6 +225,15 @@ npm run regress -- --no-e2e  # 单元 + Rust（改后端时用）
 这是 Cargo 的固有行为，单次完整回归无法低于这个量级。脚本能做的是：
 e2e 只在「源码比 exe 新」时才构建（否则直接跑，36 秒），以及把两层各自编一次而不是编三次。
 
+> **还有一个更隐蔽的失效源：feature 组合不同。**
+> e2e 走 `tauri build --debug --no-bundle`（**default features**，带 `custom-protocol`），
+> 而 Rust 层跑 `cargo test --no-default-features` —— 两者在同一个 target 目录里
+> 是两套不同指纹的产物。满缓存时 Rust 层只要 **5.5s**（实测 3/3 层共 100s），
+> 但刚跑完 e2e 再跑 Rust、或反过来，262 个 crate 会重编一遍，
+> **中途没有任何输出，看起来就是卡死**（实测踩过一次：20 分钟零产物，只能 kill）。
+> 所以别在完整 regress 前后手动穿插 `cargo test`（default）或 `tauri build`；
+> 要单独跑 Rust，用 `CARGO_TARGET_DIR` 隔到另一个目录。
+
 ### 分项命令
 
 ```bash

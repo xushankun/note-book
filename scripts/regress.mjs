@@ -179,11 +179,28 @@ async function main() {
 
   // ---- 3. Rust ----
   //
-  // --no-default-features：与 e2e 的构建保持一致，避免 feature 组合不同
-  // 导致再编一遍。测试内容完全一致（都是 40 条），本项目唯一的 feature 是
-  // custom-protocol，只影响资源加载方式，不影响任何被测逻辑。
+  // `--no-default-features` 的取舍（2026-12-08 修正注释，原文写错了）：
   //
-  // CI 里保持原来的 `cargo test --locked`（default features）——
+  // 原注释说「与 e2e 的构建保持一致，避免 feature 组合不同导致再编一遍」——
+  // **这句话是错的，而且方向正好相反**。e2e 走的是
+  // `tauri build --debug --no-bundle`，它用 **default features**（带
+  // `custom-protocol`）；这里用 no-default-features，两者的 feature 指纹不同，
+  // Cargo 会在同一个 target 目录里把它们当成两套产物。
+  //
+  // 后果不是「省一次编译」，而是**互相让对方的缓存失效**：刚跑完 e2e（default）
+  // 再来跑这里（no-default），262 个 crate 会从头再编一遍。实测满缓存下
+  // Rust 层只要 5.5s，但这种来回切换会变成十几分钟，且中途没有任何输出，
+  // 看起来就像卡死了。真踩到过一次：20 分钟没有任何新产物，只能 kill。
+  //
+  // 所以：**跑完整 regress（e2e + Rust 都要）之前，别手动穿插
+  // `cargo test`（default）或 `tauri build`（default）**，否则下一次 regress
+  // 的 Rust 层要重编。真要单独跑 Rust，用 `CARGO_TARGET_DIR` 隔到另一个目录。
+  //
+  // 条数：130 条（原注释写 40 条，早已过期）。本项目唯一的 feature 是
+  // custom-protocol，只影响资源加载方式，不影响任何被测逻辑，所以
+  // no-default-features 下测的内容与 default 完全一致。
+  //
+  // CI 里保持 `cargo test --locked`（default features）——
   // 那是发版前的严格口径，不为本地速度而改动。
   process.stdout.write('Rust  cargo test … ')
   r = await run('rust', 'cargo', [
