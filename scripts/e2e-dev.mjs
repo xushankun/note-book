@@ -186,6 +186,16 @@ function needsBuild() {
     path.join(ROOT, 'src-tauri', 'tauri.conf.json'),
     path.join(ROOT, 'src-tauri', 'Cargo.toml'),
     path.join(ROOT, 'index.html'),
+    // **e2e 专用配置也要算**。它决定 `--remote-debugging-port` 有没有写进
+    // 二进制 —— 漏掉它，exe 照样能启动、窗口也正常显示，只是**没有调试端口**，
+    // 表现是「CDP 9222 在 60 秒内没就绪」，看起来像应用崩了或锁屏，
+    // 排查方向全错。
+    //
+    // 这个坑真的踩到了：手工跑 `tauri build --debug --no-bundle`（不带 -c）
+    // 会用正式配置产出**没有调试端口**的 exe；之后源码没再变，
+    // needsBuild 判定「可执行文件是最新的」直接复用，于是永远连不上 CDP。
+    // 现在只要 e2e 配置比 exe 新就重编。
+    E2E_CONF,
   ]) {
     if (fs.existsSync(cfg) && fs.statSync(cfg).mtimeMs > exeTime) {
       newer.push(path.relative(ROOT, cfg))
