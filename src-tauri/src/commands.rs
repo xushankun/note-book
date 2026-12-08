@@ -180,9 +180,13 @@ pub fn update_settings(
     with_db(&state, |db| db.save_settings(&settings))?;
 
     // 自启需要动注册表，可能被组策略/安全软件拦截。
-    // 这里只作为警告回传，由前端提示「其余设置已生效，自启未成功」。
+    // 失败只记警告、**不 return**：原来的写法一遇到自启失败就提前返回，
+    // 后面的全局快捷键注册被整段跳过，用户看到「有一项没生效」，
+    // 实际是两项都没生效，提示却只说了自启。
+    let mut warnings: Vec<String> = Vec::new();
+
     if let Err(e) = crate::core::platform::set_autostart(autostart) {
-        return Ok(Some(e.to_string()));
+        warnings.push(e.to_string());
     }
 
     // 全局快捷键：改动才重新注册。热键服务可能拒绝（被占用），
@@ -195,12 +199,26 @@ pub fn update_settings(
                 // 尽量把旧键恢复回去，恢复失败也不额外报错：
                 // 用户此刻最需要知道的是"新键没生效"，不是"旧键也没了"。
                 let _ = crate::core::hotkey::apply(&app, &old_shortcut);
-                return Ok(Some(e));
+
+                // 数据库里也必须退回去。否则本次运行按旧键、下次启动按新键，
+                // 用户会遇到「重启之后快捷键又变了」这种更迷惑的现象。
+                let fallback = Settings {
+                    global_shortcut: old_shortcut.clone(),
+                    ..settings.clone()
+                };
+                let _ = with_db(&state, |db| db.save_settings(&fallback));
+
+                warnings.push(e);
             }
         }
     }
 
-    Ok(None)
+    // 多条警告合并成一句话回传，避免"修好一个才看见下一个"。
+    if warnings.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(warnings.join("；")))
+    }
 }
 
 // ---------- 导出与备份 ----------
@@ -228,6 +246,107 @@ pub fn export_note(state: State<'_, AppState>, id: String, path: String) -> Resu
         std::fs::write(&path, body)?;
         Ok(())
     })
+}
+
+/// 把单条便笺另存为纯文本。
+///
+/// 和 `export_note` 的区别：那个导出的是 Markdown，带一段 YAML front matter，
+/// 是给「喂给别的笔记软件 / 版本管理」用的。这里的诉求是「拷给同事、贴进记事本、
+/// 放进 U 盘」，front matter 只会成为噪音。所以只写标题 + 正文。
+///
+/// **写 UTF-8 with BOM**：Windows 记事本到现在的「UTF-8」选项在某些版本上
+/// 仍会按本地编码（GBK）打开无 BOM 的 UTF-8，中文全变乱码。加 BOM 是
+/// 唯一能让记事本、Word、WPS、VS Code 全部正确识别的写法。
+#[tauri::command]
+pub fn export_note_txt(state: State<'_, AppState>, id: String, path: String) -> Result<(), String> {
+    with_db(&state, |db| {
+        let note = db.get(&id)?.ok_or_else(|| crate::error::AppError::NotFound(id.clone()))?;
+        std::fs::write(&path, render_txt(&note.title, &note.content))?;
+        Ok(())
+    })
+}
+
+/// 把便笺渲染成纯文本字节（含 BOM、CRLF）。
+///
+/// 单独拆出来是为了能测：这段逻辑有三个容易出错的判断
+/// （标题是否重复、换行归一化、BOM），夹在 IO 里就测不到。
+fn render_txt(title: &str, content: &str) -> Vec<u8> {
+    // 标题单独一行，正文空一行再接 —— 便笺的标题就是正文第一行，
+    // 导出时不重复写一遍。
+    let title = title.trim();
+    let body = content.trim_end();
+    let text = if title.is_empty() || body.starts_with(title) {
+        // content 已经以标题开头（绝大多数情况）：直接写正文，
+        // 不再加一行标题，否则标题会重复两次。
+        format!("{body}\n")
+    } else {
+        format!("{title}\n\n{body}\n")
+    };
+
+    // Windows 换行。记事本至今仍不认裸 \n，一行会挤成一段。
+    // 先归一再转换，避免已经是 \r\n 的内容变成 \r\r\n。
+    let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+
+    let mut bytes = Vec::with_capacity(text.len() + 3);
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]); // UTF-8 BOM
+    bytes.extend_from_slice(text.as_bytes());
+    bytes
+}
+
+#[cfg(test)]
+mod txt_tests {
+    use super::render_txt;
+
+    fn body_of(bytes: &[u8]) -> String {
+        // 跳过 BOM 再解码，模拟记事本"识别出 UTF-8"之后看到的内容
+        assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF], "必须带 UTF-8 BOM");
+        String::from_utf8(bytes[3..].to_vec()).expect("BOM 之后应当是合法 UTF-8")
+    }
+
+    #[test]
+    fn title_is_not_duplicated_when_content_starts_with_it() {
+        // 便笺的常态：content 第一行就是标题
+        let bytes = render_txt("买菜", "买菜\n西红柿\n鸡蛋");
+        let s = body_of(&bytes);
+        assert_eq!(s, "买菜\r\n西红柿\r\n鸡蛋\r\n");
+        assert_eq!(s.matches("买菜").count(), 1, "标题不能出现两次");
+    }
+
+    #[test]
+    fn title_prepended_when_content_does_not_start_with_it() {
+        let bytes = render_txt("会议记录", "- 决议一\n- 决议二");
+        let s = body_of(&bytes);
+        assert!(s.starts_with("会议记录\r\n\r\n"), "标题后应空一行，实际：{s:?}");
+        assert!(s.contains("- 决议一"));
+    }
+
+    #[test]
+    fn empty_title_writes_body_only() {
+        let bytes = render_txt("   ", "只有正文");
+        assert_eq!(body_of(&bytes), "只有正文\r\n");
+    }
+
+    #[test]
+    fn crlf_input_does_not_become_cr_crlf() {
+        // 用户从别处粘贴过 CRLF 内容，直接 replace 会得到 \r\r\n
+        let bytes = render_txt("标题", "标题\r\n第二行");
+        let s = body_of(&bytes);
+        assert!(!s.contains("\r\r\n"), "不能出现双重回车：{s:?}");
+        assert_eq!(s, "标题\r\n第二行\r\n");
+    }
+
+    #[test]
+    fn trailing_whitespace_collapsed_to_single_newline() {
+        let bytes = render_txt("标题", "标题\n\n\n");
+        assert_eq!(body_of(&bytes), "标题\r\n");
+    }
+
+    #[test]
+    fn chinese_survives_roundtrip() {
+        let bytes = render_txt("便笺", "便笺\n中文内容，含标点、emoji 🍜 和空格");
+        let s = body_of(&bytes);
+        assert!(s.contains("中文内容，含标点、emoji 🍜 和空格"));
+    }
 }
 
 #[tauri::command]

@@ -19,50 +19,66 @@ const RUN_VALUE: &str = "NotesBook";
 /// 命令行带 `--silent`：注册表 Run 项不带参数时，开机后应用会正常
 /// 显示主窗口，直接盖在用户刚登录的桌面上。带 --silent 后
 /// `tray::restore_window` 会把它当成「只驻留托盘」，窗口不出现。
+///
+/// **用 winreg 直接写 API，不再 shell out 到 `reg.exe`**。
+/// 原来的实现调 reg.exe，实测在装了安全软件的机器上会返回
+/// `os error 5 拒绝访问`——安全软件把 reg.exe 拉黑后连执行都做不到，
+/// 和「有没有权限写这个键」根本不是一回事。直接调 RegSetValueEx
+/// 走的是进程自己已有的权限，绕开了整条命令执行链。
 #[cfg(target_os = "windows")]
 pub fn set_autostart(enable: bool) -> AppResult<()> {
-    use std::process::Command;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS};
+    use winreg::RegKey;
 
-    // 用 reg.exe 而非 winreg crate：少一个依赖，行为等价且可审计。
-    let exe = std::env::current_exe()
-        .map_err(|e| AppError::Io(format!("取当前程序路径失败：{e}")))?;
-    let exe = exe.display().to_string();
-
-    let mut cmd = Command::new("reg");
-    crate::core::platform::hide_window(&mut cmd);
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
 
     if enable {
-        cmd.args([
-            "add",
-            &format!("HKCU\\{RUN_KEY}"),
-            "/v",
-            RUN_VALUE,
-            "/t",
-            "REG_SZ",
-            "/d",
-            &format!("\"{exe}\" --silent"),
-            "/f",
-        ]);
+        let exe = std::env::current_exe()
+            .map_err(|e| AppError::Io(format!("取当前程序路径失败：{e}")))?;
+        // 路径可能含空格（%LOCALAPPDATA%\便笺\notes-book.exe 中文+空格都可能），
+        // 必须加引号；--silent 让登录后只驻留托盘不弹窗。
+        let value = format!("\"{}\" --silent", exe.display());
+
+        let (key, _) = hkcu
+            .create_subkey(RUN_KEY)
+            .map_err(|e| map_reg_error(e, "打开自启注册表键"))?;
+        key.set_value(RUN_VALUE, &value)
+            .map_err(|e| map_reg_error(e, "写入自启项"))?;
     } else {
-        cmd.args([
-            "delete",
-            &format!("HKCU\\{RUN_KEY}"),
-            "/v",
-            RUN_VALUE,
-            "/f",
-        ]);
+        // 键或值不存在属于正常情况（本来就没开），不算失败。
+        let key = match hkcu.open_subkey_with_flags(RUN_KEY, KEY_ALL_ACCESS) {
+            Ok(k) => k,
+            Err(_) => return Ok(()),
+        };
+        match key.delete_value(RUN_VALUE) {
+            Ok(()) => {}
+            // ERROR_FILE_NOT_FOUND (2)：值不存在，视为已关闭
+            Err(e) if e.raw_os_error() == Some(2) => {}
+            Err(e) => return Err(map_reg_error(e, "删除自启项")),
+        }
     }
 
-    let out = cmd
-        .output()
-        .map_err(|e| AppError::Io(format!("调用 reg.exe 失败：{e}")))?;
-
-    // 关闭自启时，键值不存在会返回非 0 —— 这属于正常情况，不算失败。
-    if !out.status.success() && enable {
-        let msg = String::from_utf8_lossy(&out.stderr).to_string();
-        return Err(AppError::Io(format!("写入注册表失败：{msg}")));
-    }
     Ok(())
+}
+
+/// 把 Windows 错误码翻译成用户能看懂的一句话。
+///
+/// 只说「拒绝访问」用户没法判断该找谁：被组策略锁了和被安全软件挡了，
+/// 处置方式完全不同。这里把两种常见情形分开说清楚。
+#[cfg(target_os = "windows")]
+fn map_reg_error(e: std::io::Error, action: &str) -> AppError {
+    let hint = match e.raw_os_error() {
+        // ERROR_ACCESS_DENIED
+        Some(5) => "被系统策略或安全软件拦截。请把本程序加入安全软件信任区后重试；\
+                    若公司电脑启用了组策略，开机自启可能被管理员禁用。"
+            .to_string(),
+        _ => String::new(),
+    };
+    if hint.is_empty() {
+        AppError::Io(format!("{action}失败：{e}"))
+    } else {
+        AppError::Io(format!("{action}失败：{e}。{hint}"))
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -71,19 +87,27 @@ pub fn set_autostart(_enable: bool) -> AppResult<()> {
 }
 
 /// 查询当前是否已设为开机自启。
+///
+/// 同样走 winreg：查询和写入必须用同一套通道，否则会出现
+/// 「写成功但读不到」的假阴性——写入绕开了被拉黑的 reg.exe，
+/// 查询却还在靠它，页面自然显示成没开启。
+///
+/// 读不到一律按「未开启」处理：这个函数只用于回显开关状态，
+/// 报错没有可操作性，没必要把用户拖进一个没人能处理的弹窗。
 #[cfg(target_os = "windows")]
 #[allow(dead_code)]
 pub fn is_autostart_enabled() -> bool {
-    use std::process::Command;
-    let mut cmd = Command::new("reg");
-    crate::core::platform::hide_window(&mut cmd);
-    let out = cmd
-        .args(["query", &format!("HKCU\\{RUN_KEY}"), "/v", RUN_VALUE])
-        .output();
-    match out {
-        Ok(o) => o.status.success(),
-        Err(_) => false,
-    }
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = match hkcu.open_subkey(RUN_KEY) {
+        Ok(k) => k,
+        Err(_) => return false,
+    };
+    // 只判断值存不存在，不校验内容：用户可能手工改过命令行，
+    // 那也是「开着」，不该因为路径对不上就显示成关闭。
+    key.get_value::<String, _>(RUN_VALUE).is_ok()
 }
 
 #[cfg(not(target_os = "windows"))]

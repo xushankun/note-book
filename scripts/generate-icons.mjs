@@ -53,14 +53,21 @@ function render(size) {
   const ink = hexToRgb('#4A3A12')
   const fold = hexToRgb('#FFF4D6')
 
-  const pad = W * 0.14
+  // 留白从 14% 收到 5%。
+  //
+  // 原来 14% 的边距意味着整张图只有 72%×72% 是实心图形，Windows 任务栏
+  // 在 16px 下把图标缩到那 11px 里，视觉上比旁边原生图标小一圈。
+  // 系统图标的通行做法是「图形铺满到接近画布边缘」，只留出防止圆角被裁的余量。
+  const pad = W * 0.05
   const x0 = pad
   const y0 = pad
   const x1 = W - pad
   const y1 = W - pad
-  const r = W * 0.13
-  const foldSize = W * 0.22
-  const lineH = Math.max(1.2, W * 0.036)
+  const r = W * 0.16
+  const foldSize = W * 0.28
+  // 线宽下限按 4x 采样空间给到 4px，即下采样后约 1 个物理像素。
+  // 低于这个值时抗锯齿会把整条线摊成一片半透明灰，16px 下直接看不见。
+  const lineH = Math.max(4, W * 0.045)
 
   for (let py = 0; py < W; py++) {
     for (let px = 0; px < W; px++) {
@@ -91,13 +98,19 @@ function render(size) {
       ]
       if (inPoly(px, py, foldTri)) col = fold
 
-      // 三条横线（后两条短一些）
-      const ly0 = y0 + (y1 - y0) * 0.42
-      const gap = (y1 - y0) * 0.155
-      for (let k = 0; k < 3; k++) {
+      // 横线。
+      //
+      // 16/24px 下只画两行：三条线在这个尺寸下每条只剩 1px 左右，
+      // 间距又只有 2px，抗锯齿一糊就成了一块灰斑，反而比少画一条更脏。
+      // 这也是系统小图标的通行取舍 —— 小尺寸画简化版，不是等比缩小。
+      const small = size <= 24
+      const rows = small ? 2 : 3
+      const ly0 = small ? y0 + (y1 - y0) * 0.36 : y0 + (y1 - y0) * 0.4
+      const gap = small ? (y1 - y0) * 0.28 : (y1 - y0) * 0.17
+      for (let k = 0; k < rows; k++) {
         const ly = ly0 + k * gap
-        const lx0 = x0 + (x1 - x0) * 0.2
-        const lx1 = x1 - (x1 - x0) * (k === 2 ? 0.42 : 0.2)
+        const lx0 = x0 + (x1 - x0) * 0.18
+        const lx1 = x1 - (x1 - x0) * (k === rows - 1 ? 0.4 : 0.18)
         if (py >= ly && py <= ly + lineH && px >= lx0 && px <= lx1) {
           // 折角区域不画线，保持干净
           if (!inPoly(px, py, foldTri)) col = ink

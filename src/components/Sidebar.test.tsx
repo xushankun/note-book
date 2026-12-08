@@ -288,7 +288,7 @@ describe('Sidebar 新建', () => {
   /* 新建的实现在 App（Ctrl+N 与按钮共用同一条路径），
      Sidebar 只负责"点了就通知我"。所以这里断言的是回调，
      真正"传 allowEmpty=true / 失败要 toast"由 App.test.tsx 兜底。 */
-  it('点底部的「新建」会回调上层', () => {
+  it('点顶部的「新建」会回调上层', () => {
     const onNew = vi.fn()
     renderSidebar(fakeStore({ notes: [summary('n1')] }), onNew)
 
@@ -296,8 +296,29 @@ describe('Sidebar 新建', () => {
     expect(onNew).toHaveBeenCalledTimes(1)
   })
 
+  /* 新建按钮挪到顶部操作区，跟快速记录、设置排在一行。
+     这条测试钉住位置：它必须落在 .side-actions 里，
+     不能又滑回底部状态栏（底部只剩统计和回收站）。 */
+  it('新建按钮在顶部操作区，不在底部状态栏', () => {
+    const { container } = renderSidebar(fakeStore({ notes: [summary('n1')] }))
+    const btn = screen.getByTitle('新建一条（Ctrl N）')
+    expect(btn.closest('.side-actions')).not.toBeNull()
+    expect(container.querySelector('.side-foot')?.contains(btn)).toBe(false)
+  })
+
+  /* 顶部原来有「便笺 n 条」的副标题，占位置还和顶部按钮争宽度。
+     现在条数只在底部保留一份。 */
+  it('顶部不再显示「n 条」，只有底部统计', () => {
+    const { container } = renderSidebar(fakeStore({ notes: [summary('n1'), summary('n2')] }))
+    const head = container.querySelector('.side-head')!
+    expect(head.textContent).toBe('便笺')
+    expect(head.querySelector('.brand-sub')).toBeNull()
+    // 底部那一份还在
+    expect(screen.getByText('共 2 条')).toBeTruthy()
+  })
+
   /* 新建按钮原来挤在颜色筛选行右端，靠 flex 去跟 10px 的小圆点对齐，
-     两者视觉中心差 3px。挪到底部状态栏后这行只剩圆点，
+     两者视觉中心差 3px。挪走后这行只剩圆点，
      这条测试钉住"筛选行里不该再有按钮"。 */
   it('颜色筛选行里不再有按钮，只有色点', () => {
     const { container } = renderSidebar(fakeStore({ notes: [summary('n1')] }))

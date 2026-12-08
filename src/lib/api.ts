@@ -99,6 +99,9 @@ export const api = {
 
   exportNote: (id: string, path: string) => invoke<void>('export_note', { id, path }),
 
+  /** 单条便笺存成纯文本（UTF-8 with BOM，CRLF）。不带 front matter。 */
+  exportNoteTxt: (id: string, path: string) => invoke<void>('export_note_txt', { id, path }),
+
   backupDatabase: (path: string) => invoke<BackupResult>('backup_database', { path }),
 
   restoreBackup: (path: string) => invoke<RestoreResult>('restore_backup', { path }),

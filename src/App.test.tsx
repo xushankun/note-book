@@ -63,8 +63,17 @@ const api = vi.hoisted(() => ({
   quitForUpdate: vi.fn(),
   reorderNotes: vi.fn(),
   dropEmptyDrafts: vi.fn(),
+  exportNoteTxt: vi.fn(),
 }))
 vi.mock('./lib/api', () => ({ api }))
+
+/* 保存对话框：默认返回 undefined 模拟用户取消，
+   用例里再按需 mockResolvedValue 出具体路径。 */
+const dialog = vi.hoisted(() => ({
+  save: vi.fn(async () => undefined as string | undefined),
+  open: vi.fn(async () => undefined as string | undefined),
+}))
+vi.mock('@tauri-apps/plugin-dialog', () => dialog)
 
 /* ---------- mock Tauri 边界 ---------- */
 
@@ -233,6 +242,11 @@ beforeEach(() => {
   api.reorderNotes.mockReset().mockResolvedValue(undefined)
   // 默认"没什么可清"，避免每个用例都要显式 mock 一次
   api.dropEmptyDrafts.mockReset().mockResolvedValue(0)
+  api.exportNoteTxt.mockReset().mockResolvedValue(undefined)
+  // 保存框默认返回"用户取消"。不 reset 的话上一个用例
+  // mockResolvedValue 的路径会漏到下一个用例里。
+  dialog.save.mockReset().mockResolvedValue(undefined)
+  dialog.open.mockReset().mockResolvedValue(undefined)
 
   // Clipboard：jsdom 里不存在
   Object.defineProperty(navigator, 'clipboard', {
@@ -687,7 +701,7 @@ describe('App 工具条动作', () => {
 })
 
 describe('App 右键菜单与抽屉', () => {
-  it('右键列表行打开菜单，三项动作都在', async () => {
+  it('右键列表行打开菜单，四项动作都在', async () => {
     setStore({ notes: [summary('n1', { title: '甲' }), summary('n2', { title: '乙' })] })
     const { container } = render(<App />)
 
@@ -695,6 +709,7 @@ describe('App 右键菜单与抽屉', () => {
     fireEvent.contextMenu(row!, { clientX: 100, clientY: 200 })
 
     await waitFor(() => expect(screen.getByText('复制正文')).toBeTruthy())
+    expect(screen.getByText('另存为 TXT')).toBeTruthy()
     expect(screen.getByText('置顶')).toBeTruthy()
     expect(screen.getByText('删除')).toBeTruthy()
   })
@@ -720,6 +735,82 @@ describe('App 右键菜单与抽屉', () => {
     fireEvent.click(screen.getByText('复制正文'))
     await waitFor(() => expect(navigator.clipboard.writeText).toHaveBeenCalledWith('正文 n1'))
     expect(actions.toast).toHaveBeenCalledWith('已复制')
+  })
+
+  /* ---------- 另存为 TXT ----------
+   *
+   * 纯文本导出的价值全在「选中的那条」和「默认文件名」上：
+   * 取错 id 会导出别人，文件名没取标题则一百条都叫「未命名.txt」。
+   * 后端有渲染测试覆盖 BOM/CRLF，这里只管接线。
+   */
+  it('点「另存为 TXT」弹保存框，默认文件名用便笺标题', async () => {
+    api.getNote.mockResolvedValue(note('n1', { title: '周会记录', content: '周会记录\n决议若干' }))
+    api.exportNoteTxt.mockResolvedValue(undefined)
+    dialog.save.mockResolvedValue('D:/out/周会记录.txt')
+    const { actions } = setStore({ notes: [summary('n1', { title: '周会记录' })] })
+    const { container } = render(<App />)
+
+    const row = Array.from(container.querySelectorAll('.item')).find((b) => b.textContent?.includes('周会记录'))
+    fireEvent.contextMenu(row!, { clientX: 10, clientY: 10 })
+    await waitFor(() => expect(screen.getByText('另存为 TXT')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('另存为 TXT'))
+    await waitFor(() =>
+      expect(dialog.save).toHaveBeenCalledWith(
+        expect.objectContaining({ defaultPath: '周会记录.txt', filters: [{ name: '纯文本', extensions: ['txt'] }] }),
+      ),
+    )
+    await waitFor(() => expect(api.exportNoteTxt).toHaveBeenCalledWith('n1', 'D:/out/周会记录.txt'))
+    expect(actions.toast).toHaveBeenCalledWith('已保存', 'D:/out/周会记录.txt')
+  })
+
+  it('标题里的非法文件名字符被替换掉（否则 Windows 直接报错）', async () => {
+    api.getNote.mockResolvedValue(note('n1', { title: '报告/初稿:版本2' }))
+    api.exportNoteTxt.mockResolvedValue(undefined)
+    dialog.save.mockResolvedValue('D:/out/x.txt')
+    setStore({ notes: [summary('n1', { title: '报告' })] })
+    const { container } = render(<App />)
+
+    const row = container.querySelector('.item')
+    fireEvent.contextMenu(row!, { clientX: 10, clientY: 10 })
+    await waitFor(() => expect(screen.getByText('另存为 TXT')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('另存为 TXT'))
+    await waitFor(() => expect(dialog.save).toHaveBeenCalled())
+    const arg = (dialog.save.mock.calls.at(-1) as unknown as [{ defaultPath: string }])[0]
+    expect(arg.defaultPath).toBe('报告_初稿_版本2.txt')
+    expect(arg.defaultPath).not.toMatch(/[\\/:*?"<>|]/)
+  })
+
+  it('用户取消保存框时什么都不写，也不弹失败提示', async () => {
+    api.getNote.mockResolvedValue(note('n1'))
+    dialog.save.mockResolvedValue(undefined)
+    const { actions } = setStore({ notes: [summary('n1', { title: '甲' })] })
+    const { container } = render(<App />)
+
+    const row = container.querySelector('.item')
+    fireEvent.contextMenu(row!, { clientX: 10, clientY: 10 })
+    await waitFor(() => expect(screen.getByText('另存为 TXT')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('另存为 TXT'))
+    await waitFor(() => expect(dialog.save).toHaveBeenCalled())
+    expect(api.exportNoteTxt).not.toHaveBeenCalled()
+    expect(actions.toast).not.toHaveBeenCalled()
+  })
+
+  it('写文件失败要 toast「保存失败」并带上原因', async () => {
+    api.getNote.mockResolvedValue(note('n1'))
+    api.exportNoteTxt.mockRejectedValue(new Error('磁盘已满'))
+    dialog.save.mockResolvedValue('D:/out/x.txt')
+    const { actions } = setStore({ notes: [summary('n1', { title: '甲' })] })
+    const { container } = render(<App />)
+
+    const row = container.querySelector('.item')
+    fireEvent.contextMenu(row!, { clientX: 10, clientY: 10 })
+    await waitFor(() => expect(screen.getByText('另存为 TXT')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('另存为 TXT'))
+    await waitFor(() => expect(actions.toast).toHaveBeenCalledWith('保存失败', expect.stringContaining('磁盘已满')))
   })
 
   it('菜单里点「删除」弹确认框，且标题取便笺名', async () => {

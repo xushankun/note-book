@@ -2,7 +2,7 @@
  *  - 排序：置顶优先 → 手动拖动顺序 → 更新时间倒序（后端 SQL 保证）
  *  - 搜索：标题+正文，命中处高亮
  *  - 颜色筛选：六色 + 未分类
- *  - 新建入口在底部状态栏（与「回收站」同一行），不占筛选行的空间
+ *  - 新建入口在顶部操作区（与快速记录、设置同一行）
  */
 
 import { useEffect, useRef, useState } from 'react'
@@ -251,11 +251,14 @@ export function Sidebar({
   return (
     <aside className="sidebar">
       <div className="side-head">
-        <div>
-          <span className="brand">便笺</span>
-          <span className="brand-sub">{info ? `${info.noteCount} 条` : ''}</span>
-        </div>
+        <span className="brand">便笺</span>
         <div className="side-actions">
+          {/* 新建放这里：它是全应用最高频的操作，而侧栏顶部
+              本来就有三个按钮的高度，不需要额外占一行。
+              底部状态栏只留「共 N 条」和「回收站」这类信息与低频动作。 */}
+          <button className="icon-btn" title="新建一条（Ctrl N）" onClick={onNew}>
+            <IconPlus size={ICON.sm} />
+          </button>
           <button className="icon-btn" title="快速记录（Ctrl K）" onClick={onCapture}>
             <IconBolt />
           </button>
@@ -361,13 +364,7 @@ export function Sidebar({
       </div>
 
       <div className="side-foot">
-        {/* 新建按钮放这里：底部状态栏一行有足够高度（26px），
-            和「共 N 条」「回收站」同一水平线，天然对齐；
-            比夹在颜色圆点中间更符合"主操作放边上"的直觉。 */}
-        <button className="foot-btn new-btn" onClick={onNew} title="新建一条（Ctrl N）">
-          <IconPlus size={ICON.sm} />
-          新建
-        </button>
+        {/* 底部只留统计与回收站。新建已上移到顶部操作区。 */}
         <span className="foot-count">{info ? `共 ${filtered.length} 条` : ''}</span>
         <button className="foot-btn" onClick={onTrash} title="回收站">
           <IconTrash size={ICON.sm} />

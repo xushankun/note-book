@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
+import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { api } from './lib/api'
 import { extractTitle } from './lib/text'
 import { EVENT_CAPTURE } from './types'
@@ -394,6 +395,34 @@ export default function App() {
               if (n) {
                 await navigator.clipboard.writeText(n.content)
                 actions.toast('已复制')
+              }
+            })()
+          },
+        },
+        {
+          key: 'txt',
+          label: '另存为 TXT',
+          onClick: () => {
+            void (async () => {
+              try {
+                // 先取内容再弹框：文件名要用标题，取不到就没法给出
+                // 一个像样的默认名。顺带在取消保存时也白拿了一次数据。
+                const n = await api.getNote(ctx.id)
+                if (!n) return
+                const base = (n.title.trim() || '未命名')
+                  // 文件名里不能出现 \ / : * ? " < > |
+                  .replace(/[\\/:*?"<>|]/g, '_')
+                  .slice(0, 60)
+                const path = await saveDialog({
+                  title: '另存为 TXT',
+                  defaultPath: `${base}.txt`,
+                  filters: [{ name: '纯文本', extensions: ['txt'] }],
+                })
+                if (!path || typeof path !== 'string') return
+                await api.exportNoteTxt(ctx.id, path)
+                actions.toast('已保存', path)
+              } catch (e) {
+                actions.toast('保存失败', String(e))
               }
             })()
           },
