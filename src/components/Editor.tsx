@@ -4,7 +4,7 @@
  *  - 颜色、置顶、提醒、历史、删除都在顶部工具条
  */
 
-import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import type { ColorKey, Note } from '../types'
 import { COLORS, COLOR_LABEL } from '../types'
 import {
@@ -13,6 +13,7 @@ import {
   insertTodoAfter,
   parseTodos,
   relTime,
+  stampNow,
   toggleTodo,
   toggleTodoAtCaret,
   type EditResult,
@@ -39,6 +40,42 @@ interface Props {
   onDelete: () => void
   draft: string
   setDraft: (s: string) => void
+  /** 当前搜索词。从搜索结果打开便笺时，用它把正文滚到第一处命中。 */
+  highlightQuery?: string
+}
+
+/** 量出「某段前缀文字」在给定 textarea 里占的高度。
+ *
+ *  用途只有一个：把搜索命中滚进视野。textarea 没有「scrollToIndex」，
+ *  原生唯一相关的是 setSelectionRange —— 它只管光标，不保证滚动。
+ *  所以用镜像 div 复刻字体与宽度，让浏览器自己算换行后的高度。
+ *
+ *  退出时一定要移除节点：这个函数会在每次切换便笺时调用，
+ *  漏一个就是一条永久挂着的隐藏 div。
+ */
+function measurePrefixHeight(el: HTMLTextAreaElement, prefix: string): number {
+  const cs = getComputedStyle(el)
+  const mirror = document.createElement('div')
+  mirror.style.position = 'absolute'
+  mirror.style.left = '-9999px'
+  mirror.style.top = '0'
+  mirror.style.visibility = 'hidden'
+  mirror.style.whiteSpace = 'pre-wrap'
+  mirror.style.overflowWrap = 'break-word'
+  mirror.style.boxSizing = 'border-box'
+  mirror.style.width = `${el.clientWidth}px`
+  mirror.style.fontFamily = cs.fontFamily
+  mirror.style.fontSize = cs.fontSize
+  mirror.style.fontWeight = cs.fontWeight
+  mirror.style.lineHeight = cs.lineHeight
+  mirror.style.letterSpacing = cs.letterSpacing
+  mirror.style.padding = cs.padding
+  mirror.style.borderWidth = cs.borderWidth
+  mirror.textContent = prefix.length ? prefix : ' '
+  document.body.appendChild(mirror)
+  const height = mirror.scrollHeight
+  document.body.removeChild(mirror)
+  return height
 }
 
 export function Editor({
@@ -51,6 +88,7 @@ export function Editor({
   onDelete,
   draft,
   setDraft,
+  highlightQuery,
 }: Props) {
   const { state, actions } = store
   const note = state.current
@@ -59,16 +97,48 @@ export function Editor({
 
   const todos = useMemo(() => parseTodos(draft), [draft])
 
-  // 切换便笺后把光标放回正文开头，键盘流用户不用再点一次
-  useLayoutEffect(() => {
+  // 切换便笺后的定位。
+  //
+  // 两种情况：
+  //   1. 普通切换 → 滚回顶部、光标放末尾（键盘流用户不用再点一次）
+  //   2. 从搜索结果点进来 → 滚到第一处命中并选中它
+  //
+  // 第 2 种以前完全没有：搜到一条长便笺，点进去停在开头，得自己往下翻 ——
+  // 搜索只解决了「哪一条」，没解决「哪一句」。
+  //
+  // 用双 rAF 等 draft 落到 DOM：App 在 effect 里 setDraft，晚于子组件的
+  // effect，直接读 el.value 会读到上一条便笺的内容。
+  useEffect(() => {
     if (!note) return
-    const el = bodyRef.current
-    if (!el) return
-    el.scrollTop = 0
-    if (document.activeElement === el) {
-      el.setSelectionRange(el.value.length, el.value.length)
+    let inner = 0
+    const outer = requestAnimationFrame(() => {
+      inner = requestAnimationFrame(() => {
+        const el = bodyRef.current
+        if (!el) return
+        const q = (highlightQuery ?? '').trim()
+        const at = q ? el.value.toLowerCase().indexOf(q.toLowerCase()) : -1
+
+        if (at >= 0) {
+          // 命中位置的行高偏移：textarea 自己没有「滚动到第 N 个字符」的原生能力，
+          // 用一个同字体同宽度的隐藏 div 摆下命中之前的文字，量它的高度。
+          const y = measurePrefixHeight(el, el.value.slice(0, at))
+          // 留出三分之一屏的上下文，比把命中顶在窗口最上面好读
+          el.scrollTop = Math.max(0, y - el.clientHeight / 3)
+          el.setSelectionRange(at, at + q.length)
+          return
+        }
+
+        el.scrollTop = 0
+        if (document.activeElement === el) {
+          el.setSelectionRange(el.value.length, el.value.length)
+        }
+      })
+    })
+    return () => {
+      cancelAnimationFrame(outer)
+      if (inner) cancelAnimationFrame(inner)
     }
-  }, [note?.id])
+  }, [note?.id, highlightQuery])
 
   // 正文为空且已有便笺时，退出编辑就视为删除（PRD：空内容不保留）
   useEffect(() => {
@@ -126,6 +196,19 @@ export function Editor({
     const el = e.currentTarget
     const caret = el.selectionStart
     const mod = e.ctrlKey || e.metaKey
+
+    // Ctrl+; 插入当前时间。会议记录、日志式便笺的第一句常常就是时间，
+    // 手打「2026-12-09 07:24」既慢又容易错。
+    // 用 e.code 兜底：不同键盘布局下 e.key 可能不是 ';'。
+    if (mod && (e.key === ';' || e.code === 'Semicolon')) {
+      e.preventDefault()
+      const stamp = `${stampNow()} `
+      applyEdit({
+        content: draft.slice(0, caret) + stamp + draft.slice(caret),
+        caret: caret + stamp.length,
+      })
+      return
+    }
 
     // Ctrl+D 勾选当前待办（不选中文本时才有意义 —— 有选区时 Ctrl+D 应该是别的语义，
     // 直接放行让浏览器处理，避免抢走用户想做的复制/查找）

@@ -190,6 +190,19 @@ export function relTime(ts: number): string {
   return fmtTime(ts)
 }
 
+/** 插入用的时间戳：`YYYY-MM-DD HH:mm`。
+ *
+ *  为什么不做「今天/昨天」这种相对表述：它是要留在正文里当记录的，
+ *  半个月后回看必须能确定是哪一天。相对词在写下那一刻就过期了。
+ *
+ *  用本地时间：用户写的是「几点开的会」，不是 UTC。
+ */
+export function stampNow(ts: number = Date.now()): string {
+  const d = new Date(ts)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
 /** 距今多久，用于「上次备份」这类不需要精确到分钟的地方。
  *
  *  和 `relTime` 的区别：`relTime` 超过一小时就直接显示时分（如 "09:41"），

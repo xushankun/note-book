@@ -410,6 +410,72 @@ describe('App 快捷键', () => {
   })
 })
 
+describe('App 列表键盘导航', () => {
+  /* 目标是「不碰鼠标走完 搜索 → 选中 → 改 → 存」。
+     最容易出错的地方和 Del 一样：不该接管的场合接了。 */
+
+  it('搜索框里按 ↓ 选中第一条并进入列表', async () => {
+    // current 故意设为 n2：select() 对「已经是当前条」会直接返回，
+    // 用 n1 当 current 的话这条测试根本走不到切换逻辑。
+    setStore({ current: note('n2'), notes: [summary('n1'), summary('n2')] })
+    render(<App />)
+
+    const input = screen.getByPlaceholderText('搜索标题和正文')
+    input.focus()
+    fireEvent.keyDown(window, { key: 'ArrowDown' })
+
+    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n1'))
+    expect(document.activeElement).toBe(document.querySelector('.list .item'))
+  })
+
+  it('列表里按 ↓ 切到下一条', async () => {
+    setStore({ current: note('n1'), notes: [summary('n1'), summary('n2')] })
+    render(<App />)
+
+    const items = document.querySelectorAll<HTMLElement>('.list .item')
+    items[0]!.focus()
+    fireEvent.keyDown(window, { key: 'ArrowDown' })
+
+    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n2'))
+    expect(document.activeElement).toBe(items[1])
+  })
+
+  it('已经在最后一条时按 ↓ 不越界', async () => {
+    setStore({ current: note('n2'), notes: [summary('n1'), summary('n2')] })
+    render(<App />)
+
+    const items = document.querySelectorAll<HTMLElement>('.list .item')
+    items[1]!.focus()
+    fireEvent.keyDown(window, { key: 'ArrowDown' })
+
+    expect(document.activeElement).toBe(items[1])
+  })
+
+  it('光标在正文里按 ↓ 只移动光标，绝不切换便笺', () => {
+    // 这条是数据安全边界：打字时按方向键跳条，会把用户正在写的内容切走
+    setStore({ current: note('n1'), notes: [summary('n1'), summary('n2')] })
+    render(<App />)
+
+    const body = document.getElementById('edBody')!
+    body.focus()
+    fireEvent.keyDown(window, { key: 'ArrowDown' })
+
+    expect(api.getNote).not.toHaveBeenCalled()
+    expect(document.activeElement).toBe(body)
+  })
+
+  it('搜索框回车：选中第一条并把焦点交给正文', async () => {
+    setStore({ current: note('n1'), notes: [summary('n1'), summary('n2')] })
+    render(<App />)
+
+    const input = screen.getByPlaceholderText('搜索标题和正文')
+    input.focus()
+    fireEvent.keyDown(window, { key: 'Enter' })
+
+    await waitFor(() => expect(document.activeElement?.id).toBe('edBody'))
+  })
+})
+
 describe('App Del 键删除', () => {
   /* Del 键的难点全在"什么情况下不该删"。这些边界一旦漏掉，
      用户删一个字就把整条便笺弄没了 —— 属于数据丢失级事故。 */

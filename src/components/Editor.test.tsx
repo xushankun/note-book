@@ -382,6 +382,27 @@ describe('Editor 待办键盘增强', () => {
     expect(setDraft).toHaveBeenCalledWith('- [x] 买牛奶')
   })
 
+  it('Ctrl+; 在光标处插入时间戳，并留一个空格', () => {
+    // 会议记录、日志式便笺的第一句常常就是时间；手打既慢又容易错。
+    const { ta, setDraft } = renderControlled('会议：')
+    ta.setSelectionRange(3, 3)
+    fireEvent.keyDown(ta, { key: ';', ctrlKey: true })
+
+    const next = setDraft.mock.calls[0]?.[0] as string
+    // 时间戳格式必须是「可回看的绝对时间」，不接受「今天 9:00」这种相对表述
+    expect(next).toMatch(/^会议：\d{4}-\d{2}-\d{2} \d{2}:\d{2} $/)
+  })
+
+  it('Ctrl+; 把时间戳插在光标处，而不是末尾', () => {
+    const { ta, setDraft } = renderControlled('AB')
+    ta.setSelectionRange(1, 1)
+    fireEvent.keyDown(ta, { key: ';', ctrlKey: true })
+
+    const next = setDraft.mock.calls[0]?.[0] as string
+    expect(next.startsWith('A')).toBe(true)
+    expect(next.endsWith('B')).toBe(true)
+  })
+
   it('有选区时 Ctrl+D 不接管（那是用户想复制/查找）', () => {
     const { ta, setDraft } = renderControlled('- [ ] 买牛奶')
     ta.setSelectionRange(2, 6)

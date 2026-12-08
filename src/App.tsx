@@ -340,6 +340,65 @@ export default function App() {
         return
       }
 
+      /* ---------- 列表键盘导航（PRD FR-04 规则 7）----------
+       *
+       * 目标只有一个：不碰鼠标能走完「搜索 → 选中 → 改 → 落盘」。
+       * 以前列表只能用鼠标点，用久了会有明显的「离开键盘」的断裂感。
+       *
+       * 三条边界，每条都对应一个真实的误触：
+       *   1. 正文里按 ↑↓ 是移动光标 —— 绝不能接管，否则打字时跳条。
+       *   2. 搜索框里按 ↓ 应当进入列表 —— 这正是键盘流的入口，
+       *      所以 INPUT 只在搜索框里放行。
+       *   3. 弹层开着时（确认框/右键菜单/抽屉/浮层）方向键属于那一层。
+       */
+      if (
+        !mod &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter')
+      ) {
+        const ae = document.activeElement as HTMLElement | null
+        const tag = ae?.tagName
+        const inSearch = !!ae?.closest('.search-wrap')
+
+        if (ae?.isContentEditable) return
+        if (tag === 'TEXTAREA') return
+        if (tag === 'INPUT' && !inSearch) return
+        if (capture || confirmDel || ctx || settingsOpen || trashOpen || historyOpen) return
+
+        const items = Array.from(document.querySelectorAll<HTMLElement>('.list .item'))
+
+        if (e.key === 'Enter') {
+          if (!inSearch && !items.includes(ae as HTMLElement)) return
+          e.preventDefault()
+          // 搜索框里回车 = 选中第一条并开始编辑，这是最常见的动作
+          if (inSearch && items.length) {
+            const id = items[0]?.dataset.id
+            if (id && id !== currentId) void select(id)
+          }
+          document.querySelector<HTMLTextAreaElement>('.ed-body')?.focus()
+          return
+        }
+
+        if (!items.length) return
+        e.preventDefault()
+
+        const cur = items.indexOf(ae as HTMLElement)
+        const step = e.key === 'ArrowDown' ? 1 : -1
+        const next =
+          cur === -1
+            ? items[step === 1 ? 0 : items.length - 1]
+            : items[Math.min(items.length - 1, Math.max(0, cur + step))]
+        if (!next) return
+
+        next.focus()
+        // block: 'nearest' —— 只在看不见时才滚，不会每次移动都把列表拽到中间
+        next.scrollIntoView({ block: 'nearest' })
+        const id = next.dataset.id
+        if (id && id !== currentId) void select(id)
+        return
+      }
+
       /* ---------- Del 删除当前选中 ----------
        *
        * 这条最容易出错的地方不是删除本身，而是"什么情况下不该删"：
@@ -378,6 +437,7 @@ export default function App() {
     createNew,
     currentId,
     ctx,
+    select,
     historyOpen,
     settingsOpen,
     state.notes,
@@ -609,6 +669,7 @@ export default function App() {
         autosave={autosave}
         draft={draft}
         setDraft={setDraft}
+        highlightQuery={state.query}
         onTogglePin={() => void togglePin()}
         onPickColor={(c) => void pickColor(c)}
         onRemind={(r) => setRemindAnchor({ x: r.x, y: r.bottom, w: r.width })}

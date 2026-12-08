@@ -10,6 +10,7 @@ import {
   insertTodoAfter,
   parseTodos,
   relTime,
+  stampNow,
   safeFileName,
   splitHighlight,
   stampName,
@@ -471,5 +472,18 @@ describe('fmtAge', () => {
 
   it('未来时间不显示负数', () => {
     expect(fmtAge(NOW + 10_000, NOW)).toBe('刚刚')
+  })
+})
+
+describe('stampNow', () => {
+  it('输出 YYYY-MM-DD HH:mm，个位数补零', () => {
+    // 用本地时间构造 → 本地时间格式化，任何时区下断言都成立
+    const ts = new Date(2026, 0, 5, 7, 9, 0).getTime()
+    expect(stampNow(ts)).toBe('2026-01-05 07:09')
+  })
+
+  it('两位数的月日时分不补多余的零', () => {
+    const ts = new Date(2026, 11, 31, 23, 59, 0).getTime()
+    expect(stampNow(ts)).toBe('2026-12-31 23:59')
   })
 })

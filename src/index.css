@@ -1211,6 +1211,53 @@ body.reordering .item { cursor: grabbing; }
   letter-spacing: 0.02em;
 }
 
+/* 图标 + 文字：图标尺寸跟着字号走。
+ *
+ * 起因是一个很具体的观感问题：侧栏底部「回收站」是 11.5px 文字配 15px 图标，
+ * 比例 1.30 —— 图标比字大三成，大脑读成「图标没对齐」，其实是对齐的，
+ * 只是比例错了。设置页按钮是 12.5px 配 15px（1.20），看着就正常。
+ *
+ * 用 em 而不是再定一档 px：以后调字号，图标自动跟随，不会又出现
+ * 「小字号配大图标」这种只有某处才有的失配。
+ *
+ * display: block 是去掉 SVG 的行内基线留白 —— 在 flex 容器里本来就不生效，
+ * 但留着这一条，将来谁把容器改成 inline-flex 也不会突然多出 3px。
+ */
+.btn > svg,
+.foot-btn > svg,
+.ctx-item > svg {
+  width: 1.15em;
+  height: 1.15em;
+  flex: 0 0 auto;
+  display: block;
+}
+
+/* 按压反馈：0.5px 的下沉。不做缩放 —— 缩放会让按钮边缘抖一下，
+ * 在密集的设置页里反而显廉价。按住不放时保持下沉，松手回弹。 */
+.btn:active,
+.icon-btn:active,
+.foot-btn:active,
+.ctx-item:active {
+  transform: translateY(0.5px);
+}
+
+.btn,
+.icon-btn,
+.foot-btn,
+.ctx-item {
+  will-change: transform;
+}
+
+/* 图标按钮 hover 时图标轻微放大。只作用在图标上，不动按钮本体：
+ * 动按钮会推开相邻元素，那是最典型的「不丝滑」。 */
+.icon-btn > svg {
+  transition: transform var(--dur-1) var(--ease-std);
+}
+
+.icon-btn:hover > svg {
+  transform: scale(1.06);
+}
+
 .btn {
   padding: 6px 11px;
   border: 1px solid var(--border-2);

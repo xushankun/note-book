@@ -62,6 +62,15 @@ if (typeof window !== 'undefined') {
     }
   }
 
+  /* 方向键导航会调 scrollIntoView 把选中行带进视野。jsdom 同样没有实现它
+   * （没有布局，滚动本身也无意义），补成 no-op。
+   *
+   * 不补的代价：键盘导航一按就抛 TypeError，而列表切换的副作用已经发生，
+   * 测试会以「看起来只错了一半」的方式失败 —— 和 pointer capture 同一个坑。 */
+  if (typeof el.scrollIntoView !== 'function') {
+    el.scrollIntoView = function () {}
+  }
+
   // Tauri 的 IPC 在测试里不存在。默认给一个会抛错的 stub，
   // 让「忘了 mock 却意外调用了后端」的测试立刻失败，而不是静默拿到 undefined。
   const g = globalThis as unknown as { __TAURI_INTERNALS__?: unknown }

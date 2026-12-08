@@ -732,6 +732,87 @@ async function main() {
   const trashed = await ipc(cdp, 'list_trash')
   log(Array.isArray(trashed?.v), '回收站视图可正常读取', trashed?.ok ? `${trashed.v.length} 条` : trashed?.e)
 
+  // ---------- 键盘流与搜索命中定位（v0.3.0）----------
+  //
+  // 目标：「不碰鼠标走完 搜索 → 选中 → 改 → 存」。
+  // 造一条长便笺，把关键词放在很靠后的位置 —— 短文本根本测不出「定位」，
+  // 因为 scrollTop 永远是 0，那种断言是假绿。
+  const longId = await cdp.eval(`(async () => {
+    const filler = '这是用于占位的正文句子，长度接近真实便笺。'
+    const lines = []
+    for (let i = 0; i < 80; i++) lines.push(filler)
+    const content = '长文检索' + String.fromCharCode(10) + lines.join(String.fromCharCode(10)) + String.fromCharCode(10) + '目标词XYZ' + String.fromCharCode(10) + lines.join(String.fromCharCode(10))
+    return await window.__TAURI__.core.invoke('create_note', { content, color: null, allowEmpty: true })
+  })()`)
+  log(!!longId, '造了一条长便笺用于定位测试')
+
+  const kb = await cdp.eval(`(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+    // 前面的用例点过颜色筛选，不清掉的话这里搜不到任何东西 ——
+    // 列表为空，方向键与回车自然什么都不做，四项断言全会假失败。
+    const on = document.querySelector('.cf-dot.on, .cf-none.on')
+    if (on) on.click()
+    await sleep(350)
+
+    const inp = document.querySelector('.search-wrap input')
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+    set.call(inp, '目标词XYZ')
+    inp.dispatchEvent(new Event('input', { bubbles: true }))
+    await sleep(450)   // 搜索有 140ms 防抖，等它过
+    inp.focus()
+
+    // ① 搜索框按 ↓：焦点进入列表
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await sleep(250)
+    const focusInList = !!document.activeElement?.classList?.contains('item')
+    const focusedRow = document.activeElement?.dataset?.id ?? null
+
+    // ② 回车：焦点交给正文，并滚到命中处
+    inp.focus()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await sleep(400)
+    const ta = document.getElementById('edBody')
+    return {
+      focusInList,
+      focusedRow,
+      activeIsBody: document.activeElement?.id === 'edBody',
+      scrollTop: ta ? Math.round(ta.scrollTop) : -1,
+      selectionAt: ta ? ta.selectionStart : -1,
+      hasMatchAtCaret: ta ? ta.value.slice(ta.selectionStart, ta.selectionStart + 5) === '目标词XY' : false,
+    }
+  })()`)
+
+  log(kb.focusInList, '搜索框按 ↓ 进入列表', kb.focusedRow ? `焦点在 ${kb.focusedRow}` : '')
+  log(kb.activeIsBody, '回车把焦点交给正文')
+  log(kb.scrollTop > 200, '长便笺打开后滚到命中处', `scrollTop=${kb.scrollTop}px`)
+  log(kb.hasMatchAtCaret, '命中文字被选中', `光标在 ${kb.selectionAt}`)
+
+  // ③ Ctrl+; 插入时间戳
+  const stamp = await cdp.eval(`(async () => {
+    const ta = document.getElementById('edBody')
+    if (!ta) return { head: '', missing: true }
+    ta.focus()
+    ta.setSelectionRange(0, 0)
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: ';', code: 'Semicolon', ctrlKey: true, bubbles: true }))
+    await new Promise((r) => setTimeout(r, 200))
+    return { head: ta.value.slice(0, 20), missing: false }
+  })()`)
+  log(
+    !stamp.missing && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} /.test(stamp.head),
+    'Ctrl+; 在光标处插入时间戳',
+    stamp.missing ? '正文框不存在' : stamp.head,
+  )
+
+  // 清掉搜索，恢复全量列表
+  await cdp.eval(`(async () => {
+    const inp = document.querySelector('.search-wrap input')
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+    set.call(inp, '')
+    inp.dispatchEvent(new Event('input', { bubbles: true }))
+    return true
+  })()`)
+  await new Promise((r) => setTimeout(r, 400))
+
   // 自动备份：启动后延迟 8 秒才做，而跑完前面这些用例早就超过 8 秒了，
   // 所以这里不需要额外等待。这条要防的是「函数写好了但没接进启动流程」——
   // 那一类 bug 单测永远发现不了（cleanup_trash 就是这么烂了一个月的）。
