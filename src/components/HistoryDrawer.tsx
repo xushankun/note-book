@@ -1,4 +1,4 @@
-/** 历史版本抽屉。PRD FR-10：保留最近 5 版，可预览、可回滚（回滚本身会产生一个新版本）。 */
+/** 历史版本抽屉。PRD FR-15：保留最近 5 版，可预览、可回滚（回滚本身会产生一个新版本）。 */
 
 import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
