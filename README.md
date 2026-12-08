@@ -47,6 +47,27 @@ Tauri v2 + React 19 + SQLite，全部数据留在本机 —— 不联网、不�
 | **导出单条** | 右键「另存为 TXT」，UTF-8 with BOM + CRLF，记事本直接打开不乱码 |
 | **检查更新** | 应用内检查 GitHub Release，带签名校验 |
 
+## 视觉与动效规范
+
+这一节只写**已经被强制执行**的规则（都有对应 token 或统一写法），
+不是愿望清单。改界面时先对照这里，能避免"每加一个组件就多一种圆角"。
+
+| 维度 | 规则 | 落点 |
+|---|---|---|
+| 颜色 | 只用 CSS 变量，组件里不写死色值；深浅主题只换变量 | `index.css` 的 `:root` / `[data-theme='dark']` |
+| 圆角 | 四档：`--r-1` 4px（小控件）、`--r-2` 7px（中控件）、`--r-3` 10px（浮层）、`--r-4` 14px（大卡片）、`--r-pill` 胶囊 | 例外：插入指示线与选中竖条用 1~2px，不参与 |
+| 阴影 | 三档：`--shadow-sm` 贴地、`--shadow` 抽屉/浮层、`--shadow-pop` 悬浮菜单 | 深色主题各有一份对应值 |
+| 时长 | `--dur-1` 120ms 反馈 / `--dur-2` 180ms 出现消失 / `--dur-3` 240ms 大面积位移 | 按**信息量**选档，不按元素大小 |
+| 缓动 | `--ease-std`（快出慢收）、`--ease-out`（进入） | 只此两条 |
+| 可动画属性 | 只动 `transform` / `opacity` | 动 `width`/`height`/`top` 会重排，打字与滚动时掉帧 |
+| 减少动态效果 | 系统开启后全部过渡压到 1ms；**保存脉搏与更新进度条例外**（指示器不能停） | 文件末尾的媒体查询 |
+| 键盘焦点 | 统一 `outline: 2px solid var(--accent)`，只对 `:focus-visible` 生效 | 清单在 `index.css` 的「键盘焦点」段 |
+| 空状态 | 统一用 `.list-empty`，文案说清"为什么空"而不是只写"暂无数据" | Sidebar / TrashDrawer / HistoryDrawer |
+
+间距**没有**完全令牌化 —— 这是已知的欠账：现存 `padding` 有 6~10 的多种组合，
+不影响观感，但会让后续加组件时继续靠手感。等真有明显不齐时再收，
+不为统一而统一（大范围改间距的回归风险高于收益）。
+
 ## 安装
 
 到 [Releases](https://github.com/xushankun/note-book/releases) 下载最新的 `note-book_X.Y.Z_x64-setup.exe`，双击安装。

@@ -28,6 +28,12 @@
   --danger-soft: rgba(192, 57, 43, 0.1);
   --success: #2a8259;
   --shadow: 0 16px 48px rgba(20, 18, 12, 0.14), 0 2px 6px rgba(20, 18, 12, 0.07);
+  /* 阴影按"离表面多高"分三档，别每个组件自己调一组 rgba：
+   *   sm   贴地元素（小气泡、按下态）
+   *   base 抽屉/浮层（=上面的 --shadow，沿用旧名字避免大面积改动）
+   *   pop  悬浮菜单/提醒（要明显高于 base，否则在深色下糊成一团） */
+  --shadow-sm: 0 1px 2px rgba(20, 18, 12, 0.10);
+  --shadow-pop: 0 6px 20px rgba(20, 18, 12, 0.16), 0 1px 3px rgba(20, 18, 12, 0.10);
   --fs-body: 15px;
   --fs-list: 15px;
 
@@ -62,6 +68,28 @@
   --ease-std: cubic-bezier(0.2, 0, 0.2, 1);
   /* 进入缓动：起步快、落点稳，用于抽屉/浮层/Toast */
   --ease-out: cubic-bezier(0.2, 0.8, 0.3, 1);
+
+  /* ---------- 圆角令牌 ----------
+   *
+   * 之前散着 1/2/3/4/5/6/7/8/9/10/12/14/20px 十几种取值。差 1px 单看无所谓，
+   * 但同一屏里「按钮 7px、输入框 7px、搜索框 8px、菜单 9px」就显得毛糙 ——
+   * 用户说不出哪里不对，只觉得不够整齐。
+   *
+   * 收成四档，按控件体量分：
+   *   r-1 小控件（kbd、图标按钮、待办方框、标签底）
+   *   r-2 中控件（列表项、按钮、输入框、分段控件）—— 用得最多
+   *   r-3 浮层（右键菜单、提醒气泡）
+   *   r-4 大卡片（快速记录、确认框、拖放卡）
+   *   pill 胶囊（状态标签）
+   *
+   * 例外：`.item.drop-after::after` 与 `.item.active::before` 那两条 1~2px
+   * 是插入指示线/选中竖条，不是「圆角容器」，不参与这套体系。
+   */
+  --r-1: 4px;
+  --r-2: 7px;
+  --r-3: 10px;
+  --r-4: 14px;
+  --r-pill: 999px;
 }
 
 [data-theme='dark'] {
@@ -84,6 +112,8 @@
   --danger-soft: rgba(228, 121, 108, 0.13);
   --success: #63bd8b;
   --shadow: 0 18px 56px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.4);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.5);
+  --shadow-pop: 0 8px 24px rgba(0, 0, 0, 0.6), 0 1px 3px rgba(0, 0, 0, 0.5);
 
   --c-yellow: #e5b03c;
   --c-blue: #5b8def;
@@ -132,7 +162,7 @@ kbd {
   font-size: 11px;
   padding: 1px 5px;
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: var(--r-1);
   color: var(--text-2);
   background: var(--panel-2);
   line-height: 1.45;
@@ -169,7 +199,7 @@ input::selection {
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb {
   background: rgba(140, 140, 140, 0.32);
-  border-radius: 6px;
+  border-radius: var(--r-2);
   border: 3px solid transparent;
   background-clip: content-box;
 }
@@ -314,7 +344,7 @@ summary:focus-visible {
 .icon-btn.xs {
   width: 18px;
   height: 18px;
-  border-radius: 4px;
+  border-radius: var(--r-1);
 }
 
 /* 图标按钮：全应用唯一一种尺寸。
@@ -332,7 +362,7 @@ summary:focus-visible {
   height: 28px;
   display: grid;
   place-items: center;
-  border-radius: 6px;
+  border-radius: var(--r-2);
   color: var(--text-2);
   transition: background var(--dur-1) var(--ease-std), color var(--dur-1) var(--ease-std);
   flex: 0 0 auto;
@@ -349,7 +379,7 @@ summary:focus-visible {
   gap: 7px;
   padding: 6px 9px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--r-2);
   /* 侧栏现在是 --bg（较暗），输入框要比侧栏"凹进去"还是"凸出来"？
      输入框属于可输入区域，用 --panel（较亮）让它像一块浅色凹槽，
      视觉上明确"这里可以点进去打字"。原来用 panel-2 是在 panel 侧栏上
@@ -434,7 +464,7 @@ summary:focus-visible {
   gap: 8px;
   align-items: flex-start;
   padding: 7px 8px 7px 9px;
-  border-radius: 7px;
+  border-radius: var(--r-2);
   position: relative;
   transition: background var(--dur-1) var(--ease-std);
   text-align: left;
@@ -479,7 +509,7 @@ summary:focus-visible {
 .item.dragging {
   opacity: 1;
   background: var(--panel);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16), 0 1px 3px rgba(0, 0, 0, 0.1);
+  box-shadow: var(--shadow-pop);
   /* 拖动时不要过渡：跟手要即时响应，加过渡就变成"追着鼠标跑"，手感发飘 */
   transition: none;
   cursor: grabbing;
@@ -549,7 +579,7 @@ body.reordering .item { cursor: grabbing; }
   height: 20px;
   display: grid;
   place-items: center;
-  border-radius: 4px;
+  border-radius: var(--r-1);
   color: var(--text-3);
   opacity: 0;
   transition: opacity var(--dur-1) var(--ease-std);
@@ -593,7 +623,7 @@ body.reordering .item { cursor: grabbing; }
   align-items: center;
   gap: 4px;
   padding: 3px 6px;
-  border-radius: 5px;
+  border-radius: var(--r-1);
   color: var(--text-3);
   /* 让按钮和文字行高一致，避免两个按钮高度不同导致底部条抖动 */
   line-height: 18px;
@@ -606,7 +636,7 @@ body.reordering .item { cursor: grabbing; }
   min-width: 15px;
   height: 15px;
   padding: 0 4px;
-  border-radius: 8px;
+  border-radius: var(--r-2);
   background: var(--panel-3);
   color: var(--text-2);
   font-size: 10px;
@@ -755,7 +785,7 @@ body.reordering .item { cursor: grabbing; }
   width: 15px;
   height: 15px;
   margin-top: 3px;
-  border-radius: 4px;
+  border-radius: var(--r-1);
   border: 1.5px solid var(--border-2);
   display: grid;
   place-items: center;
@@ -815,7 +845,7 @@ body.reordering .item { cursor: grabbing; }
   width: min(480px, calc(100vw - 40px));
   background: var(--panel);
   border: 1px solid var(--border-2);
-  border-radius: 12px;
+  border-radius: var(--r-4);
   box-shadow: var(--shadow);
   overflow: hidden;
   animation: capIn var(--dur-2) var(--ease-out);
@@ -863,7 +893,7 @@ body.reordering .item { cursor: grabbing; }
   padding: 4px;
   background: var(--panel);
   border: 1px solid var(--border-2);
-  border-radius: 9px;
+  border-radius: var(--r-3);
   box-shadow: var(--shadow);
 }
 
@@ -873,7 +903,7 @@ body.reordering .item { cursor: grabbing; }
   gap: 9px;
   width: 100%;
   padding: 6px 9px;
-  border-radius: 5px;
+  border-radius: var(--r-1);
   font-size: 12.5px;
   color: var(--text);
   text-align: left;
@@ -995,7 +1025,7 @@ body.reordering .item { cursor: grabbing; }
  */
 .sec-note {
   margin-top: 8px;
-  border-radius: 7px;
+  border-radius: var(--r-2);
   background: var(--panel-2);
   overflow: hidden;
 }
@@ -1040,6 +1070,26 @@ body.reordering .item { cursor: grabbing; }
 .sec-note-body .li { display: flex; gap: 6px; margin-top: 4px; }
 .sec-note-body .li::before { content: '·'; color: var(--text-3); flex: 0 0 auto; }
 
+/* 就地折起一整组内容（如「快捷键一览」），而不是折一段说明。
+ *
+ * 区别：`.sec-note` 是灰底小方块，用在「解释性段落」上；这里折的是真正的
+ * 列表行（Row），底色会和上面的分组撞在一起，所以去掉底色与内边距，
+ * 只借它的箭头与交互。
+ */
+.sec-note-flush {
+  background: none;
+  margin-top: 0;
+  border-radius: 0;
+  overflow: visible;
+}
+.sec-note-flush > summary {
+  padding: 2px 0 6px;
+  font-size: 12px;
+  color: var(--text-3);
+  letter-spacing: 0.02em;
+}
+.sec-note-flush[open] > summary { margin-bottom: 2px; }
+
 /* 分组末尾的一句补充说明。比 .desc 再轻一档：
  * 它是"顺便告诉你"的信息，不应该和正文抢注意力。 */
 .sec-foot {
@@ -1054,7 +1104,7 @@ body.reordering .item { cursor: grabbing; }
 .note-box-hint {
   margin-top: 10px;
   padding: 8px 10px;
-  border-radius: 7px;
+  border-radius: var(--r-2);
   background: var(--panel-2);
   font-size: 11.5px;
   color: var(--text-2);
@@ -1079,7 +1129,7 @@ body.reordering .item { cursor: grabbing; }
   min-width: 0;
   padding: 6px 9px;
   border: 1px solid var(--border-2);
-  border-radius: 7px;
+  border-radius: var(--r-2);
   background: var(--panel);
   color: var(--text);
   font-size: 12.5px;
@@ -1090,17 +1140,17 @@ body.reordering .item { cursor: grabbing; }
 .text-input:focus { border-color: var(--accent); outline: none; }
 .text-input::placeholder { color: var(--text-3); }
 
-.seg { display: flex; gap: 1px; background: var(--panel-2); border-radius: 7px; padding: 2px; }
+.seg { display: flex; gap: 1px; background: var(--panel-2); border-radius: var(--r-2); padding: 2px; }
 
 .seg button {
   padding: 4px 10px;
-  border-radius: 5px;
+  border-radius: var(--r-1);
   font-size: 12px;
   color: var(--text-2);
   transition: background var(--dur-1) var(--ease-std), color var(--dur-1) var(--ease-std);
 }
 
-.seg button.on { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1); }
+.seg button.on { background: var(--panel); color: var(--text); box-shadow: var(--shadow-sm); }
 
 /* 原生下拉。尺寸和 .seg 对齐，但去掉浏览器默认的立体感 ——
    那和整个界面格格不入。5 个字体选项横排放不下，所以这一个用下拉。 */
@@ -1110,7 +1160,7 @@ body.reordering .item { cursor: grabbing; }
   max-width: 230px;
   padding: 0 22px 0 8px;
   border: 1px solid var(--border-2);
-  border-radius: 6px;
+  border-radius: var(--r-2);
   background-color: var(--panel-2);
   color: var(--text);
   font-size: 12px;
@@ -1134,7 +1184,7 @@ body.reordering .item { cursor: grabbing; }
   margin-top: 9px;
   padding: 9px 11px;
   border: 1px dashed var(--border-2);
-  border-radius: 7px;
+  border-radius: var(--r-2);
   font-size: var(--fs-body);
   line-height: 1.6;
   color: var(--text);
@@ -1151,7 +1201,7 @@ body.reordering .item { cursor: grabbing; }
 .btn {
   padding: 6px 11px;
   border: 1px solid var(--border-2);
-  border-radius: 7px;
+  border-radius: var(--r-2);
   font-size: 12.5px;
   color: var(--text);
   transition: background var(--dur-1) var(--ease-std), border-color var(--dur-1) var(--ease-std);
@@ -1210,7 +1260,7 @@ body.reordering .item { cursor: grabbing; }
   color: var(--text-2);
   line-height: 1.75;
   background: var(--panel-2);
-  border-radius: 8px;
+  border-radius: var(--r-2);
   padding: 10px 12px;
 }
 
@@ -1224,7 +1274,7 @@ body.reordering .item { cursor: grabbing; }
   margin-top: 10px;
   padding: 11px 12px;
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: var(--r-3);
   background: var(--panel-2);
 }
 
@@ -1254,7 +1304,7 @@ body.reordering .item { cursor: grabbing; }
 .upd-tag {
   font-size: 10.5px;
   padding: 1px 6px;
-  border-radius: 20px;
+  border-radius: var(--r-pill);
   background: var(--hover);
   color: var(--text-2);
   letter-spacing: 0.02em;
@@ -1330,7 +1380,7 @@ body.reordering .item { cursor: grabbing; }
 /* 进度条。高度做小（4px），因为它是辅助信息，不该比按钮更显眼。 */
 .upd-bar {
   height: 4px;
-  border-radius: 3px;
+  border-radius: var(--r-1);
   background: var(--hover);
   overflow: hidden;
   margin-top: 9px;
@@ -1339,7 +1389,7 @@ body.reordering .item { cursor: grabbing; }
 .upd-bar-fill {
   height: 100%;
   background: var(--accent);
-  border-radius: 3px;
+  border-radius: var(--r-1);
   transition: width var(--dur-2) linear;
 }
 
@@ -1374,7 +1424,7 @@ body.reordering .item { cursor: grabbing; }
 .toast {
   background: var(--panel);
   border: 1px solid var(--border-2);
-  border-radius: 9px;
+  border-radius: var(--r-3);
   box-shadow: var(--shadow);
   padding: 10px 13px;
   max-width: 330px;
@@ -1400,7 +1450,7 @@ body.reordering .item { cursor: grabbing; }
   z-index: 96;
   background: var(--panel);
   border: 1px solid var(--border-2);
-  border-radius: 9px;
+  border-radius: var(--r-3);
   box-shadow: var(--shadow);
   padding: 8px 10px 8px 14px;
   display: flex;
@@ -1410,7 +1460,7 @@ body.reordering .item { cursor: grabbing; }
   animation: toastIn var(--dur-2) var(--ease-out);
 }
 
-.undo-bar button { color: var(--accent); font-weight: 500; padding: 2px 6px; border-radius: 4px; }
+.undo-bar button { color: var(--accent); font-weight: 500; padding: 2px 6px; border-radius: var(--r-1); }
 .undo-bar button:hover { background: var(--accent-soft); }
 
 /* ---------- 回收站与历史 ---------- */
@@ -1421,21 +1471,21 @@ body.reordering .item { cursor: grabbing; }
 .trash-m { display: flex; align-items: center; gap: 8px; margin-top: 3px; }
 .trash-m .d { font-size: 11px; color: var(--text-3); flex: 1 1 0; }
 
-.trash-m .a { font-size: 11.5px; color: var(--text-2); padding: 1px 5px; border-radius: 4px; }
+.trash-m .a { font-size: 11.5px; color: var(--text-2); padding: 1px 5px; border-radius: var(--r-1); }
 .trash-m .a:hover { background: var(--hover); color: var(--accent); }
 .trash-m .a.danger:hover { color: var(--danger); }
 
 .hist-row {
   padding: 9px 10px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--r-2);
   margin-bottom: 7px;
 }
 
 .hist-row:hover { border-color: var(--border-2); }
 
 .hist-m { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--text-3); }
-.hist-m .a { margin-left: auto; color: var(--accent); font-size: 11.5px; padding: 1px 5px; border-radius: 4px; }
+.hist-m .a { margin-left: auto; color: var(--accent); font-size: 11.5px; padding: 1px 5px; border-radius: var(--r-1); }
 .hist-m .a:hover { background: var(--accent-soft); }
 
 .hist-p {
@@ -1459,7 +1509,7 @@ body.reordering .item { cursor: grabbing; }
   padding: 11px;
   background: var(--panel);
   border: 1px solid var(--border-2);
-  border-radius: 10px;
+  border-radius: var(--r-3);
   box-shadow: var(--shadow);
 }
 
@@ -1470,7 +1520,7 @@ body.reordering .item { cursor: grabbing; }
 .rp-quick button {
   text-align: left;
   padding: 5px 8px;
-  border-radius: 5px;
+  border-radius: var(--r-1);
   font-size: 12.5px;
   color: var(--text);
 }
@@ -1491,7 +1541,7 @@ body.reordering .item { cursor: grabbing; }
   font-size: 12px;
   padding: 5px 7px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--r-2);
   background: var(--panel-2);
   color: var(--text);
   color-scheme: dark;
@@ -1527,7 +1577,7 @@ body.reordering .item { cursor: grabbing; }
   width: min(360px, calc(100vw - 48px));
   background: var(--panel);
   border: 1px solid var(--border-2);
-  border-radius: 12px;
+  border-radius: var(--r-4);
   box-shadow: var(--shadow);
   padding: 20px;
   animation: capIn var(--dur-2) var(--ease-out);
@@ -1567,7 +1617,7 @@ body.reordering .item { cursor: grabbing; }
   gap: 6px;
   padding: 34px 54px 30px;
   border: 1.5px dashed var(--accent);
-  border-radius: 14px;
+  border-radius: var(--r-4);
   background: var(--panel);
   color: var(--accent);
   box-shadow: var(--shadow);

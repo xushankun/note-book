@@ -456,7 +456,11 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
       </div>
 
       <div className="sec">
-        <div className="sec-t">快捷键</div>
+        {/* 快捷键是「查一次就记住」的参考信息，不属于每天都改的设置。
+            平铺 5 行会把设置页撑长一屏，而真正要改的东西（外观、行为、数据）
+            被推到更下面。折起来：需要时点开，不需要时它只占一行。 */}
+        <details className="sec-note sec-note-flush">
+          <summary>快捷键一览</summary>
         <Row label="应用内记录" desc="窗口已在前台时">
           <span className="val">
             <kbd>Ctrl</kbd> <kbd>K</kbd>
@@ -484,6 +488,7 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
           唤出窗口的全局快捷键在上面「全局快捷键」一组里设置 —— 它可以做到
           窗口在托盘时也把便笺叫出来，不限于应用内。
         </div>
+        </details>
       </div>
 
       <div className="sec">
