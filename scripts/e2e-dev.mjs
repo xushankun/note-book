@@ -300,7 +300,12 @@ async function main() {
 
     // 4. 跑断言（--attach：连接已有实例，不自己启动）
     code = await new Promise((resolve) => {
-      const p = spawn(process.execPath, [E2E, '--attach'], {
+      // 透传本脚本不认识的参数给 e2e.mjs（如 --scale）。
+      // 之前一律只传 --attach，加新开关就得改两处，容易忘。
+      const passThrough = process.argv
+        .slice(2)
+        .filter((a) => !['--no-build', '--build'].includes(a))
+      const p = spawn(process.execPath, [E2E, '--attach', ...passThrough], {
         cwd: ROOT,
         stdio: 'inherit',
       })

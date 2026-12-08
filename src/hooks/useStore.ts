@@ -171,8 +171,18 @@ export function useStore() {
 
   useEffect(() => {
     if (state.loading || state.fatal) return
-    void reload()
-  }, [reload, state.loading, state.fatal])
+    // 搜索输入防抖。
+    //
+    // 原来每敲一个字都直接重拉一次列表：SQL 是 `content LIKE '%q%'` 全表扫，
+    // 几千条时单次 300ms 以上（实测 5009 条时 371ms），连续输入就会明显卡。
+    // 用户感知变成「打字在等查询」，而不是「列表在跟着我」。
+    //
+    // 清空时不等（延迟 0）：那是"我要看全部"，应该立刻响应。
+    // 筛选色点也不等：它是一次点击，不是连续输入。
+    const delay = state.query ? 140 : 0
+    const t = setTimeout(() => void reload(), delay)
+    return () => clearTimeout(t)
+  }, [reload, state.loading, state.fatal, state.query])
 
   /* ---------- 主题 ---------- */
   useEffect(() => {

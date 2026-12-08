@@ -469,6 +469,19 @@ summary:focus-visible {
   transition: background var(--dur-1) var(--ease-std);
   text-align: left;
   width: 100%;
+  /* 几千条时的渲染优化：让浏览器跳过视口外条目的布局与绘制。
+   *
+   * 实测 5009 条时，清空搜索重建整个列表 624ms —— 其中大部分花在给
+   * 屏幕外的行算布局。content-visibility: auto 让屏幕外的行"先不算"，
+   * 滚动到附近才现算；contain-intrinsic-size 只是给个占位高度，
+   * 避免滚动条长度跳变。
+   *
+   * 44px 是按下行内容的典型高度估的：标题一行 + 副行一行 + 上下 padding。
+   * 估小了滚动条会短暂偏长，估大了会偏短 —— 用 auto 关键字让浏览器
+   * 记住真实测量值，第一次滚动后就准了。
+   */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 44px;
 }
 
 .item:hover { background: var(--hover); }

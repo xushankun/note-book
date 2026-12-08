@@ -195,15 +195,17 @@ describe('useStore 列表重载与过期响应', () => {
       return Promise.resolve([summary('new')])
     })
 
+    // 搜索输入有 140ms 防抖：推进时间要越过它，否则查询根本没发出去。
+    // 这条测的是「迟到的旧响应必须被丢弃」，与防抖是两件事。
     act(() => result.current.actions.setQuery('a'))
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10)
+      await vi.advanceTimersByTimeAsync(200)
     })
 
     // 还没等 a 回来就改成「ab」
     act(() => result.current.actions.setQuery('ab'))
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10)
+      await vi.advanceTimersByTimeAsync(200)
     })
 
     // 新查询先回来
@@ -237,10 +239,55 @@ describe('useStore 列表重载与过期响应', () => {
     const calls = api.listNotes.mock.calls.length
 
     act(() => result.current.actions.setQuery('whatever'))
+    // 越过防抖窗口：fatal 状态下即使定时器到点也不该发请求
     await act(async () => {
-      await Promise.resolve()
+      await new Promise((r) => setTimeout(r, 220))
     })
     expect(api.listNotes.mock.calls.length).toBe(calls)
+  })
+
+  it('连续输入只发一次请求（防抖），且带上最后一次的词', async () => {
+    // 固定行为而不是"等得够久"：几千条时每次查询都要 200ms+，
+    // 每敲一个字打一次会让输入明显发卡。这条钉住「只发最后一次」。
+    vi.useFakeTimers()
+    api.listNotes.mockResolvedValue([])
+    const { result } = renderHook(() => useStore())
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    api.listNotes.mockClear()
+
+    act(() => result.current.actions.setQuery('金'))
+    act(() => result.current.actions.setQuery('金桥'))
+    act(() => result.current.actions.setQuery('金桥路'))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200)
+    })
+
+    expect(api.listNotes).toHaveBeenCalledTimes(1)
+    expect(api.listNotes).toHaveBeenLastCalledWith('金桥路', null, false)
+  })
+
+  it('清空搜索立即生效，不等防抖', async () => {
+    // 清空是「我要看全部」，多等 140ms 没有意义
+    vi.useFakeTimers()
+    api.listNotes.mockResolvedValue([])
+    const { result } = renderHook(() => useStore())
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    act(() => result.current.actions.setQuery('金桥'))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    api.listNotes.mockClear()
+
+    act(() => result.current.actions.setQuery(''))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(api.listNotes).toHaveBeenCalledTimes(1)
+    expect(api.listNotes).toHaveBeenLastCalledWith('', null, false)
   })
 
   it('reload 可手动调用（删除/恢复后刷新用）', async () => {
@@ -263,8 +310,9 @@ describe('useStore 列表重载与过期响应', () => {
       result.current.actions.setQuery('金桥')
       result.current.actions.setFilterColor('blue')
     })
+    // 防抖 140ms
     await act(async () => {
-      await Promise.resolve()
+      await new Promise((r) => setTimeout(r, 220))
     })
 
     expect(api.listNotes).toHaveBeenLastCalledWith('金桥', 'blue', false)

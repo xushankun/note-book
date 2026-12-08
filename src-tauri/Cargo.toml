@@ -1,6 +1,6 @@
 [package]
 name = "notes-book"
-version = "0.2.0"
+version = "0.2.1"
 description = "便笺 · 随手记，随时找"
 authors = ["notes-book"]
 edition = "2021"

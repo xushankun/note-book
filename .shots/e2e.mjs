@@ -742,6 +742,111 @@ async function main() {
     bk?.ok ? `${bk.v.count} 份，最近 ${bk.v.latestName ?? '—'}` : bk?.e,
   )
 
+  // ---------- 规模压测（仅 --scale）----------
+  //
+  // 平时不跑：往测试库里灌 5000 条要十几秒，绝大多数改动不需要它。
+  // 但它回答一个平时答不出的问题 —— 「便笺攒到几千条，这个应用还可用吗」。
+  //
+  // 只打印数字、不做断言：性能跟机器强相关，断言会把 e2e 变成随机变红的
+  // 性能测试。这里要的是每次改动能看到趋势。
+  if (process.argv.includes('--scale')) {
+    console.log('\n===== 规模压测（5000 条）=====')
+    const tSeed = Date.now()
+    const seeded = await cdp.eval(`(async () => {
+      const inv = window.__TAURI__.core.invoke
+      const t = performance.now()
+      for (let i = 0; i < 5000; i++) {
+        await inv('create_note', {
+          // 这里不要用反斜杠转义写换行：整段代码包在模板字符串里，
+          // 转义会被提前解释成真换行，注入过去就是「字符串未闭合」的 SyntaxError。
+          content: '压测便笺 ' + i + String.fromCharCode(10) + '这是一段用于测列表与搜索的正文，长度接近真实便笺。',
+          color: null,
+          allowEmpty: true,
+        })
+      }
+      return performance.now() - t
+    })()`)
+    console.log(`  写入 5000 条          ${Math.round(seeded)} ms（含 IPC 往返，端到端 ${Date.now() - tSeed} ms）`)
+
+    // 先确认这批数据真的进了库（否则后面的「1 行」全是假象）
+    const all = await ipc(cdp, 'list_notes', { query: '', includeTrash: false })
+    console.log(`  库中总条数            ${all?.ok ? all.v.length : '读取失败'}`)
+
+    // 前面有用例点过颜色筛选，不清掉的话列表只剩那一条 —— 量出来的是
+    // 「筛完的结果有多快」，不是「几千条有多快」。
+    await cdp.eval(`(() => {
+      const on = document.querySelector('.cf-dot.on, .cf-none.on')
+      if (on) on.click()
+      return true
+    })()`)
+    await new Promise((r) => setTimeout(r, 400))
+
+    // 搜索与清空都走 UI 输入事件，测的是「用户感知到的延迟」：IPC + 结果渲染。
+    //
+    // 采样判据要两步，缺一不可：
+    //   1. 先等行数**从初始值发生变化** —— 列表刷新是异步的（IPC 回来才 setState），
+    //      只用「连续 N 帧不变」会把刷新前的旧值当成已稳定。上一版就是这么测出
+    //      「渲染 1 行」的假数字。
+    //   2. 变化后再等连续 3 帧不变，确认渲染落定（React 可能分多次提交）。
+    const drive = (value) => cdp.eval(`(async () => {
+      const inp = document.querySelector('.search-wrap input')
+      if (!inp) return null
+      const count = () => document.querySelectorAll('.item').length
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+      const initial = count()
+      const t = performance.now()
+      set.call(inp, ${JSON.stringify(value)})
+      inp.dispatchEvent(new Event('input', { bubbles: true }))
+      let changed = false
+      let last = initial
+      let stable = 0
+      while (performance.now() - t < 5000) {
+        await new Promise((r) => requestAnimationFrame(r))
+        const n = count()
+        if (!changed) {
+          if (n !== initial) changed = true
+          last = n
+          continue
+        }
+        if (n === last) {
+          if (++stable >= 3) break
+        } else {
+          stable = 0
+          last = n
+        }
+      }
+      return { ms: Math.round(performance.now() - t), rows: last, changed }
+    })()`)
+
+    const search = await drive('压测便笺 4999')
+    if (search) console.log(`  搜索到出结果          ${search.ms} ms（命中 ${search.rows} 行）`)
+
+    const list = await drive('')
+    if (list) console.log(`  清空搜索→全量列表     ${list.ms} ms（渲染 ${list.rows} 行）`)
+
+    // 滚到底：等到最后一帧，看长列表滚动是否还有响应
+    const scroll = await cdp.eval(`(async () => {
+      const box = document.querySelector('.list')
+      if (!box) return null
+      const t = performance.now()
+      box.scrollTop = box.scrollHeight
+      let last = -1
+      let stable = 0
+      while (performance.now() - t < 3000) {
+        await new Promise((r) => requestAnimationFrame(r))
+        const y = Math.round(box.scrollTop)
+        if (y === last) {
+          if (++stable >= 3) break
+        } else {
+          stable = 0
+          last = y
+        }
+      }
+      return { ms: Math.round(performance.now() - t), top: last, h: Math.round(box.scrollHeight) }
+    })()`)
+    if (scroll) console.log(`  滚动到底              ${scroll.ms} ms（内容高 ${scroll.h}px）`)
+  }
+
   await cdp.shot('11-最终')
 
   // ---------- 性能基线 ----------
