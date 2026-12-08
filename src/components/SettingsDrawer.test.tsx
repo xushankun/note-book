@@ -23,6 +23,7 @@ const api = vi.hoisted(() => ({
   exportAll: vi.fn(),
   backupDatabase: vi.fn(),
   restoreBackup: vi.fn(),
+  backupStatus: vi.fn(),
   appInfo: vi.fn(),
   revealDataDir: vi.fn(),
   checkpointWal: vi.fn(),
@@ -110,6 +111,14 @@ beforeEach(() => {
   api.exportAll.mockReset().mockResolvedValue(12)
   api.backupDatabase.mockReset().mockResolvedValue({ path: 'D:/b.nbbackup', noteCount: 12, sizeBytes: 24 * 1024, integrityOk: true })
   api.restoreBackup.mockReset().mockResolvedValue({ noteCount: 12, autoBackup: 'D:/data/pre-restore.nbbackup' })
+  api.backupStatus.mockReset().mockResolvedValue({
+    dir: 'D:/data/backups',
+    count: 0,
+    latestPath: null,
+    latestName: null,
+    latestSize: null,
+    latestAt: null,
+  })
   api.appInfo.mockReset().mockResolvedValue(info())
   api.revealDataDir.mockReset().mockResolvedValue(undefined)
   api.checkpointWal.mockReset().mockResolvedValue(undefined)
@@ -241,6 +250,67 @@ describe('SettingsDrawer 导出', () => {
     fireEvent.click(screen.getByText('导出为 Markdown'))
 
     await waitFor(() => expect(String(toasts.at(-1)?.[0])).toContain('导出失败'))
+  })
+})
+
+describe('SettingsDrawer 自动备份可见性', () => {
+  const withLatest = {
+    dir: 'D:/data/backups',
+    count: 3,
+    latestPath: 'D:/data/backups/notes-20261208-090000.nbbackup',
+    latestName: 'notes-20261208-090000.nbbackup',
+    latestSize: 20480,
+    latestAt: Date.now() - 2 * 3_600_000,
+  }
+
+  it('没有任何备份时说明它会自动做，不吓唬用户', async () => {
+    renderSettings()
+    await waitFor(() => expect(api.backupStatus).toHaveBeenCalled())
+    expect(screen.getByText(/启动后会自动备份一份/)).toBeTruthy()
+    expect(screen.queryByText('用最近备份恢复')).toBeNull()
+  })
+
+  it('有备份时显示「多久以前 · 体积 · 份数」', async () => {
+    api.backupStatus.mockResolvedValue(withLatest)
+    renderSettings()
+    await waitFor(() => expect(screen.getByText('用最近备份恢复')).toBeTruthy())
+    expect(screen.getByText(/2 小时前 · 20 KB · 共 3 份/)).toBeTruthy()
+  })
+
+  it('一键恢复：先落盘、再覆盖，并走同一个二次确认', async () => {
+    // 与「从备份恢复」同一条数据路径，顺序错了一样是静默丢内容，
+    // 所以这里也断言顺序而不是「调用过」。
+    api.backupStatus.mockResolvedValue(withLatest)
+    const order: string[] = []
+    const flushPending = vi.fn().mockImplementation(async () => {
+      order.push('flush')
+    })
+    api.restoreBackup.mockImplementation(async () => {
+      order.push('restore')
+      return { noteCount: 9, autoBackup: 'D:/data/pre.nbbackup', sourceCount: 9 }
+    })
+    const yes = vi.spyOn(window, 'confirm').mockReturnValue(true)
+
+    const { onRestored } = renderSettings(settings(), flushPending)
+    fireEvent.click(await screen.findByText('用最近备份恢复'))
+
+    await waitFor(() => expect(api.restoreBackup).toHaveBeenCalledWith(withLatest.latestPath))
+    expect(order).toEqual(['flush', 'restore'])
+    expect(onRestored).toHaveBeenCalled()
+    yes.mockRestore()
+  })
+
+  it('取消确认则不落盘也不覆盖', async () => {
+    api.backupStatus.mockResolvedValue(withLatest)
+    const flushPending = vi.fn().mockResolvedValue(undefined)
+    const yes = vi.spyOn(window, 'confirm').mockReturnValue(false)
+
+    renderSettings(settings(), flushPending)
+    fireEvent.click(await screen.findByText('用最近备份恢复'))
+
+    expect(flushPending).not.toHaveBeenCalled()
+    expect(api.restoreBackup).not.toHaveBeenCalled()
+    yes.mockRestore()
   })
 })
 

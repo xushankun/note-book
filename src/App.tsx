@@ -7,6 +7,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { api } from './lib/api'
 import { extractTitle } from './lib/text'
+import { perfMark } from './lib/perf'
 import { EVENT_CAPTURE, EVENT_QUIT_REQUESTED } from './types'
 import type { ColorKey, Note } from './types'
 import { useStore } from './hooks/useStore'
@@ -59,6 +60,9 @@ export default function App() {
   useEffect(() => {
     if (state.loading) return
     const t = setTimeout(() => {
+      // 打点放在 frontendReady 之前：这一步之后窗口才会显示，
+      // 所以它就是「界面可用」的时间点。
+      perfMark('ready')
       void api.frontendReady().catch(() => {})
     }, 40)
     return () => clearTimeout(t)
@@ -108,6 +112,7 @@ export default function App() {
   const select = useCallback(
     async (id: string) => {
       if (id === currentId) return
+      perfMark('switch:start')
       await autosave.flush()
 
       // 切走前把「开了白纸但一个字没写」的草稿清掉。
@@ -138,6 +143,8 @@ export default function App() {
         actions.toast('读取失败', String(e))
       } finally {
         actions.setSwitching(false)
+        // 到此遮罩撤掉、正文已就位，用户看到的切换才算结束
+        perfMark('switch:end')
       }
     },
     [actions, autosave, currentId, state.settings.dropEmptyDraft],

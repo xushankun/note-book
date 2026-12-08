@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import type {
   AppInfo,
   BackupResult,
+  BackupStatus,
   ColorKey,
   ImportReport,
   Note,
@@ -110,6 +111,9 @@ export const api = {
   importFiles: (paths: string[]) => invoke<ImportReport>('import_files', { paths }),
 
   backupDatabase: (path: string) => invoke<BackupResult>('backup_database', { path }),
+
+  /** 自动备份现状（最近一份在哪、多大、什么时候）。只读，不触发备份。 */
+  backupStatus: () => invoke<BackupStatus>('backup_status'),
 
   restoreBackup: (path: string) => invoke<RestoreResult>('restore_backup', { path }),
 

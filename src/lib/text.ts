@@ -190,6 +190,27 @@ export function relTime(ts: number): string {
   return fmtTime(ts)
 }
 
+/** 距今多久，用于「上次备份」这类不需要精确到分钟的地方。
+ *
+ *  和 `relTime` 的区别：`relTime` 超过一小时就直接显示时分（如 "09:41"），
+ *  在列表里够用（那是今天的时间）。但备份可能是三天前的，显示 "09:41"
+ *  会让人误以为是今天早上。这里按小时/天递进，跨天才说「昨天 / N 天前」。
+ *
+ *  `now` 可注入，便于测试边界；不给就用当前时间。
+ */
+export function fmtAge(ts: number, now: number = Date.now()): string {
+  const diff = now - ts
+  if (diff < 60_000) return '刚刚'
+  const min = Math.floor(diff / 60_000)
+  if (min < 60) return `${min} 分钟前`
+  const hours = Math.floor(min / 60)
+  if (hours < 24) return `${hours} 小时前`
+  const days = Math.floor(hours / 24)
+  if (days === 1) return '昨天'
+  if (days < 30) return `${days} 天前`
+  return fmtDateTime(ts)
+}
+
 /** 把查询串按关键词切分，用于安全高亮（不拼 HTML）。 */
 export function splitHighlight(text: string, query: string): Array<{ hit: boolean; text: string }> {
   if (!query) return [{ hit: false, text }]

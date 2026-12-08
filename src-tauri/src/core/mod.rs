@@ -1,3 +1,4 @@
+pub mod autobackup;
 pub mod db;
 pub mod hotkey;
 pub mod import;

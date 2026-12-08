@@ -39,6 +39,29 @@
   --c-purple: #8e70d4;
 
   color-scheme: light;
+
+  /* ---------- 动效令牌 ----------
+   *
+   * 之前时长散在 0.1 / 0.12 / 0.14 / 0.15 / 0.16 / 0.18 秒之间，缓动有三种
+   * 写法混用。单个看都"还行"，放在一起就显出不齐：同样是一次出现，
+   * 抽屉 160ms、浮层 140ms、Toast 180ms，用户感知到的却是"这个快点那个慢点"，
+   * 说不清哪里别扭。
+   *
+   * 收敛成三档 + 两条缓动。选档依据是**信息量**，不是元素大小：
+   *   dur-1 即时反馈（hover / 按下 / 颜色变化）—— 再长就跟手脱节
+   *   dur-2 小元素出现消失（浮层、抽屉、焦点环）
+   *   dur-3 大面积位移（Toast 从底部滑入、侧栏收展）
+   *
+   * 只动 transform / opacity 这类合成层属性；动 width / height / top
+   * 会触发重排，滚动和输入时最容易掉帧。
+   */
+  --dur-1: 120ms;
+  --dur-2: 180ms;
+  --dur-3: 240ms;
+  /* 标准缓动：快出慢收，符合"东西被推出去"的直觉 */
+  --ease-std: cubic-bezier(0.2, 0, 0.2, 1);
+  /* 进入缓动：起步快、落点稳，用于抽屉/浮层/Toast */
+  --ease-out: cubic-bezier(0.2, 0.8, 0.3, 1);
 }
 
 [data-theme='dark'] {
@@ -245,7 +268,7 @@ summary:focus-visible {
   display: grid;
   place-items: center;
   color: var(--text-2);
-  transition: background 0.12s, color 0.12s;
+  transition: background var(--dur-1) var(--ease-std), color var(--dur-1) var(--ease-std);
 }
 
 .win-btn:hover { background: var(--hover); color: var(--text); }
@@ -311,7 +334,7 @@ summary:focus-visible {
   place-items: center;
   border-radius: 6px;
   color: var(--text-2);
-  transition: background 0.12s, color 0.12s;
+  transition: background var(--dur-1) var(--ease-std), color var(--dur-1) var(--ease-std);
   flex: 0 0 auto;
 }
 
@@ -333,7 +356,7 @@ summary:focus-visible {
      做subtle 凹陷，侧栏换成 bg 后 panel-2 会比侧栏还暗，反而不像输入框了。 */
   background: var(--panel);
   flex: 0 0 auto;
-  transition: border-color 0.14s, background 0.14s;
+  transition: border-color var(--dur-2) var(--ease-std), background var(--dur-2) var(--ease-std);
 }
 
 .search-wrap:focus-within { border-color: var(--border-2); }
@@ -376,7 +399,7 @@ summary:focus-visible {
   height: 10px;
   border-radius: 50%;
   border: 1.5px solid transparent;
-  transition: transform 0.12s, opacity 0.12s;
+  transition: transform var(--dur-1) var(--ease-std), opacity var(--dur-1) var(--ease-std);
   opacity: 0.55;
   flex: 0 0 auto;
   /* 视觉 10px，但自身盒模型留出 22px 的触摸区（见 ::after） */
@@ -413,7 +436,7 @@ summary:focus-visible {
   padding: 7px 8px 7px 9px;
   border-radius: 7px;
   position: relative;
-  transition: background 0.1s;
+  transition: background var(--dur-1) var(--ease-std);
   text-align: left;
   width: 100%;
 }
@@ -465,7 +488,7 @@ summary:focus-visible {
 /* 让位的行加过渡，形成"被推开"的缓动。
    被拖的行本身不带这个过渡（上面 transition:none 覆盖了）。 */
 .item.shifting {
-  transition: transform 0.14s cubic-bezier(0.2, 0, 0.2, 1);
+  transition: transform var(--dur-2) var(--ease-std);
 }
 
 /* 列表整体：拖动时把移到外面的部分裁掉，避免被拖的行溢出到搜索框/底栏上。
@@ -529,7 +552,7 @@ body.reordering .item { cursor: grabbing; }
   border-radius: 4px;
   color: var(--text-3);
   opacity: 0;
-  transition: opacity 0.1s;
+  transition: opacity var(--dur-1) var(--ease-std);
   margin-top: 1px;
 }
 
@@ -645,7 +668,7 @@ body.reordering .item { cursor: grabbing; }
   border-radius: 50%;
   border: 1.5px solid transparent;
   opacity: 0.5;
-  transition: transform 0.12s, opacity 0.12s;
+  transition: transform var(--dur-1) var(--ease-std), opacity var(--dur-1) var(--ease-std);
   flex: 0 0 auto;
 }
 
@@ -736,7 +759,7 @@ body.reordering .item { cursor: grabbing; }
   border: 1.5px solid var(--border-2);
   display: grid;
   place-items: center;
-  transition: border-color 0.12s, background 0.12s;
+  transition: border-color var(--dur-1) var(--ease-std), background var(--dur-1) var(--ease-std);
 }
 
 .todo-box:hover { border-color: var(--accent); }
@@ -795,7 +818,7 @@ body.reordering .item { cursor: grabbing; }
   border-radius: 12px;
   box-shadow: var(--shadow);
   overflow: hidden;
-  animation: capIn 0.14s cubic-bezier(0.2, 0.8, 0.3, 1);
+  animation: capIn var(--dur-2) var(--ease-out);
 }
 
 @keyframes capIn {
@@ -893,7 +916,7 @@ body.reordering .item { cursor: grabbing; }
   display: flex;
   flex-direction: column;
   box-shadow: var(--shadow);
-  animation: drawerIn 0.16s cubic-bezier(0.2, 0.8, 0.3, 1);
+  animation: drawerIn var(--dur-2) var(--ease-out);
 }
 
 @keyframes drawerIn {
@@ -1001,7 +1024,7 @@ body.reordering .item { cursor: grabbing; }
   border-left: 4px solid currentColor;
   border-top: 3.5px solid transparent;
   border-bottom: 3.5px solid transparent;
-  transition: transform 0.15s;
+  transition: transform var(--dur-2) var(--ease-std);
 }
 
 .sec-note[open] > summary::before { transform: rotate(90deg); }
@@ -1061,7 +1084,7 @@ body.reordering .item { cursor: grabbing; }
   color: var(--text);
   font-size: 12.5px;
   font-family: inherit;
-  transition: border-color 0.14s;
+  transition: border-color var(--dur-2) var(--ease-std);
 }
 
 .text-input:focus { border-color: var(--accent); outline: none; }
@@ -1074,7 +1097,7 @@ body.reordering .item { cursor: grabbing; }
   border-radius: 5px;
   font-size: 12px;
   color: var(--text-2);
-  transition: background 0.12s, color 0.12s;
+  transition: background var(--dur-1) var(--ease-std), color var(--dur-1) var(--ease-std);
 }
 
 .seg button.on { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1); }
@@ -1131,7 +1154,7 @@ body.reordering .item { cursor: grabbing; }
   border-radius: 7px;
   font-size: 12.5px;
   color: var(--text);
-  transition: background 0.12s, border-color 0.12s;
+  transition: background var(--dur-1) var(--ease-std), border-color var(--dur-1) var(--ease-std);
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1317,7 +1340,7 @@ body.reordering .item { cursor: grabbing; }
   height: 100%;
   background: var(--accent);
   border-radius: 3px;
-  transition: width 0.16s linear;
+  transition: width var(--dur-2) linear;
 }
 
 /* 总长度未知时的占位动画：来回滑动，避免看起来像卡死在 0% */
@@ -1342,7 +1365,7 @@ body.reordering .item { cursor: grabbing; }
   flex-direction: column;
   gap: 8px;
   align-items: flex-end;
-  transition: right 0.18s cubic-bezier(0.2, 0.8, 0.3, 1);
+  transition: right var(--dur-3) var(--ease-out);
 }
 
 /* 抽屉打开时把 toast 推到抽屉左侧，避免盖住用户正在改的设置项 */
@@ -1358,7 +1381,7 @@ body.reordering .item { cursor: grabbing; }
   font-size: 12.5px;
   line-height: 1.6;
   color: var(--text);
-  animation: toastIn 0.18s cubic-bezier(0.2, 0.8, 0.3, 1);
+  animation: toastIn var(--dur-3) var(--ease-out);
 }
 
 .toast .tt { font-weight: 500; margin-bottom: 2px; }
@@ -1384,7 +1407,7 @@ body.reordering .item { cursor: grabbing; }
   align-items: center;
   gap: 14px;
   font-size: 12.5px;
-  animation: toastIn 0.16s ease-out;
+  animation: toastIn var(--dur-2) var(--ease-out);
 }
 
 .undo-bar button { color: var(--accent); font-weight: 500; padding: 2px 6px; border-radius: 4px; }
@@ -1507,7 +1530,7 @@ body.reordering .item { cursor: grabbing; }
   border-radius: 12px;
   box-shadow: var(--shadow);
   padding: 20px;
-  animation: capIn 0.14s ease-out;
+  animation: capIn var(--dur-2) var(--ease-out);
 }
 
 .confirm .ct { font-size: 14px; font-weight: 500; margin-bottom: 6px; }
@@ -1565,4 +1588,49 @@ body.reordering .item { cursor: grabbing; }
 @keyframes dropFade {
   from { opacity: 0; }
   to   { opacity: 1; }
+}
+
+/* ---------- 窗口出现 ----------
+ *
+ * 窗口本身是 `visible: false` 创建的，等前端 ready 才显示（见 lib.rs），
+ * 所以不会出现"先白屏再变成深色"。但从无到有仍然是硬切 —— 一整个界面
+ * 突然占满屏幕，比淡入要"跳"。
+ *
+ * 只做 opacity，不做位移/缩放：窗口淡入时如果同时缩放，会像系统级
+ * 的"窗口打开动画"，跟这个应用克制的调性不符。
+ */
+.app {
+  animation: appIn var(--dur-2) var(--ease-std);
+}
+
+@keyframes appIn {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+/* ---------- 减少动态效果 ----------
+ *
+ * 系统里开了「减少动态效果」（前庭功能障碍、晕动敏感，或远程桌面/低端机
+ * 上动画本身就不流畅）时，把全部过渡与入场动画压到 1ms。
+ *
+ * 两个例外必须保留无限循环，否则看起来像卡死：
+ *   - `.save-state.editing .sd` 的脉搏：那是「正在保存」的唯一指示
+ *   - 更新进度条：停下来就等于告诉用户"下载挂了"
+ * 这里用 !important 覆盖上面的清零，是有意的 —— 它们是指示器，不是装饰。
+ */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 1ms !important;
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+
+  .save-state.editing .sd,
+  .upd-slide {
+    animation-duration: 1.2s !important;
+    animation-iteration-count: infinite !important;
+  }
 }

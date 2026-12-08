@@ -732,7 +732,56 @@ async function main() {
   const trashed = await ipc(cdp, 'list_trash')
   log(Array.isArray(trashed?.v), '回收站视图可正常读取', trashed?.ok ? `${trashed.v.length} 条` : trashed?.e)
 
+  // 自动备份：启动后延迟 8 秒才做，而跑完前面这些用例早就超过 8 秒了，
+  // 所以这里不需要额外等待。这条要防的是「函数写好了但没接进启动流程」——
+  // 那一类 bug 单测永远发现不了（cleanup_trash 就是这么烂了一个月的）。
+  const bk = await ipc(cdp, 'backup_status')
+  log(
+    bk?.ok && bk.v?.count >= 1,
+    '启动后自动备份了一份',
+    bk?.ok ? `${bk.v.count} 份，最近 ${bk.v.latestName ?? '—'}` : bk?.e,
+  )
+
   await cdp.shot('11-最终')
+
+  // ---------- 性能基线 ----------
+  //
+  // 不做断言（不同机器差异太大，断言会把 e2e 变成"性能测试"而频繁变红），
+  // 只把数字打出来，让人每次都看到。数字来自 src/lib/perf.ts 的打点：
+  //   boot       依赖与 CSS 加载完、首次渲染前
+  //   ready      frontendReady 之前（窗口就是在这一步之后显示的）
+  //   switch:*   切换便笺的起止（遮罩撤掉、正文就位）
+  //
+  // 这些是「本机实测」，不是估算值；换机器会变，所以只作趋势参考。
+  try {
+    const marks = await cdp.eval('window.__perf ? JSON.stringify(window.__perf) : null')
+    if (marks) {
+      const list = JSON.parse(marks)
+      const at = (n) => list.find((e) => e.name === n)?.t ?? null
+      const gap = (a, b) => {
+        const x = at(a)
+        const y = at(b)
+        return x === null || y === null ? null : y - x
+      }
+      console.log('\n===== 性能基线（本机实测，非断言）=====')
+      console.log(`  boot → ready        ${gap('boot', 'ready') ?? '—'} ms（脚本就绪到界面可用）`)
+      const switches = []
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].name !== 'switch:start') continue
+        const end = list.slice(i + 1).find((e) => e.name === 'switch:end')
+        if (end) switches.push(end.t - list[i].t)
+      }
+      if (switches.length) {
+        const avg = Math.round(switches.reduce((a, b) => a + b, 0) / switches.length)
+        console.log(`  切换便笺            ${switches.length} 次，均值 ${avg} ms，最大 ${Math.max(...switches)} ms`)
+      } else {
+        console.log('  切换便笺            本次无切换记录')
+      }
+    }
+  } catch {
+    /* 打点读不到不影响验收结论 */
+  }
+
   cdp.close()
 
   return finish(0, { attach })

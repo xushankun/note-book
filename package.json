@@ -2,7 +2,7 @@
   "name": "notes-book",
   "private": true,
   "type": "module",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
@@ -16,6 +16,7 @@
     "check": "npm run typecheck && npm run test:coverage",
     "regress:fast": "npm run check",
     "regress": "node scripts/regress.mjs",
+    "release:check": "node scripts/release-check.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

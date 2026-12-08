@@ -231,37 +231,27 @@ async function main() {
 
   // ---- 3. Rust ----
   //
-  // `--no-default-features` 的取舍（2026-12-08 修正注释，原文写错了）：
+  // 用**独立的 target 目录**，不再和 e2e 共用 `src-tauri/target`。
   //
-  // 原注释说「与 e2e 的构建保持一致，避免 feature 组合不同导致再编一遍」——
-  // **这句话是错的，而且方向正好相反**。e2e 走的是
-  // `tauri build --debug --no-bundle`，它用 **default features**（带
-  // `custom-protocol`）；这里用 no-default-features，两者的 feature 指纹不同，
-  // Cargo 会在同一个 target 目录里把它们当成两套产物。
+  // 原因（2026-12-08 实测，代价很实在）：e2e 走 `tauri build --debug`（default
+  // features，带 custom-protocol），这里走 `--no-default-features`。两者在同一
+  // target 目录里是两套不同指纹的产物，会**互相让对方的缓存失效**：刚跑完 e2e
+  // 再来跑 Rust，262 个 crate 从头重编，且全程没有任何输出 —— 看起来就是卡死，
+  // 实测有一次 20 分钟零产物只能 kill。反过来也一样。
   //
-  // 后果不是「省一次编译」，而是**互相让对方的缓存失效**：刚跑完 e2e（default）
-  // 再来跑这里（no-default），262 个 crate 会从头再编一遍。实测满缓存下
-  // Rust 层只要 5.5s，但这种来回切换会变成十几分钟，且中途没有任何输出，
-  // 看起来就像卡死了。真踩到过一次：20 分钟没有任何新产物，只能 kill。
+  // 代价是第一次要单独编一遍（约 3~7 分钟），之后两套缓存各自稳定：
+  // 实测满缓存下 Rust 层 5.5s，完整三层回归约 100s。三个版本连着发的时候，
+  // 这笔一次性的账很快就能赚回来。
   //
-  // 所以：**跑完整 regress（e2e + Rust 都要）之前，别手动穿插
-  // `cargo test`（default）或 `tauri build`（default）**，否则下一次 regress
-  // 的 Rust 层要重编。真要单独跑 Rust，用 `CARGO_TARGET_DIR` 隔到另一个目录。
-  //
-  // 条数：130 条（原注释写 40 条，早已过期）。本项目唯一的 feature 是
-  // custom-protocol，只影响资源加载方式，不影响任何被测逻辑，所以
-  // no-default-features 下测的内容与 default 完全一致。
-  //
-  // CI 里保持 `cargo test --locked`（default features）——
-  // 那是发版前的严格口径，不为本地速度而改动。
+  // 顺带把 LNK1104 也解决了：那个错是编辑器（rust-analyzer）占着主 target 里的
+  // `serde_derive-*.dll`，隔离目录后两边不碰同一批文件。
   process.stdout.write('Rust  cargo test … ')
-  r = await run('rust', 'cargo', [
-    'test',
-    '--locked',
-    '--no-default-features',
-    '--manifest-path',
-    'src-tauri/Cargo.toml',
-  ])
+  r = await run(
+    'rust',
+    'cargo',
+    ['test', '--locked', '--no-default-features', '--manifest-path', 'src-tauri/Cargo.toml'],
+    { env: { CARGO_TARGET_DIR: path.join(ROOT, 'src-tauri', 'target-rust-test') } },
+  )
   s = summarize(r.out, 'rust')
   const rustOk = r.code === 0
   layers.push({ name: 'Rust', status: rustOk ? 'pass' : 'fail', ...s, ms: r.ms })

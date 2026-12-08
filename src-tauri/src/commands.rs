@@ -391,6 +391,54 @@ pub fn backup_database(state: State<'_, AppState>, path: String) -> Result<Backu
     with_db(&state, |db| db.backup(std::path::Path::new(&path)))
 }
 
+/// 自动备份的现状：给设置页显示「上次备份是什么时候」。
+///
+/// 为什么要让用户看见：自动备份是**静默**的（不弹窗、不提示），
+/// 而静默的后台机制最容易被误认为"根本没在跑"。把最新一份的时间与大小
+/// 摆出来，用户才有办法自己判断"我的数据有没有被照看"。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupStatus {
+    /// 备份目录（绝对路径），方便用户自己去翻或拷走
+    pub dir: String,
+    /// 目录里的备份份数
+    pub count: usize,
+    pub latest_path: Option<String>,
+    pub latest_name: Option<String>,
+    pub latest_size: Option<u64>,
+    /// 毫秒时间戳（文件修改时间）
+    pub latest_at: Option<i64>,
+}
+
+#[tauri::command]
+pub fn backup_status(state: State<'_, AppState>) -> Result<BackupStatus, String> {
+    let dir = {
+        let guard = state.db.lock().map_err(|e| format!("数据库锁不可用：{e}"))?;
+        crate::core::autobackup::dir_of(guard.data_dir())
+    };
+
+    let count = std::fs::read_dir(&dir)
+        .map(|it| {
+            it.flatten()
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("nbbackup"))
+                .count()
+        })
+        .unwrap_or(0);
+
+    let newest = crate::core::autobackup::latest(&dir);
+
+    Ok(BackupStatus {
+        dir: dir.to_string_lossy().to_string(),
+        count,
+        latest_path: newest.as_ref().map(|(p, _, _)| p.to_string_lossy().to_string()),
+        latest_name: newest
+            .as_ref()
+            .and_then(|(p, _, _)| p.file_name().map(|s| s.to_string_lossy().to_string())),
+        latest_size: newest.as_ref().map(|(_, s, _)| *s),
+        latest_at: newest.as_ref().map(|(_, _, t)| *t),
+    })
+}
+
 /// 从 .nbbackup 恢复。恢复前会自动把当前数据备份到同目录，
 /// 返回 autoBackup 路径供前端展示「出事能退回哪里」。
 #[tauri::command]

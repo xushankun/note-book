@@ -67,6 +67,20 @@ export interface BackupResult {
   integrityOk: boolean
 }
 
+/** 自动备份现状。与 Rust 的 `BackupStatus` 一一对应。 */
+export interface BackupStatus {
+  /** 备份目录（绝对路径） */
+  dir: string
+  /** 目录里的备份份数 */
+  count: number
+  /** 最新一份的绝对路径；一份都没有时为 null */
+  latestPath: string | null
+  latestName: string | null
+  latestSize: number | null
+  /** 文件修改时间（毫秒时间戳） */
+  latestAt: number | null
+}
+
 export interface RestoreResult {
   noteCount: number
   /** 恢复前自动生成的备份路径，出事能退回 */

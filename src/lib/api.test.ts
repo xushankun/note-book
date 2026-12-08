@@ -76,6 +76,7 @@ const cases: Case[] = [
   { name: 'exportNoteTxt', args: ['n1', 'D:/out/a.txt'], cmd: 'export_note_txt', params: { id: 'n1', path: 'D:/out/a.txt' } },
   { name: 'importFiles', args: [['a.txt', 'b.md']], cmd: 'import_files', params: { paths: ['a.txt', 'b.md'] } },
   { name: 'backupDatabase', args: ['D:/out/x.nbbackup'], cmd: 'backup_database', params: { path: 'D:/out/x.nbbackup' } },
+  { name: 'backupStatus', args: [], cmd: 'backup_status', params: null },
   { name: 'restoreBackup', args: ['D:/out/x.nbbackup'], cmd: 'restore_backup', params: { path: 'D:/out/x.nbbackup' } },
   { name: 'checkpointWal', args: [], cmd: 'checkpoint_wal', params: null },
   { name: 'revealDataDir', args: [], cmd: 'reveal_data_dir', params: null },

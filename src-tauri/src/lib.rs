@@ -99,6 +99,24 @@ pub fn run() {
                 }
             }
 
+            // 自动备份：延迟几秒再做，避开首屏渲染与首次列表加载。
+            //
+            // 放在后台线程里是因为 `backup()` 要 VACUUM 整个库 —— 大库上几百毫秒，
+            // 挂在启动路径上就是"打开变慢"。锁只在真正开始备份时持有。
+            // 失败只打一行日志：备份失败不该影响用户记便笺（同意 `cleanup_trash`
+            // 与 `cleanup_stale_pending` 的处理方式）。
+            {
+                let bg = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(crate::core::autobackup::START_DELAY);
+                    let Some(state) = bg.try_state::<AppState>() else { return };
+                    let Ok(db) = state.db.lock() else { return };
+                    if let Some(msg) = crate::core::autobackup::run_if_due(&db) {
+                        eprintln!("[notes-book] 自动备份：{msg}");
+                    }
+                });
+            }
+
             tray::setup_tray(&handle)?;
             tray::restore_window(&handle, restore);
 
@@ -178,6 +196,7 @@ pub fn run() {
             commands::export_note_txt,
             commands::import_files,
             commands::backup_database,
+            commands::backup_status,
             commands::restore_backup,
             commands::checkpoint_wal,
             commands::reveal_data_dir,

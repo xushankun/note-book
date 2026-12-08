@@ -17,6 +17,8 @@ dist-ssr/
 # ---------- Rust / Tauri ----------
 # target 目录单个项目就接近 8G，绝不入库
 src-tauri/target/
+# Rust 层测试专用（与 e2e 的 default-features 编译隔离，见 regress.mjs）
+src-tauri/target-rust-test/
 **/*.rs.bk
 *.pdb
 

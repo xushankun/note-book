@@ -4,6 +4,7 @@ import {
   colorVar,
   continueTodoOnEnter,
   extractTitle,
+  fmtAge,
   fmtDateTime,
   fmtTime,
   insertTodoAfter,
@@ -431,5 +432,44 @@ describe('autoFormatTodo（行首 [] 自动补全）', () => {
   it('只处理光标所在的这一行', () => {
     const c = '上一行\n[]'
     expect(autoFormatTodo(c, c.length)?.content).toBe('上一行\n- [ ] ')
+  })
+})
+
+describe('fmtAge', () => {
+  const NOW = 1_700_000_000_000
+
+  it('一分钟内算刚刚', () => {
+    expect(fmtAge(NOW, NOW)).toBe('刚刚')
+    expect(fmtAge(NOW - 59_000, NOW)).toBe('刚刚')
+  })
+
+  it('分钟级', () => {
+    expect(fmtAge(NOW - 60_000, NOW)).toBe('1 分钟前')
+    expect(fmtAge(NOW - 59 * 60_000, NOW)).toBe('59 分钟前')
+  })
+
+  it('小时级', () => {
+    expect(fmtAge(NOW - 60 * 60_000, NOW)).toBe('1 小时前')
+    expect(fmtAge(NOW - 23 * 3_600_000, NOW)).toBe('23 小时前')
+  })
+
+  it('满 24 小时说昨天，不是「24 小时前」', () => {
+    expect(fmtAge(NOW - 24 * 3_600_000, NOW)).toBe('昨天')
+    expect(fmtAge(NOW - 47 * 3_600_000, NOW)).toBe('昨天')
+  })
+
+  it('两天以上按天说', () => {
+    expect(fmtAge(NOW - 48 * 3_600_000, NOW)).toBe('2 天前')
+    expect(fmtAge(NOW - 29 * 86_400_000, NOW)).toBe('29 天前')
+  })
+
+  it('超过 30 天回落成具体日期，避免「137 天前」这种没人能换算的说法', () => {
+    const out = fmtAge(NOW - 400 * 86_400_000, NOW)
+    expect(out).not.toMatch(/天前/)
+    expect(out).toMatch(/\d/)
+  })
+
+  it('未来时间不显示负数', () => {
+    expect(fmtAge(NOW + 10_000, NOW)).toBe('刚刚')
   })
 })

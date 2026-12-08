@@ -43,6 +43,7 @@ Tauri v2 + React 19 + SQLite，全部数据留在本机 —— 不联网、不�
 | **开机自启** | 登录后带 `--silent` 静默启动到托盘，不弹窗 |
 | **深浅主题** | 跟随系统或手动切换，字号与字体可调（5 种预设，中文界面跟着变） |
 | **整库备份** | 一键 `VACUUM INTO` 快照（`.nbbackup`），或导出全部为 Markdown 文件夹 |
+| **自动备份** | 启动后若距上次超过 24 小时，自动备份一份，保留最近 7 份；设置页显示最近一份的时间与大小，可一键恢复 |
 | **导出单条** | 右键「另存为 TXT」，UTF-8 with BOM + CRLF，记事本直接打开不乱码 |
 | **检查更新** | 应用内检查 GitHub Release，带签名校验 |
 
@@ -203,9 +204,9 @@ npm run regress -- --no-e2e  # 单元 + Rust（改后端时用）
 ════════════════════════════════════════
  回归结果  通过   3/3 层   64s
 ════════════════════════════════════════
- ✓ 单元    589 条通过      覆盖 97.92%   21.0s
- ✓ e2e   59/59 通过                    35.6s
- ✓ Rust 130 条通过                     3.3s
+ ✓ 单元    601 条通过      覆盖 97.93%   21.0s
+ ✓ e2e   60/60 通过                    35.6s
+ ✓ Rust  137 条通过                     3.3s
 ════════════════════════════════════════
 ```
 
@@ -225,21 +226,23 @@ npm run regress -- --no-e2e  # 单元 + Rust（改后端时用）
 这是 Cargo 的固有行为，单次完整回归无法低于这个量级。脚本能做的是：
 e2e 只在「源码比 exe 新」时才构建（否则直接跑，36 秒），以及把两层各自编一次而不是编三次。
 
-> **还有一个更隐蔽的失效源：feature 组合不同。**
+> **feature 组合不同会让两套缓存互相打架 —— 这个问题已经修掉了。**
 > e2e 走 `tauri build --debug --no-bundle`（**default features**，带 `custom-protocol`），
-> 而 Rust 层跑 `cargo test --no-default-features` —— 两者在同一个 target 目录里
-> 是两套不同指纹的产物。满缓存时 Rust 层只要 **5.5s**（实测 3/3 层共 100s），
-> 但刚跑完 e2e 再跑 Rust、或反过来，262 个 crate 会重编一遍，
-> **中途没有任何输出，看起来就是卡死**（实测踩过一次：20 分钟零产物，只能 kill）。
-> 所以别在完整 regress 前后手动穿插 `cargo test`（default）或 `tauri build`；
-> 要单独跑 Rust，用 `CARGO_TARGET_DIR` 隔到另一个目录。
+> Rust 层跑 `cargo test --no-default-features`。两者在同一个 target 目录里是两套
+> 不同指纹的产物，会互相让对方失效：262 个 crate 重编一遍，**全程没有任何输出**，
+> 看起来就是卡死（实测踩过：20 分钟零产物，只能 kill）。
+>
+> v0.1.9 起 Rust 层改用独立目录 `src-tauri/target-rust-test`（`regress.mjs` 里设
+> `CARGO_TARGET_DIR`），两边不再碰同一批文件。代价是第一次多编一遍，
+> 之后各用各的缓存，完整三层稳定在 **约 100s**。顺带 `LNK1104` 也消失了 ——
+> 那个错是编辑器占着主 target 里的 `serde_derive-*.dll`，隔离后不再抢。
 
 ### 分项命令
 
 ```bash
 npm run check                # 类型检查 + 单元测试 + 覆盖率门槛
 npm run e2e:dev              # 端到端（自动按需构建，35~60s）
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（130 条）
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（137 条）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（6 项）
 ```
@@ -259,16 +262,16 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 前端测试
 
-589 条，分三类（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写）：
+601 条，分三类（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写）：
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
-| `src/lib/text.test.ts` | 71 | 标题提取、待办解析与时间格式化、搜索高亮、导出文件名、**待办增删改（Ctrl+Enter 插入 / 行尾续写 / 空待办删除 / 行首自动补全）的四类边界** |
+| `src/lib/text.test.ts` | 78 | 标题提取、待办解析与时间格式化、搜索高亮、导出文件名、**待办增删改（Ctrl+Enter 插入 / 行尾续写 / 空待办删除 / 行首自动补全）的四类边界** |
 | `src/lib/remind.test.ts` | 19 | 提醒到点判定、迟到 30 分钟边界、提醒正文拼装 |
 | `src/lib/autosave.test.ts` | 21 | 自动保存队列、重试退避、**串稿防护**（id 与内容绑定） |
 | `src/lib/remindQuick.test.ts` | 39 | 快捷时间（今晚 20 点 / 明早 9 点 / 下周同一时间）跨天、月末、年末、闰年 |
 | `src/lib/sublabel.test.ts` | 16 | 列表副行文案与拼接顺序，置顶/已错过不重复 |
-| `src/lib/api.test.ts` | 42 | 37 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
+| `src/lib/api.test.ts` | 43 | 37 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
 | `src/lib/version.test.ts` | 9 | 版本号解析与比较，带 `v` 前缀与预发布后缀；单段 `"1"`、`"0.1.x"` 等非法输入一律判「没有更新」 |
 | `src/hooks/useStore.test.ts` | 22 | reducer 状态迁移（全部 action） |
 | `src/hooks/useStore.hook.test.tsx` | 26 | **重载丢弃过期响应**、首启失败进 fatal、卸载后不写入、主题/字号/侧栏宽副作用、toast 与撤销条自动关闭 |
@@ -279,7 +282,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `src/components/TitleBar.test.tsx` | 7 | 关闭是 hide 到托盘而非 close |
 | `src/components/Overlays.test.tsx` | 40 | **Confirm 的 Esc/遮罩/Enter**、Drawer、右键菜单贴边与外部关闭、提醒浮层、Toast、撤销条、**Row 的 row-main 结构** |
 | `src/components/TrashDrawer.test.tsx` | 17 | 加载态不显示「空」、**彻底删除与清空都要二次确认**、取消不执行、失败可重试 |
-| `src/components/SettingsDrawer.test.tsx` | 42 | **恢复必二次确认且提示自动备份**、自启失败如实回填、备份校验失败额外警告、WAL 合并后才开目录、**「关于与更新」只有一个标题且版本号不重复** |
+| `src/components/SettingsDrawer.test.tsx` | 46 | **恢复必二次确认且提示自动备份**、自启失败如实回填、备份校验失败额外警告、WAL 合并后才开目录、**「关于与更新」只有一个标题且版本号不重复** |
 | `src/components/UpdateSection.test.tsx` | 28 | **「暂不更新」绝不删缓存**、重启后仍能装已下载的包、最新时清理旧包、下载失败可重试、安装失败不假装成功、下载进度与不确定进度 |
 | `src/components/CaptureOverlay.test.tsx` | 14 | **中文输入法选词时 Enter 不提交**、Shift+Enter 换行、**空内容不产生空便笺**、长内容截到 40 字 |
 | `src/components/HistoryDrawer.test.tsx` | 14 | 回滚必确认且写明「当前内容会保留」、回滚的是选中那版而非第一条、失败不关闭 |
@@ -295,9 +298,9 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 | 指标 | 数字 |
 |---|---|
-| 语句 / 行 | 97.92%（3020 / 3084） |
-| 分支 | 92.40%（1034 / 1119） |
-| 函数 | 93.75%（255 / 272） |
+| 语句 / 行 | 97.93%（3087 / 3152） |
+| 分支 | 92.26%（1062 / 1151） |
+| 函数 | 93.86%（260 / 277） |
 | `src/lib/*`（8 个文件） | **语句 / 行 / 函数 100%，分支 99.44%**（硬门槛） |
 | `Sidebar` / `TitleBar` / `HistoryDrawer` / `CaptureOverlay` | 100%（行），函数 95% / 100% / 100% / 100% |
 | `Editor` | 98.76%，分支 95.51%，函数 100% |
@@ -321,7 +324,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 - 这些归 e2e（跑真实 WebView2）+ Rust 命令层测试保证。
 
 所以不要再写「前端覆盖率 100%」—— 那只是八个纯逻辑文件的数字。
-要说「lib 层 100%，全 src 97.92%，端到端另算」。
+要说「lib 层 100%，全 src 97.93%，端到端另算」。
 
 > **口径这件事踩过六次**：第一次只统计 5 个文件就报「100%」（真实 12.7%）；
 > 第二次把组件加进来报 51.5%；第三次报 84.5% 但 `include` 里**漏了 `App.tsx`**；
@@ -359,7 +362,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### Rust 测试
 
-130 条，分两层（`cargo test --lib -- --list` 汇总）。
+137 条，分两层（`cargo test --lib -- --list` 汇总）。
 
 > **有两条的「通过」可能是空跑，别被 130 这个数字骗了。**
 > `core/update.rs` 的 `check_live_release` 与 `download_live_installer` 要真连 GitHub，
@@ -375,6 +378,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `core/text.rs` | 8 | 标题提取（去 Markdown 前缀、跳过空行、截断）、待办计数、摘要多字节处理 |
 | `core/hotkey.rs` | 4 | 快捷键别名归一（control/option/win）、空串=关闭、拒绝纯修饰键、只认按下不认松开 |
 | `core/import.rs` | 17 | **编码嗅探三段式（BOM → 严格 UTF-8 → GB18030）**、真实 GBK / UTF-16 文件往返、CRLF 归一、**行首缩进必须保留（缩进是嵌套待办的语义）**、扩展名与大小上限、**批量导入中坏文件不拖累好文件** |
+| `core/autobackup.rs` | 7 | 到期判定（无备份必须备份、24 小时内不重复）、**按文件名保留最近 7 份**、`latest()` 取 mtime 最新、目录缺失不报错、文件名定长可排序 |
 | `core/update.rs` | 48 | 版本比较（多位数字、v 前缀、预发布后缀）、资产挑选不误匹配相邻版本、SHA256 已知向量、**真实 tauri 签名的通过与被篡改拒绝**、pending 缓存的往返/失效/清理、**NSIS 钩子与 `installerHooks` 配置的静态断言（重启逻辑在 .nsh 里，只能靠它守住）**、真实网络检查更新 |
 | `commands_test.rs` | 16 | 命令层的**参数默认值语义**、**`allow_empty` 漏传时维持严格校验**、`list` 空串/纯空格等价于不筛选、错误文案可读性、提醒状态迁移、整库导出的文件名清洗、备份恢复异常路径 |
 | `commands.rs` 内联 `txt_tests` | 6 | `render_txt` 的三个易错判断：**标题是否重复**、**换行归一（CRLF 输入不能变成 `\r\r\n`）**、**BOM 必带**；外加空标题、尾随空白折叠、中文 + emoji 往返 |
@@ -448,14 +452,14 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 | 层面 | 结果 | 是否在 CI |
 |---|---|---|
-| 前端单元测试 | 589 / 589 | ✅ |
+| 前端单元测试 | 601 / 601 | ✅ |
 | lib 层覆盖率 | 语句/行/函数 100%，分支 99.44%（门槛 ≥95%） | ✅ 硬门槛 |
-| 全 src 覆盖率 | 97.92%（含 App.tsx，不设门槛） | ✅ 仅统计 |
-| Rust 测试 | 130 / 130 | ✅ |
-| 端到端（debug 版） | 59 / 59 | ✅ |
+| 全 src 覆盖率 | 97.93%（含 App.tsx，不设门槛） | ✅ 仅统计 |
+| Rust 测试 | 137 / 137 | ✅ |
+| 端到端（debug 版） | 60 / 60 | ✅ |
 | 备份恢复专项 | 14 / 14 | ✅ |
-| 端到端（release exe） | 59 / 59 | 手动 |
-| 端到端（NSIS 安装后的程序） | 59 / 59 | 手动 |
+| 端到端（release exe） | 60 / 60 | 手动 |
+| 端到端（NSIS 安装后的程序） | 60 / 60 | 手动 |
 | `tsc --noEmit` | 零错误 | ✅ |
 | `cargo check` | 零告警 | ✅ |
 | 产物校验 | 6 / 6 | ✅ |
@@ -464,6 +468,24 @@ npm run verify:bundle        # 打包产物校验（6 项）
 > release exe 与安装后的程序仍需手动各跑一遍。debug 能过不代表交付物能过 ——
 > 资源路径、图标、权限清单在 release 下才最终确定，白屏 bug 就只在 release 里出现。
 > 这两项因为要装 NSIS 包、依赖 GitHub 下载，没塞进流水线。
+
+### 性能基线
+
+**先有数字，再谈"丝滑"。** 这几项由 `src/lib/perf.ts` 打点，e2e 每次跑完会打印，
+不需要额外工具（它只把数字打出来，**不做断言** —— 不同机器差异太大，
+断言会把 e2e 变成会随机变红的性能测试）。
+
+| 指标 | 本机实测（v0.1.9，Windows 11 / i7-10750H） | 含义 |
+|---|---|---|
+| boot → ready | **207 ms** | 依赖与 CSS 加载完 → 界面可用（窗口随即显示） |
+| 切换便笺 | 6 次，**均值 24 ms，最大 36 ms** | 点列表到正文就位、遮罩撤掉 |
+
+复现：`npm run e2e:dev`，看输出末尾的「性能基线」块。
+
+还没量的两项，诚实标出来：
+
+- **按键到字符上屏**：需要在输入路径上打点，会碰到编辑器热路径，暂不做
+- **连续运行 8 小时内存增长**：需要挂着跑，不进自动化
 
 ## 发版
 
