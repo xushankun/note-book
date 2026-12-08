@@ -7,6 +7,7 @@
  *                                       └─ 出错 ────► error
  *
  *   downloading ──成功──► ready ──┬─「立即更新」──► installing ──► 进程退出
+ *                                 │                              └─ 安装器重启应用
  *                                 └─「暂不更新」──► ready（缓存保留）
  *
  * 关键约束：ready 状态必须能从磁盘恢复。用户在下载完关掉应用、
@@ -207,7 +208,10 @@ export function UpdateSection({ store, currentVersion }: Props) {
     setError(null)
     try {
       await api.installUpdate()
-      actions.toast('正在安装更新', '应用即将关闭，安装完成后请重新打开')
+      // 安装器会自己重启应用（NSIS 的 /R），不需要用户再去托盘点一次。
+      // 这句提示要如实说明「会自己回来」，否则用户会以为得手动打开，
+      // 甚至在安装过程中重复点开旧版本。
+      actions.toast('正在安装更新', '应用会自动重启，稍等一下')
       // 给 toast 一点时间渲染，再退出。安装器已经在跑了，
       // 这里只是让本进程让出 exe 的占用。
       //
@@ -339,7 +343,7 @@ export function UpdateSection({ store, currentVersion }: Props) {
             </button>
           </div>
           <div className="upd-hint">
-            点「立即更新」后应用会关闭并自动完成安装，重新打开即是新版本。便笺数据不受影响。
+            点「立即更新」后应用会自动关闭、完成安装并重新启动，稍等一下就是新版本。便笺数据不受影响。
           </div>
         </div>
       )}
@@ -348,7 +352,9 @@ export function UpdateSection({ store, currentVersion }: Props) {
       {phase === 'installing' && (
         <div className="upd-panel upd-ok">
           <div className="upd-title">正在安装…</div>
-          <div className="upd-sub">应用即将关闭，请稍候重新打开。</div>
+          <div className="upd-sub">
+            应用会自动关闭完成安装，然后自己重新启动，稍等一下就好。
+          </div>
         </div>
       )}
 

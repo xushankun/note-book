@@ -704,16 +704,32 @@ fn fetch_sig_text(url: &str) -> AppResult<String> {
 
 // ---------- 安装 ----------
 
+/// 传给 NSIS 安装器的参数。
+///
+/// `/UPDATE` —— 声明这是更新而非全新安装，跳过「清空旧数据目录」与
+///              「删注册表卸载项」的分支（见 Tauri 模板里的 $UpdateMode）。
+/// `/S`      —— 静默安装，不弹向导。
+/// `/R`      —— **安装完成后自动重新启动应用**。
+///
+/// 为什么以前不加 `/R`：注释里当时的理由是「新进程立刻拉起，可能撞上
+/// 还没退干净的旧进程，与单实例插件打架」。这个担心其实不成立 ——
+/// 安装器要覆盖 `notes-book.exe`，旧进程还在跑时文件被锁、覆盖会失败。
+/// 换句话说：**只要安装成功走到 `.onInstSuccess`，旧进程就一定已经退出**。
+/// 所以 Tauri 在那一刻用 `RunAsUser` 拉起的新进程必然是唯一实例。
+///
+/// 代价是用户得自己去托盘或开始菜单再点一次 —— 明明刚点过「立即更新」，
+/// 却要再找一个入口把应用打开，这一步纯属多余。
+///
+/// 注意 `/R` 只对静默/被动模式生效（Tauri 模板里 .onInstSuccess 的判断），
+/// 图形向导本来就有「运行应用」勾选框。我们全程静默，所以必须显式传。
+fn installer_args() -> [&'static str; 3] {
+    ["/S", "/UPDATE", "/R"]
+}
+
 /// 启动安装器并让本进程退出。
 ///
-/// 用 NSIS 的两个参数：
-///   /UPDATE  声明这是更新而非全新安装 —— 它会跳过「清空旧数据目录」
-///            与「删注册表卸载项」的分支，见 installer.nsi 的 $UpdateMode。
-///   /S       静默安装，不弹向导。
-///
-/// 不加 /R：本进程退出后让用户在托盘/开始菜单自己打开。
-/// 自动重启会与单实例插件打架（新进程起来时旧进程可能还没完全退干净），
-/// 而 /R 是 RunAsUser 立刻拉起，抢跑概率不低。让用户手动点一下更稳。
+/// 不加 `/ARGS`：那是把参数转发给重启后的应用，这里没有要传的。
+/// 也不加 `/P`（被动模式）：那个会显示进度条窗口，静默更新不需要。
 ///
 /// 注意：调用后本进程必须退出，否则安装器无法覆盖正在运行的 exe。
 pub fn install(pending: &PendingUpdate) -> AppResult<()> {
@@ -730,7 +746,7 @@ pub fn install(pending: &PendingUpdate) -> AppResult<()> {
     verify_sha256(exe, pending.sha256.as_deref())?;
 
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(["/S", "/UPDATE"]);
+    cmd.args(installer_args());
     crate::core::platform::hide_window(&mut cmd);
 
     cmd.spawn()
@@ -1220,6 +1236,86 @@ mod tests {
     ///
     /// 样本不存在时跳过（CI 上没打包就没这个文件），但本地发版前必须跑过。
     ///
+    // ---------- 安装参数 ----------
+
+    /// `/R` 必须在参数里。
+    ///
+    /// 这条是给「点立即更新后要手动再打开应用」那个体验兜底的：
+    /// 少了 `/R`，NSIS 装完就默默结束，用户得自己去找托盘图标。
+    /// 参数是字符串数组，漏了不会有任何编译错误或运行时报错 ——
+    /// 只能靠测试钉住。
+    #[test]
+    fn installer_args_requests_restart() {
+        let args = installer_args();
+        assert!(args.contains(&"/R"), "缺少 /R 就不会自动重启，实际：{args:?}");
+    }
+
+    /// 静默 + 更新模式也不能丢，否则会弹出安装向导、
+    /// 或者走「全新安装」分支把用户数据目录清掉。
+    #[test]
+    fn installer_args_keeps_silent_and_update() {
+        let args = installer_args();
+        assert!(args.contains(&"/S"), "缺 /S 会弹安装向导");
+        assert!(args.contains(&"/UPDATE"), "缺 /UPDATE 会按全新安装处理，可能清数据");
+    }
+
+    /// 不需要被动模式（那会显示进度条窗口）和 /ARGS（没有要转发的参数）。
+    #[test]
+    fn installer_args_has_no_extra_flags() {
+        let args = installer_args();
+        assert_eq!(args.len(), 3, "参数个数变了要重新确认每个的作用：{args:?}");
+        assert!(!args.contains(&"/P"), "/P 会显示进度条窗口");
+        assert!(!args.contains(&"/ARGS"), "/ARGS 需要跟值，这里没有");
+    }
+
+    /// 安装包不存在时要报可读的错，而不是 panic 或静默成功。
+    #[test]
+    fn install_missing_installer_reports_error() {
+        let p = PendingUpdate {
+            version: "0.1.9".into(),
+            installer: std::env::temp_dir()
+                .join("nb_no_such_installer_xyz.exe")
+                .display()
+                .to_string(),
+            size: 1,
+            sha256: None,
+            notes: String::new(),
+            downloaded_at: 0,
+        };
+        let err = install(&p).unwrap_err();
+        assert!(
+            err.to_string().contains("安装包已不存在"),
+            "错误文案应说清是包没了，实际：{err}"
+        );
+    }
+
+    /// 哈希不符时必须在启动安装器**之前**就拒绝。
+    ///
+    /// 注意这里造的是一个真实存在的 exe 路径但内容对不上哈希；
+    /// 若校验被跳过，就会真的去 spawn 这个文件（虽然是假的文本，
+    /// 启动会失败但不会造成危害）。校验先行是这条的用意。
+    #[test]
+    fn install_rejects_hash_mismatch_before_spawning() {
+        let dir = tmp_dir("install_hash");
+        let exe = dir.join("fake-setup.exe");
+        fs::write(&exe, b"not really an installer").unwrap();
+        let p = PendingUpdate {
+            version: "0.1.9".into(),
+            installer: exe.display().to_string(),
+            size: b"not really an installer".len() as u64,
+            sha256: Some("00".repeat(32)),
+            notes: String::new(),
+            downloaded_at: 0,
+        };
+        let err = install(&p).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("校验") || msg.contains("SHA") || msg.contains("不一致"),
+            "应按哈希不符拒绝，实际：{msg}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// 真实网络端到端：向公开仓库查最新 release，验证
     /// GitHub API 的返回能被我们的结构体正确解析、资产能被挑出来。
     ///
