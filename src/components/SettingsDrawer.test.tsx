@@ -89,12 +89,19 @@ function fakeStore(s: Settings = settings()) {
   return { store, toasts, setSettings, setInfo }
 }
 
-function renderSettings(s: Settings = settings()) {
+function renderSettings(s: Settings = settings(), beforeRestore: () => Promise<void> = vi.fn().mockResolvedValue(undefined)) {
   const { store, toasts, setSettings, setInfo } = fakeStore(s)
   const onClose = vi.fn()
   const onRestored = vi.fn()
-  const utils = render(<SettingsDrawer store={store} onClose={onClose} onRestored={onRestored} />)
-  return { ...utils, toasts, setSettings, setInfo, onClose, onRestored }
+  const utils = render(
+    <SettingsDrawer
+      store={store}
+      onClose={onClose}
+      onRestored={onRestored}
+      beforeRestore={beforeRestore}
+    />,
+  )
+  return { ...utils, toasts, setSettings, setInfo, onClose, onRestored, beforeRestore }
 }
 
 beforeEach(() => {
@@ -342,6 +349,69 @@ describe('SettingsDrawer 从备份恢复', () => {
 
     await waitFor(() => expect(String(toasts.at(-1)?.[0])).toContain('恢复失败'))
     expect(onRestored).not.toHaveBeenCalled()
+  })
+
+  /* ---------- 落盘顺序（防静默丢数据）----------
+   *
+   * 这几条的背景：用户敲完字、600ms 防抖还没到就点恢复，那段文字只在内存里。
+   * `restore_backup` 是**整库文件替换**、不做合并，连恢复前自动生成的
+   * 那份备份也不包含它 —— 丢了就再也找不回来。
+   *
+   * 所以这里断言的不是「flush 被调用过」，而是**它在 restoreBackup 之前**。
+   * 顺序反了等于没做：内容早已随旧库一起被替换掉了。
+   */
+  it('覆盖数据库前必须先 flush 未落盘内容', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const order: string[] = []
+    const beforeRestore = vi.fn().mockImplementation(async () => {
+      order.push('flush')
+    })
+    api.restoreBackup.mockImplementation(async () => {
+      order.push('restore')
+      return { noteCount: 12, autoBackup: 'D:/data/pre-restore.nbbackup' }
+    })
+
+    renderSettings(settings(), beforeRestore)
+    fireEvent.click(screen.getByText('从备份恢复'))
+
+    await waitFor(() => expect(api.restoreBackup).toHaveBeenCalled())
+    expect(beforeRestore).toHaveBeenCalled()
+    expect(order).toEqual(['flush', 'restore'])
+  })
+
+  it('用户取消确认时不 flush（不打扰落盘队列）', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const beforeRestore = vi.fn().mockResolvedValue(undefined)
+    renderSettings(settings(), beforeRestore)
+
+    fireEvent.click(screen.getByText('从备份恢复'))
+
+    await waitFor(() => expect(window.confirm).toHaveBeenCalled())
+    expect(beforeRestore).not.toHaveBeenCalled()
+    expect(api.restoreBackup).not.toHaveBeenCalled()
+  })
+
+  it('没选文件时不 flush', async () => {
+    dlg.open.mockResolvedValue(null)
+    const beforeRestore = vi.fn().mockResolvedValue(undefined)
+    renderSettings(settings(), beforeRestore)
+
+    fireEvent.click(screen.getByText('从备份恢复'))
+
+    await waitFor(() => expect(dlg.open).toHaveBeenCalled())
+    expect(beforeRestore).not.toHaveBeenCalled()
+  })
+
+  it('flush 失败就不该继续覆盖数据库', async () => {
+    // 冲不出队列说明内存里还有没存下的字。此时覆盖等于直接烧掉它。
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const beforeRestore = vi.fn().mockRejectedValue(new Error('磁盘已满'))
+    const { toasts } = renderSettings(settings(), beforeRestore)
+
+    fireEvent.click(screen.getByText('从备份恢复'))
+
+    await waitFor(() => expect(String(toasts.at(-1)?.[0])).toContain('恢复失败'))
+    expect(api.restoreBackup).not.toHaveBeenCalled()
   })
 })
 

@@ -64,11 +64,22 @@ export default function App() {
     return () => clearTimeout(t)
   }, [state.loading])
 
-  /* ---------- 搜索/筛选后，让编辑区跟随结果 ----------
-   * 若当前打开的便笺已不在筛选结果里（比如搜「金桥」后结果只剩另一条），
-   * 编辑区还停在旧便笺会让用户以为「搜到的东西和正文对不上」。
-   * 这里自动切到结果第一条；结果为空时清空编辑区。 */
+  /* ---------- 让编辑区跟随列表 ----------
+   * 若当前打开的便笺已不在列表结果里，编辑区还停在旧便笺会让用户以为
+   * 「列表里的东西和正文对不上」。这里自动切到结果第一条；结果为空时清空编辑区。
+   *
+   * **依赖为什么是 id 签名而不是条数**：原先用 `state.notes.length`，
+   * 只要条数不变就完全不重跑。恢复备份正好踩中这个坑 —— 整库被换掉、
+   * 条数常常恰好相同，于是编辑区仍停在一个新库里**不存在的 id** 上，
+   * 用户接着编辑、保存时才报「未找到」，或者内容写进一条幽灵记录。
+   * 换成 id 拼接后，任何「换了一批便笺」的变化都会被发现
+   * （恢复备份、拖放导入、删除、撤销删除都覆盖到）。
+   *
+   * 不会因此把用户点选强行拉回：下面 `stillThere` 一旦命中就 return，
+   * 只要当前便笺还在列表里，重跑多少次都不动它。
+   */
   const filterKey = `${state.query}\u0000${state.filterColor ?? ''}`
+  const listIdKey = state.notes.map((n) => n.id).join('\u0000')
   useEffect(() => {
     if (state.loading || state.fatal) return
     const list = state.notes
@@ -89,9 +100,9 @@ export default function App() {
         /* 切换失败不打断搜索 */
       }
     })()
-    // 只在筛选条件变化时跑，避免用户点选后被强行拉回
+    // filterKey / listIdKey 已完整表达「要不要重跑」，其余有意不列入
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterKey, state.notes.length, state.loading])
+  }, [filterKey, listIdKey, state.loading])
 
   /* ---------- 选中便笺 ---------- */
   const select = useCallback(
@@ -154,6 +165,13 @@ export default function App() {
   const doDelete = useCallback(
     async (id: string, title: string) => {
       try {
+        // 先落盘再删。
+        //
+        // 删除时后端会把「库里那一版」存进历史版本，供恢复。但如果用户
+        // 刚敲完字、600ms 防抖还没到，库里那一版缺最后几秒的内容 ——
+        // 存进历史的也是缺的，回收站恢复出来照样少一截。
+        // 这行和 `select` 里的 flush 是同一个理由。
+        await autosave.flush()
         await api.deleteNote(id)
         actions.setUndo({ id, title })
         await actions.reload()
@@ -173,7 +191,7 @@ export default function App() {
         actions.toast('删除失败', String(e))
       }
     },
-    [actions, currentId, state.notes],
+    [actions, autosave, currentId, state.notes],
   )
 
   /* ---------- 撤销删除 ---------- */
@@ -572,6 +590,9 @@ export default function App() {
         <SettingsDrawer
           store={store}
           onClose={() => setSettingsOpen(false)}
+          // flush 必须发生在 restoreBackup 之前：它换掉整个库。
+          // 顺序反了就等于没做 —— 内容早已随旧库一起被替换掉。
+          beforeRestore={() => autosave.flush()}
           onRestored={() => void actions.reload()}
         />
       )}

@@ -65,6 +65,7 @@ const api = vi.hoisted(() => ({
   dropEmptyDrafts: vi.fn(),
   exportNoteTxt: vi.fn(),
   importFiles: vi.fn(),
+  restoreBackup: vi.fn(),
 }))
 vi.mock('./lib/api', () => ({ api }))
 
@@ -274,6 +275,7 @@ beforeEach(() => {
   // 默认"没导入任何东西"：绝大多数用例不关心导入，
   // 不 reset 会让上一个用例的调用记录漏到下一个（表现是 not.toHaveBeenCalled 失败）。
   api.importFiles.mockReset().mockResolvedValue({ imported: [], errors: [] })
+  api.restoreBackup.mockReset().mockResolvedValue({ noteCount: 3, autoBackup: 'D:/data/pre.nbbackup' })
   // 保存框默认返回"用户取消"。不 reset 的话上一个用例
   // mockResolvedValue 的路径会漏到下一个用例里。
   dialog.save.mockReset().mockResolvedValue(undefined)
@@ -551,6 +553,27 @@ describe('App 删除与撤销', () => {
     expect(actions.setUndo).toHaveBeenCalledWith({ id: 'n1', title: '会议' })
   })
 
+  it('删之前必须先落盘，否则历史版本缺最后几秒', async () => {
+    // 后端删除时会把「库里那一版」存成历史版本供恢复。若防抖没到就删，
+    // 库里那一版是旧的 —— 存进历史、再从回收站恢复出来，都少一截。
+    const order: string[] = []
+    h.autosave.flush.mockImplementation(async () => {
+      order.push('flush')
+    })
+    api.deleteNote.mockImplementation(async () => {
+      order.push('delete')
+    })
+    setStore({ current: note('n1'), notes: [summary('n1')] })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('删除（可撤销）'))
+    fireEvent.click(screen.getByText('删除'))
+
+    await waitFor(() => expect(api.deleteNote).toHaveBeenCalled())
+    expect(h.autosave.flush).toHaveBeenCalled()
+    expect(order).toEqual(['flush', 'delete'])
+  })
+
   it('删掉当前便笺后自动切到下一条', async () => {
     const { actions } = setStore({
       current: note('n1'),
@@ -678,6 +701,49 @@ describe('App 选中与搜索跟随', () => {
       query: '标题',
     })
     render(<App />)
+    expect(actions.setCurrent).not.toHaveBeenCalled()
+  })
+
+  /* ---------- 列表被整体换掉时，编辑区也必须跟上 ----------
+   *
+   * 原先这里用 `state.notes.length` 当依赖，条数不变就完全不重跑。
+   * 恢复备份正好踩中：整库被换成另一批便笺、条数常常恰好相同，
+   * 于是编辑区停在一个新库里**不存在的 id** 上 ——
+   * 用户接着编辑，保存时报「未找到」，或者内容写进一条幽灵记录。
+   */
+  it('条数相同但换了一批便笺时，编辑区切到新的第一条', async () => {
+    const { store, actions } = setStore({
+      current: note('old'),
+      notes: [summary('old')],
+    })
+    const { rerender } = render(<App />)
+    // 首次挂载时 current 还在列表里，不该动
+    expect(actions.setCurrent).not.toHaveBeenCalled()
+
+    // 模拟「恢复备份」：整库换成另一条，**条数仍是 1**
+    ;(store as { state: { notes: unknown[]; current: unknown } }).state.notes = [summary('fresh')]
+    ;(store as { state: { notes: unknown[]; current: unknown } }).state.current = note('old')
+    rerender(<App />)
+
+    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('fresh'))
+    expect(actions.setCurrent).toHaveBeenCalled()
+  })
+
+  it('只是内容变了、id 没变时不动（避免打字过程中被重置）', async () => {
+    const { store, actions } = setStore({
+      current: note('n1'),
+      notes: [summary('n1')],
+    })
+    const { rerender } = render(<App />)
+
+    // updatedAt 变了但 id 集合没变 —— 这是正常编辑的产物
+    ;(store as { state: { notes: unknown[] } }).state.notes = [
+      summary('n1', { updatedAt: 999 }),
+    ]
+    rerender(<App />)
+
+    // 给 flush 留出微任务时间，确认确实没走切换分支
+    await Promise.resolve()
     expect(actions.setCurrent).not.toHaveBeenCalled()
   })
 })
@@ -862,6 +928,42 @@ describe('App 右键菜单与抽屉', () => {
 
     fireEvent.click(screen.getByTitle('设置'))
     await waitFor(() => expect(screen.getByRole('dialog', { name: '设置' })).toBeTruthy())
+  })
+
+  it('点设置能打开抽屉，且「从备份恢复」真的是先 flush 再覆盖', async () => {
+    // 这一条测的是 **App 传给 SettingsDrawer 的 `beforeRestore` 到底是不是
+    // `autosave.flush`**。
+    //
+    // SettingsDrawer.test.tsx 已经证明「抽屉会在覆盖之前调用 beforeRestore」，
+    // 但那用的是 spy —— 只能证明抽屉守约，证明不了 App 传进去的不是空函数。
+    // 一旦有人把接线写成 `beforeRestore={() => {}}`，那 42 条照样全绿，
+    // 而线上依然静默丢数据。所以这里从点「设置」一路点到「从备份恢复」。
+    const order: string[] = []
+    h.autosave.flush.mockImplementation(async () => {
+      order.push('flush')
+    })
+    api.restoreBackup.mockImplementation(async () => {
+      order.push('restore')
+      return { noteCount: 3, autoBackup: 'D:/data/pre.nbbackup' }
+    })
+    const yes = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    dialog.open.mockResolvedValue('D:/data/x.nbbackup')
+    setStore({ notes: [summary('n1')] })
+    render(<App />)
+
+    // 挂载时「编辑区跟随列表」的 effect 会因为 current 为空而自动选中
+    // 第一条，那里也 flush 一次。它属于启动流程，与本用例要验的
+    // 「覆盖数据库前 flush」不是一回事 —— 等它落定后再开始记录，
+    // 否则 order 里会多出一个不相干的 flush，把断言变成靠数个数。
+    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n1'))
+    order.length = 0
+
+    fireEvent.click(screen.getByTitle('设置'))
+    fireEvent.click(await screen.findByText('从备份恢复'))
+
+    await waitFor(() => expect(api.restoreBackup).toHaveBeenCalledWith('D:/data/x.nbbackup'))
+    expect(order).toEqual(['flush', 'restore'])
+    yes.mockRestore()
   })
 
   it('点回收站能打开回收站抽屉', async () => {
