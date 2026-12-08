@@ -71,10 +71,15 @@ const pending = (over: Partial<PendingUpdate> = {}): PendingUpdate => ({
   ...over,
 })
 
-function renderSection(current = '0.1.1') {
+function renderSection(
+  current = '0.1.1',
+  flushPending: () => Promise<void> = vi.fn().mockResolvedValue(undefined),
+) {
   const { store, toasts } = fakeStore()
-  const r = render(<UpdateSection store={store} currentVersion={current} />)
-  return { ...r, toasts }
+  const r = render(
+    <UpdateSection store={store} currentVersion={current} flushPending={flushPending} />,
+  )
+  return { ...r, toasts, flushPending }
 }
 
 beforeEach(() => {
@@ -327,6 +332,43 @@ describe('UpdateSection 待安装', () => {
     })
   })
 
+  it('退出前先落盘，再退出进程', async () => {
+    // 这条路径的窗口很小，但丢内容不可恢复：quit_for_update 直接 exit(0)。
+    // 断言顺序，因为反过来的话内容已经随进程一起没了。
+    const order: string[] = []
+    const flushPending = vi.fn().mockImplementation(async () => {
+      order.push('flush')
+    })
+    api.pendingUpdate.mockResolvedValue(pending())
+    renderSection('0.1.1', flushPending)
+    await waitFor(() => expect(screen.getByText('立即更新')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('立即更新'))
+    await waitFor(() => expect(api.installUpdate).toHaveBeenCalled())
+    api.quitForUpdate.mockImplementation(async () => {
+      order.push('quit')
+    })
+
+    await waitFor(() => expect(api.quitForUpdate).toHaveBeenCalled(), {
+      timeout: QUIT_DELAY_MS + 1500,
+    })
+    expect(order).toEqual(['flush', 'quit'])
+  })
+
+  it('落盘失败也照样退出 —— 安装器已在覆盖 exe，卡住更糟', async () => {
+    const flushPending = vi.fn().mockRejectedValue(new Error('磁盘已满'))
+    api.pendingUpdate.mockResolvedValue(pending())
+    renderSection('0.1.1', flushPending)
+    await waitFor(() => expect(screen.getByText('立即更新')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('立即更新'))
+
+    await waitFor(() => expect(api.quitForUpdate).toHaveBeenCalled(), {
+      timeout: QUIT_DELAY_MS + 1500,
+    })
+    expect(flushPending).toHaveBeenCalled()
+  })
+
   it('安装失败回到待安装态并报错，不假装成功', async () => {
     api.pendingUpdate.mockResolvedValue(pending())
     api.installUpdate.mockRejectedValue(new Error('无法启动安装程序：拒绝访问'))
@@ -393,7 +435,13 @@ describe('UpdateSection 边界', () => {
 
   it('currentVersion 为 null 时显示占位而不是 undefined', async () => {
     const { store } = fakeStore()
-    render(<UpdateSection store={store} currentVersion={null} />)
+    render(
+      <UpdateSection
+        store={store}
+        currentVersion={null}
+        flushPending={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
     expect(screen.getByText('—')).toBeTruthy()
     await waitFor(() => expect(api.pendingUpdate).toHaveBeenCalled())
   })

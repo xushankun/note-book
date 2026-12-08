@@ -32,6 +32,18 @@ interface Props {
   store: Store
   /** 当前版本，用于「已是最新」文案 */
   currentVersion: string | null
+  /**
+   * 退出进程前把未落盘的内容冲出去。
+   *
+   * 这条路径的窗口很小（要走到「立即更新」得先切到设置页，通常早就过防抖了），
+   * 但它是**不可恢复**的：`quit_for_update` 直接 `app.exit(0)`，内容只在内存里
+   * 就永远没了。所以宁可多一次 flush。
+   *
+   * 注意这里**不因为 flush 失败而放弃退出** —— 安装器已经在跑了，
+   * 卡住会留下一个正在覆盖 exe 的半成品状态，比丢最后几百毫秒更糟。
+   * 与托盘「退出应用」的处理不同：那条路失败时是要拦住退出的（见 App.tsx）。
+   */
+  flushPending: () => Promise<void>
 }
 
 type Phase = 'idle' | 'checking' | 'upToDate' | 'available' | 'downloading' | 'ready' | 'installing'
@@ -88,7 +100,7 @@ function NotesBody({ text }: { text: string }) {
   )
 }
 
-export function UpdateSection({ store, currentVersion }: Props) {
+export function UpdateSection({ store, currentVersion, flushPending }: Props) {
   const { actions } = store
   const [phase, setPhase] = useState<Phase>('idle')
   const [check, setCheck] = useState<UpdateCheck | null>(null)
@@ -219,14 +231,22 @@ export function UpdateSection({ store, currentVersion }: Props) {
       // 硬编码在组件里会让测试只能靠猜。260ms 够 React 提交一次渲染，
       // 又不至于让用户觉得点了没反应。
       window.setTimeout(() => {
-        void api.quitForUpdate().catch(() => {})
+        // 退出前先落盘。安装器已经在跑，这里失败也照退（原因见 Props 注释）。
+        void (async () => {
+          try {
+            await flushPending()
+          } catch {
+            /* 落盘失败不影响退出：安装器正在覆盖 exe，卡住更糟 */
+          }
+          void api.quitForUpdate().catch(() => {})
+        })()
       }, QUIT_DELAY_MS)
     } catch (e) {
       if (!alive.current) return
       setError(String(e))
       setPhase('ready')
     }
-  }, [actions])
+  }, [actions, flushPending])
 
   /** 暂不更新：只改 UI 状态，磁盘缓存一点不动。 */
   const postpone = useCallback(() => {

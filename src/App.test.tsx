@@ -61,6 +61,7 @@ const api = vi.hoisted(() => ({
   installUpdate: vi.fn(),
   discardUpdate: vi.fn(),
   quitForUpdate: vi.fn(),
+  exitApp: vi.fn(),
   reorderNotes: vi.fn(),
   dropEmptyDrafts: vi.fn(),
   exportNoteTxt: vi.fn(),
@@ -82,9 +83,13 @@ vi.mock('@tauri-apps/plugin-dialog', () => dialog)
 const tauri = vi.hoisted(() => ({
   listen: vi.fn(),
   captured: null as null | (() => void),
+  /** 按事件名存回调。多个监听共存时，只留最后一个会互相覆盖。 */
+  handlers: {} as Record<string, () => void>,
   onCloseRequested: vi.fn(),
   closeHandler: null as null | ((e: { preventDefault: () => void }) => void),
   hide: vi.fn(),
+  show: vi.fn(),
+  setFocus: vi.fn(),
   isMaximized: vi.fn().mockResolvedValue(false),
   onResized: vi.fn(() => Promise.resolve(() => {})),
   minimize: vi.fn(),
@@ -92,9 +97,11 @@ const tauri = vi.hoisted(() => ({
 }))
 
 vi.mock('@tauri-apps/api/event', () => ({
-  listen: (...a: unknown[]) => {
-    tauri.captured = a[1] as () => void
-    return tauri.listen(...a)
+  listen: (event: string, cb: () => void) => {
+    tauri.handlers[event] = cb
+    // 兼容既有用例：它们用 tauri.captured 触发「快速记录」
+    if (event === 'tray://capture') tauri.captured = cb
+    return tauri.listen(event, cb)
   },
 }))
 vi.mock('@tauri-apps/api/window', () => ({
@@ -103,6 +110,8 @@ vi.mock('@tauri-apps/api/window', () => ({
     onResized: tauri.onResized,
     minimize: tauri.minimize,
     toggleMaximize: tauri.toggleMaximize,
+    show: tauri.show,
+    setFocus: tauri.setFocus,
     hide: tauri.hide,
     onCloseRequested: (cb: (e: { preventDefault: () => void }) => void) => {
       tauri.closeHandler = cb
@@ -241,6 +250,7 @@ beforeEach(() => {
   h.autosave.flush.mockReset().mockResolvedValue(undefined)
   h.autosave.onChange.mockReset()
   tauri.captured = null
+  tauri.handlers = {}
   tauri.closeHandler = null
   // webview.fire 必须清掉：它是模块级变量，不清的话下个用例
   // 的 waitWebview 会立刻通过，然后拿上个用例已卸载实例的回调去 fire，
@@ -276,6 +286,7 @@ beforeEach(() => {
   // 不 reset 会让上一个用例的调用记录漏到下一个（表现是 not.toHaveBeenCalled 失败）。
   api.importFiles.mockReset().mockResolvedValue({ imported: [], errors: [] })
   api.restoreBackup.mockReset().mockResolvedValue({ noteCount: 3, autoBackup: 'D:/data/pre.nbbackup' })
+  api.exitApp.mockReset().mockResolvedValue(undefined)
   // 保存框默认返回"用户取消"。不 reset 的话上一个用例
   // mockResolvedValue 的路径会漏到下一个用例里。
   dialog.save.mockReset().mockResolvedValue(undefined)
@@ -984,6 +995,42 @@ describe('App 右键菜单与抽屉', () => {
 })
 
 describe('App 托盘与关窗', () => {
+  it('托盘「退出应用」必须先落盘再退出', async () => {
+    // 断言顺序而不是「flush 被调用过」：反过来的话内容已经随进程一起没了，
+    // 调用过也算丢数据。
+    const order: string[] = []
+    h.autosave.flush.mockImplementation(async () => {
+      order.push('flush')
+    })
+    api.exitApp.mockImplementation(async () => {
+      order.push('exit')
+    })
+    setStore()
+    render(<App />)
+
+    await waitFor(() => expect(tauri.handlers['tray://quit-requested']).toBeTypeOf('function'))
+    act(() => tauri.handlers['tray://quit-requested']?.())
+
+    await waitFor(() => expect(api.exitApp).toHaveBeenCalled())
+    expect(order).toEqual(['flush', 'exit'])
+  })
+
+  it('落盘失败时不退出，把窗口叫回来并提示', async () => {
+    // PRD FR-13.6：落盘失败要阻止退出。宁可让用户再点一次，
+    // 也不能在他不知情的情况下把内容丢掉。
+    h.autosave.flush.mockRejectedValue(new Error('磁盘已满'))
+    const { actions } = setStore()
+    render(<App />)
+
+    await waitFor(() => expect(tauri.handlers['tray://quit-requested']).toBeTypeOf('function'))
+    act(() => tauri.handlers['tray://quit-requested']?.())
+
+    await waitFor(() => expect(actions.toast).toHaveBeenCalledWith(expect.stringContaining('已取消退出'), expect.anything()))
+    expect(api.exitApp).not.toHaveBeenCalled()
+    expect(tauri.show).toHaveBeenCalled()
+    expect(tauri.setFocus).toHaveBeenCalled()
+  })
+
   it('托盘「记一条」事件会打开快速记录浮层', async () => {
     setStore()
     render(<App />)

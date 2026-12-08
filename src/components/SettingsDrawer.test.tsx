@@ -89,7 +89,7 @@ function fakeStore(s: Settings = settings()) {
   return { store, toasts, setSettings, setInfo }
 }
 
-function renderSettings(s: Settings = settings(), beforeRestore: () => Promise<void> = vi.fn().mockResolvedValue(undefined)) {
+function renderSettings(s: Settings = settings(), flushPending: () => Promise<void> = vi.fn().mockResolvedValue(undefined)) {
   const { store, toasts, setSettings, setInfo } = fakeStore(s)
   const onClose = vi.fn()
   const onRestored = vi.fn()
@@ -98,10 +98,10 @@ function renderSettings(s: Settings = settings(), beforeRestore: () => Promise<v
       store={store}
       onClose={onClose}
       onRestored={onRestored}
-      beforeRestore={beforeRestore}
+      flushPending={flushPending}
     />,
   )
-  return { ...utils, toasts, setSettings, setInfo, onClose, onRestored, beforeRestore }
+  return { ...utils, toasts, setSettings, setInfo, onClose, onRestored, flushPending }
 }
 
 beforeEach(() => {
@@ -363,7 +363,7 @@ describe('SettingsDrawer 从备份恢复', () => {
   it('覆盖数据库前必须先 flush 未落盘内容', async () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true)
     const order: string[] = []
-    const beforeRestore = vi.fn().mockImplementation(async () => {
+    const flushPending = vi.fn().mockImplementation(async () => {
       order.push('flush')
     })
     api.restoreBackup.mockImplementation(async () => {
@@ -371,42 +371,42 @@ describe('SettingsDrawer 从备份恢复', () => {
       return { noteCount: 12, autoBackup: 'D:/data/pre-restore.nbbackup' }
     })
 
-    renderSettings(settings(), beforeRestore)
+    renderSettings(settings(), flushPending)
     fireEvent.click(screen.getByText('从备份恢复'))
 
     await waitFor(() => expect(api.restoreBackup).toHaveBeenCalled())
-    expect(beforeRestore).toHaveBeenCalled()
+    expect(flushPending).toHaveBeenCalled()
     expect(order).toEqual(['flush', 'restore'])
   })
 
   it('用户取消确认时不 flush（不打扰落盘队列）', async () => {
     vi.spyOn(window, 'confirm').mockReturnValue(false)
-    const beforeRestore = vi.fn().mockResolvedValue(undefined)
-    renderSettings(settings(), beforeRestore)
+    const flushPending = vi.fn().mockResolvedValue(undefined)
+    renderSettings(settings(), flushPending)
 
     fireEvent.click(screen.getByText('从备份恢复'))
 
     await waitFor(() => expect(window.confirm).toHaveBeenCalled())
-    expect(beforeRestore).not.toHaveBeenCalled()
+    expect(flushPending).not.toHaveBeenCalled()
     expect(api.restoreBackup).not.toHaveBeenCalled()
   })
 
   it('没选文件时不 flush', async () => {
     dlg.open.mockResolvedValue(null)
-    const beforeRestore = vi.fn().mockResolvedValue(undefined)
-    renderSettings(settings(), beforeRestore)
+    const flushPending = vi.fn().mockResolvedValue(undefined)
+    renderSettings(settings(), flushPending)
 
     fireEvent.click(screen.getByText('从备份恢复'))
 
     await waitFor(() => expect(dlg.open).toHaveBeenCalled())
-    expect(beforeRestore).not.toHaveBeenCalled()
+    expect(flushPending).not.toHaveBeenCalled()
   })
 
   it('flush 失败就不该继续覆盖数据库', async () => {
     // 冲不出队列说明内存里还有没存下的字。此时覆盖等于直接烧掉它。
     vi.spyOn(window, 'confirm').mockReturnValue(true)
-    const beforeRestore = vi.fn().mockRejectedValue(new Error('磁盘已满'))
-    const { toasts } = renderSettings(settings(), beforeRestore)
+    const flushPending = vi.fn().mockRejectedValue(new Error('磁盘已满'))
+    const { toasts } = renderSettings(settings(), flushPending)
 
     fireEvent.click(screen.getByText('从备份恢复'))
 

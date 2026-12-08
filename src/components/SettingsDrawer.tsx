@@ -19,20 +19,20 @@ interface Props {
   onClose: () => void
   onRestored: () => void
   /**
-   * 覆盖数据库之前必须调它 —— 把防抖队列里还没落盘的内容冲出去。
+   * 把防抖队列里还没落盘的内容冲出去。**所有会丢数据的动作前都要调它。**
    *
-   * 不调的话存在一条静默丢数据的路径：用户敲完字（600ms 防抖还没到），
-   * 立刻点「恢复备份」。那段文字只在内存里，而 `restore_backup` 是
-   * **整个 notes.db 文件替换**、不做合并 —— 恢复前自动生成的那份备份
-   * 也不包含它。也就是说丢了就再也找不回来，且用户毫无察觉。
+   * 目前两处：
+   *  1. 恢复备份（`restore_backup` 是整个 notes.db 文件替换、不做合并，
+   *     防抖未到点的那段文字连「恢复前自动备份」都不包含，丢了找不回来）；
+   *  2. 安装更新后退出进程（`exit_app` 直接结束，内存里的内容随之消失）。
    *
    * 由 App 注入（autosave 在 App 里创建，不在 store 里），
-   * 测试传一个 spy 就能验证它确实在覆盖之前被调用过。
+   * 测试传一个 spy 就能验证它确实在这些动作**之前**被调用过。
    */
-  beforeRestore: () => Promise<void>
+  flushPending: () => Promise<void>
 }
 
-export function SettingsDrawer({ store, onClose, onRestored, beforeRestore }: Props) {
+export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Props) {
   const { state, actions } = store
   const { settings, info } = state
   const [busy, setBusy] = useState<string | null>(null)
@@ -158,7 +158,7 @@ export function SettingsDrawer({ store, onClose, onRestored, beforeRestore }: Pr
 
       // 必须在 restoreBackup 之前：它一执行就把整个库换掉了。
       // 放在确认之后、覆盖之前 —— 取消时不必打扰落盘队列。
-      await beforeRestore()
+      await flushPending()
 
       const r = await api.restoreBackup(path)
       const info = await api.appInfo()
@@ -435,7 +435,7 @@ export function SettingsDrawer({ store, onClose, onRestored, beforeRestore }: Pr
           </div>
         </details>
 
-        <UpdateSection store={store} currentVersion={info?.version ?? null} />
+        <UpdateSection store={store} currentVersion={info?.version ?? null} flushPending={flushPending} />
       </div>
     </Drawer>
   )

@@ -141,5 +141,8 @@ export const COLOR_LABEL: Record<ColorKey, string> = {
 /** 后端事件名。与 tray.rs 的常量保持一致。 */
 export const EVENT_CAPTURE = 'tray://capture'
 
+/** 托盘点了「退出应用」。前端落盘后再调 `exit_app` 真正退出。 */
+export const EVENT_QUIT_REQUESTED = 'tray://quit-requested'
+
 /** 下载进度事件。与 commands.rs 的 EVENT_UPDATE_PROGRESS 保持一致。 */
 export const EVENT_UPDATE_PROGRESS = 'update://progress'

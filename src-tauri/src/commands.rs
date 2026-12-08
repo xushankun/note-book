@@ -555,3 +555,14 @@ pub fn discard_update(state: State<'_, AppState>) -> Result<(), String> {
 pub fn quit_for_update(app: AppHandle) {
     app.exit(0);
 }
+
+/// 真正退出进程。
+///
+/// 与 `quit_for_update` 分开，是因为两者触发时机不同：
+/// 更新退出时远端已经在跑安装器，必须尽快让出 exe；而托盘「退出应用」
+/// 要先等前端落盘。这里只负责「退」，前置的 flush 由前端在调用前完成
+/// （见 `tray::EVENT_QUIT_REQUESTED`）。
+#[tauri::command]
+pub fn exit_app(app: AppHandle) {
+    app.exit(0);
+}

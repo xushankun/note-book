@@ -190,6 +190,7 @@ pub fn run() {
             commands::install_update,
             commands::discard_update,
             commands::quit_for_update,
+            commands::exit_app,
         ])
         .run(tauri::generate_context!())
         .expect("便笺启动失败");

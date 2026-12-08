@@ -15,6 +15,19 @@ const MENU_QUIT: &str = "quit";
 
 pub const EVENT_CAPTURE: &str = "tray://capture";
 
+/// 托盘点了「退出应用」。
+///
+/// 后端不直接 `exit`，而是先请前端把防抖队列冲出去（`autosave.flush()`），
+/// 由前端调 `exit_app` 真正退出。原因见 `quit_flush_timeout` 的注释。
+pub const EVENT_QUIT_REQUESTED: &str = "tray://quit-requested";
+
+/// 等前端回应退出的最长时限。超时就自己退。
+///
+/// 为什么必须有兜底：前端可能卡死、或还没挂上监听（启动瞬间就点退出）。
+/// 没有这个时限，用户会遇到「点了退出，进程赖着不走」—— 那比丢最后几百毫秒
+/// 更让人火大，而且只能靠任务管理器。
+pub const QUIT_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// 显示并聚焦主窗。托盘单击、单实例二次启动都走这里。
 /// 显示主窗并聚焦。托盘菜单「打开主窗」「记一条」用这个。
 pub fn show_main_window(app: &AppHandle) {
@@ -85,7 +98,14 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             MENU_SHOW => show_main_window(app),
             MENU_QUIT => {
                 persist_window_now(app);
-                app.exit(0);
+                // 不直接 exit：先让前端把未落盘的内容写进库（见 EVENT_QUIT_REQUESTED）。
+                // 前端处理完会调 exit_app；这里同时起一个兜底，避免它卡死时退不出去。
+                let _ = app.emit(EVENT_QUIT_REQUESTED, ());
+                let handle = app.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(QUIT_FLUSH_TIMEOUT);
+                    handle.exit(0);
+                });
             }
             _ => {}
         })

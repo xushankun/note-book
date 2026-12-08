@@ -7,7 +7,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { api } from './lib/api'
 import { extractTitle } from './lib/text'
-import { EVENT_CAPTURE } from './types'
+import { EVENT_CAPTURE, EVENT_QUIT_REQUESTED } from './types'
 import type { ColorKey, Note } from './types'
 import { useStore } from './hooks/useStore'
 import { useAutosave } from './hooks/useAutosave'
@@ -379,6 +379,40 @@ export default function App() {
     undoDelete,
   ])
 
+  /* ---------- 托盘「退出应用」----------
+   *
+   * 后端不直接退出，而是发这个事件让前端先落盘 —— 防抖是 600ms 的，
+   * 用户敲完字立刻点退出，最后几个字只在内存里。直接 `app.exit(0)`
+   * 就是静默丢数据，而且和「恢复备份前不 flush」是同一类问题。
+   *
+   * 落盘失败时不退：把窗口叫到前台并提示导出。宁可让用户多点一次，
+   * 也不能在他不知情的情况下把内容扔掉。（PRD FR-13.6）
+   *
+   * 后端另有 3 秒兜底：这里若卡死或还没挂上监听，会强制退出。
+   */
+  useEffect(() => {
+    let alive = true
+    const un = listen(EVENT_QUIT_REQUESTED, () => {
+      if (!alive) return
+      void (async () => {
+        try {
+          await autosave.flush()
+          await api.exitApp()
+        } catch (e) {
+          if (!alive) return
+          actions.toast('内容还没写进磁盘，已取消退出', String(e))
+          const w = getCurrentWindow()
+          await w.show()
+          await w.setFocus()
+        }
+      })()
+    })
+    return () => {
+      alive = false
+      void un.then((f) => f())
+    }
+  }, [autosave, actions])
+
   /* ---------- 托盘「快速记录」事件 ---------- */
   useEffect(() => {
     let alive = true
@@ -592,7 +626,7 @@ export default function App() {
           onClose={() => setSettingsOpen(false)}
           // flush 必须发生在 restoreBackup 之前：它换掉整个库。
           // 顺序反了就等于没做 —— 内容早已随旧库一起被替换掉。
-          beforeRestore={() => autosave.flush()}
+          flushPending={() => autosave.flush()}
           onRestored={() => void actions.reload()}
         />
       )}

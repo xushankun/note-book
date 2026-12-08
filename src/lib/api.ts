@@ -139,6 +139,12 @@ export const api = {
   /** 启动安装器。返回后应立即退出进程，否则安装器覆盖不了 exe。 */
   installUpdate: () => invoke<void>('install_update'),
 
+  /**
+   * 真正退出进程。调用前必须先 `flush()` —— 这条命令只负责退，
+   * 不会替你落盘（托盘「退出应用」走的就是这条路）。
+   */
+  exitApp: () => invoke<void>('exit_app'),
+
   /** 丢掉已下载的更新（连同安装包）。 */
   discardUpdate: () => invoke<void>('discard_update'),
 
