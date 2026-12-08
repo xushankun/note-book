@@ -39,7 +39,17 @@ if (!win) {
 
 // tauri 的 --config 合并对数组是整体替换，所以这里给出完整窗口对象，
 // 直接改原对象再写整份，避免漏字段导致窗口行为变样（如 visible / decorations）。
-win.additionalBrowserArgs = `--remote-debugging-port=${port}`
+//
+// **必须保留原配置里的参数，只往后追加调试端口**。
+// 曾经这里写成 `win.additionalBrowserArgs = \`--remote-debugging-port=${port}\``，
+// 把正式配置的 `--no-sandbox` 一起抹掉了 —— 而本机 WebView2 的沙箱起不来，
+// 少了这个参数渲染进程直接不启动：窗口白屏、CDP 里 url 为空、
+// Runtime.enable 永远不返回。表现是「e2e 在锁屏后突然跑不动了」，
+// 实际跟锁屏毫无关系，是这份配置丢了参数。
+const baseArgs = win.additionalBrowserArgs || ''
+win.additionalBrowserArgs = baseArgs
+  ? `${baseArgs} --remote-debugging-port=${port}`
+  : `--remote-debugging-port=${port}`
 
 // 打开 window.__TAURI__，让测试脚本能直接拿 invoke 查数据。
 // 正式配置里关着（减小攻击面），这里只为 e2e 临时打开。
@@ -48,8 +58,30 @@ conf.app.withGlobalTauri = true
 fs.mkdirSync(OUT_DIR, { recursive: true })
 fs.writeFileSync(OUT, JSON.stringify(conf, null, 2), 'utf8')
 
+/* 自检：正式配置里有的浏览器参数，生成后必须一个都不少。
+ *
+ * 这条检查是为了拦住「改了生成逻辑、把某个参数漏掉」这类回归。
+ * 它上次真的发生过：`--no-sandbox` 被覆盖掉之后，应用不是报错，
+ * 而是**白屏 + CDP 里 url 为空 + Runtime.enable 永不返回** ——
+ * 表面上像是锁屏或环境问题，排查方向完全被带偏。
+ * 参数丢失没有任何运行时提示，所以只能在这里静态拦。 */
+const srcWin = JSON.parse(fs.readFileSync(SRC, 'utf8'))?.app?.windows?.[0] ?? {}
+const srcArgs = (srcWin.additionalBrowserArgs || '').split(/\s+/).filter(Boolean)
+const outArgs = new Set((win.additionalBrowserArgs || '').split(/\s+/).filter(Boolean))
+const lost = srcArgs.filter((a) => !outArgs.has(a))
+if (lost.length) {
+  console.error(`\n生成失败：以下浏览器参数在 e2e 配置里丢失了：\n  ${lost.join('\n  ')}`)
+  console.error('这些参数多半是应用能正常启动的前提，丢了会导致白屏且没有任何提示。')
+  process.exit(1)
+}
+if (!outArgs.has(`--remote-debugging-port=${port}`)) {
+  console.error(`\n生成失败：调试端口没有写进 additionalBrowserArgs`)
+  process.exit(1)
+}
+
 console.log(`已生成 e2e 配置：${path.relative(ROOT, OUT)}`)
 console.log(`  调试端口：${port}`)
+console.log(`  继承参数：${srcArgs.join(' ') || '（无）'}`)
 console.log(`  窗口：${win.label} ${win.width}x${win.height}`)
 console.log(`  withGlobalTauri：${conf.app.withGlobalTauri}`)
 console.log('注意：这份配置不能用于正式包。')

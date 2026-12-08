@@ -683,10 +683,12 @@ async function main() {
 
   /* ---------- 12. 数据一致性 ---------- */
   const live = await listNotes(cdp)
-  // 6 条示例 + 浮层新增 1 条 = 7。Ctrl+N 建的空便笺应被自动丢弃，故不是 8。
+  // 6 条示例 + 浮层新增 1 条 + 11.6b 导入的 2 条 = 9。Ctrl+N 建的空便笺应被自动丢弃。
+  // 导入条数从实际结果读，不写死 —— 以后给导入段加样本时不会假失败。
+  const expectTotal = 6 + 1 + imported.length
   log(
-    Array.isArray(live) && live.length === 7,
-    '便笺总数 = 6 示例 + 1 浮层新增（空草稿已丢弃）',
+    Array.isArray(live) && live.length === expectTotal,
+    `便笺总数 = 6 示例 + 1 浮层新增 + ${imported.length} 导入（空草稿已丢弃）`,
     live ? `实际 ${live.length} 条` : 'IPC 失败',
   )
 
