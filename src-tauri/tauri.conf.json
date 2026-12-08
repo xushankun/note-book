@@ -22,7 +22,8 @@
         "decorations": false,
         "transparent": false,
         "visible": false,
-        "skipTaskbar": false
+        "skipTaskbar": false,
+        "additionalBrowserArgs": "--no-sandbox --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
       }
     ],
     "security": {

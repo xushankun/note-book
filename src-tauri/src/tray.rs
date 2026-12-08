@@ -92,21 +92,68 @@ pub fn restore_window(app: &AppHandle, state: Option<WindowState>) {
     };
 
     if let (Some(width), Some(height)) = (st.width, st.height) {
-        // 0 值与超限值视为脏数据，不恢复
-        if width > 0 && height > 0 {
+        // 小于最小尺寸的值一律视为脏数据。
+        //
+        // 曾遇到 width=144 / height=19 的记录：窗口当时还是 hidden 状态就被
+        // persist 写进了库，恢复后窗口只有一条缝，用户以为「没打开」。
+        // 下限用 tauri.conf.json 的 minWidth/minHeight，比 0 判断可靠得多。
+        if width >= MIN_WIDTH && height >= MIN_HEIGHT {
             let width = width.min(3840);
             let height = height.min(2160);
             let _ = w.set_size(tauri::PhysicalSize::new(width, height));
         }
     }
 
+    // 坐标校验：必须落在某块显示器上，否则不恢复。
+    //
+    // -32000 是 Windows 表示「窗口已隐藏」的哨兵值。窗口 visible:false 时被
+    // 写进库，下次启动就恢复到屏幕外——任务栏有图标、Alt+Tab 看得到，
+    // 但整块窗口都在可视区域之外，表现为「点了没反应」。
+    // 拔掉外接显示器后旧坐标同样会落到屏幕外，这里一并兜住。
     if let (Some(x), Some(y)) = (st.x, st.y) {
-        let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+        if is_position_on_screen(&w, x, y) {
+            let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+        }
     }
 
     if st.maximized {
         let _ = w.maximize();
     }
+}
+
+/// 恢复窗口时的尺寸下限，与 tauri.conf.json 的 minWidth/minHeight 保持一致。
+const MIN_WIDTH: u32 = 640;
+const MIN_HEIGHT: u32 = 420;
+
+/// Windows 隐藏窗口时使用的哨兵坐标，小于此值一律视为「不可见位置」。
+const HIDDEN_COORD_SENTINEL: i32 = -30000;
+
+/// 判断保存的坐标是否真的落在某块显示器内。
+///
+/// 拿窗口当前的显示器列表逐个比对，而不是只信主显示器：双屏用户把窗口放在
+/// 副屏是常见用法，只校验主屏会把他精心摆的位置每次都重置掉。
+fn is_position_on_screen(w: &WebviewWindow, x: i32, y: i32) -> bool {
+    // 哨兵值直接否决，省一次显示器枚举
+    if x <= HIDDEN_COORD_SENTINEL || y <= HIDDEN_COORD_SENTINEL {
+        return false;
+    }
+
+    let monitors = match w.available_monitors() {
+        Ok(m) => m,
+        // 拿不到显示器信息时不阻拦：宁可恢复到一个可能不对的位置，
+        // 也好过每次都把用户的窗口位置丢掉。
+        Err(_) => return true,
+    };
+
+    monitors.iter().any(|m| {
+        let pos = m.position();
+        let size = m.size();
+        let right = pos.x.saturating_add(size.width as i32);
+        let bottom = pos.y.saturating_add(size.height as i32);
+        // 只要窗口左上角落在显示器范围内就接受。不做「必须完整可见」的严格判断：
+        // 窗口比屏幕大时（小屏笔记本）会永远不满足，反而变成不恢复。
+        x >= pos.x && x < right && y >= pos.y && y < bottom
+    })
 }
 
 /// 窗口移动/缩放时把状态写库。
@@ -124,6 +171,25 @@ pub fn persist_window_state(app: &AppHandle, window: &WebviewWindow) {
 
     // 最小化时 inner_size 会返回 0，此时不要覆盖已保存的有效值
     if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    // 隐藏状态下不落盘。
+    //
+    // 窗口配置为 visible:false，等前端就绪才 show。若在 show 之前触发了
+    // Resized/Moved（含启动时 restore 自己的 set_size），此时 inner_size 和
+    // outer_position 都不可信：实测会记下 width=144 / height=19 与
+    // (-32000,-32000)，下次启动就恢复成屏幕外的一条缝。
+    // 这是「装完点了没反应」的直接成因，比坐标校验更靠前，必须在这里拦住。
+    if !window.is_visible().unwrap_or(true) {
+        return;
+    }
+
+    // 尺寸与位置双重校验，与 restore_window 的口径一致
+    if inner.width < MIN_WIDTH || inner.height < MIN_HEIGHT {
+        return;
+    }
+    if pos.x <= HIDDEN_COORD_SENTINEL || pos.y <= HIDDEN_COORD_SENTINEL {
         return;
     }
 

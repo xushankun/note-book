@@ -120,7 +120,10 @@ pub fn run() {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(2500));
                     if let Some(w) = h.get_webview_window("main") {
-                        if !w.is_visible().unwrap_or(true) {
+                        // unwrap_or(false)：查询失败时按「不可见」处理，宁可多显示一次。
+                        // 原来写的 true 是反的——最需要兜底的场景（窗口系统出问题、
+                        // is_visible 报错）恰好被当成「已经可见」，兜底直接跳过。
+                        if !w.is_visible().unwrap_or(false) {
                             eprintln!("[notes-book] 前端未上报就绪，强制显示窗口");
                             let _ = w.show();
                         }
