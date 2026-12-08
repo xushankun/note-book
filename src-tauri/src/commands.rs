@@ -93,6 +93,25 @@ pub fn toggle_pin(state: State<'_, AppState>, id: String) -> Result<bool, String
     with_db(&state, |db| db.toggle_pin(&id))
 }
 
+/// 拖动排序：传入拖动结束后**当前列表从上到下**的 id 顺序。
+///
+/// 传整段顺序而不是「从哪挪到哪」，是因为后者要靠前端算插入点，
+/// 前端算错（比如拖到列表末尾）就会静默写错位置；而整段顺序是
+/// 用户眼睛看到的结果，写进库就是那个结果。
+#[tauri::command]
+pub fn reorder_notes(state: State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
+    with_db(&state, |db| db.reorder(&ids))
+}
+
+/// 清掉没写过一个字的空白草稿（Ctrl+N 开了白纸又切走的情况）。
+///
+/// `keep` 是当前正在编辑的那条 —— 必须豁免，否则用户刚新建就被清掉。
+/// 返回清掉的条数；0 表示没什么可清，前端不必刷新。
+#[tauri::command]
+pub fn drop_empty_drafts(state: State<'_, AppState>, keep: Option<String>) -> Result<i64, String> {
+    with_db(&state, |db| db.drop_empty_drafts(keep.as_deref()))
+}
+
 // ---------- 提醒 ----------
 
 #[tauri::command]
@@ -144,8 +163,18 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
 }
 
 #[tauri::command]
-pub fn update_settings(state: State<'_, AppState>, settings: Settings) -> Result<Option<String>, String> {
+pub fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: Settings,
+) -> Result<Option<String>, String> {
     let autostart = settings.autostart;
+    let global_shortcut = settings.global_shortcut.clone();
+
+    // 改全局快捷键前先读旧值：新键注册失败时要能回退，
+    // 否则用户把键改成了一个被占用的组合，结果连旧的也不能用了。
+    let old_shortcut = with_db(&state, |db| Ok(db.settings().global_shortcut))?;
+
     // 设置必须无条件存下来：主题/字号是用户当下就要看到效果的，
     // 不能因为「开机自启写注册表失败」而被整体回滚。
     with_db(&state, |db| db.save_settings(&settings))?;
@@ -155,6 +184,22 @@ pub fn update_settings(state: State<'_, AppState>, settings: Settings) -> Result
     if let Err(e) = crate::core::platform::set_autostart(autostart) {
         return Ok(Some(e.to_string()));
     }
+
+    // 全局快捷键：改动才重新注册。热键服务可能拒绝（被占用），
+    // 此时退回旧键并如实告知 —— 「设置里显示 Ctrl+Alt+N，实际按了没反应」
+    // 比「提示注册失败」糟得多。
+    if global_shortcut != old_shortcut {
+        match crate::core::hotkey::apply(&app, &global_shortcut) {
+            Ok(_) => {}
+            Err(e) => {
+                // 尽量把旧键恢复回去，恢复失败也不额外报错：
+                // 用户此刻最需要知道的是"新键没生效"，不是"旧键也没了"。
+                let _ = crate::core::hotkey::apply(&app, &old_shortcut);
+                return Ok(Some(e));
+            }
+        }
+    }
+
     Ok(None)
 }
 
@@ -217,14 +262,23 @@ pub fn app_info(state: State<'_, AppState>) -> Result<AppInfo, String> {
 }
 
 /// 前端就绪后调用：此时才显示窗口，避免白屏闪烁。
+///
+/// 开机自启（`--silent`）时**不显示**：登录后直接弹一个窗口盖在桌面上
+/// 是最烦人的自启行为。此时进程留在托盘，用户点图标或按全局快捷键才出现。
+///
+/// 返回 `bool`：本次是否真的把窗口显示出来了。前端可以据此知道
+/// 自己是在"静默驻留"状态，不必额外猜。
 #[tauri::command]
-pub fn frontend_ready(app: AppHandle) -> Result<(), String> {
+pub fn frontend_ready(app: AppHandle) -> Result<bool, String> {
     use tauri::Manager;
+    if crate::SILENT_START.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(false);
+    }
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.set_focus();
     }
-    Ok(())
+    Ok(true)
 }
 
 // ---------- 应用更新 ----------

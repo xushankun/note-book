@@ -55,6 +55,21 @@ export const api = {
 
   togglePin: (id: string) => invoke<boolean>('toggle_pin', { id }),
 
+  /**
+   * 拖动排序：传拖动结束后**当前列表从上到下**的完整 id 顺序。
+   *
+   * 不传「从哪挪到哪」是因为插入点算错会静默写错位置，
+   * 而整段顺序就是用户眼睛看到的结果。
+   */
+  reorderNotes: (ids: string[]) => invoke<void>('reorder_notes', { ids }),
+
+  /**
+   * 清掉没写过一个字的空白草稿，返回清掉的条数（0 = 无事可做）。
+   * `keep` 是当前正在编辑的那条，必须豁免。
+   */
+  dropEmptyDrafts: (keep: string | null) =>
+    invoke<number>('drop_empty_drafts', { keep }),
+
   // 提醒
   setReminder: (id: string, at: number) => invoke<void>('set_reminder', { id, at }),
 
@@ -94,7 +109,7 @@ export const api = {
 
   appInfo: () => invoke<AppInfo>('app_info'),
 
-  frontendReady: () => invoke<void>('frontend_ready'),
+  frontendReady: () => invoke<boolean>('frontend_ready'),
 
   // ---------- 应用更新 ----------
 

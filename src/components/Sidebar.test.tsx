@@ -11,7 +11,7 @@
  */
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Sidebar } from './Sidebar'
 import type { Store } from '../hooks/useStore'
 import type { AppInfo, NoteSummary, Settings } from '../types'
@@ -21,6 +21,7 @@ import type { AppInfo, NoteSummary, Settings } from '../types'
 const api = vi.hoisted(() => ({
   createNote: vi.fn(),
   updateSettings: vi.fn().mockResolvedValue(null),
+  reorderNotes: vi.fn().mockResolvedValue(undefined),
 }))
 vi.mock('../lib/api', () => ({ api }))
 
@@ -30,6 +31,8 @@ const settings: Settings = {
   sidebarWidth: 258,
   autostart: false,
   closeToTrayHintShown: false,
+  globalShortcut: 'Ctrl+Alt+N',
+  dropEmptyDraft: true,
 }
 
 const info = (over: Partial<AppInfo> = {}): AppInfo => ({
@@ -84,7 +87,7 @@ function fakeStore(
 
 const noop = () => {}
 
-function renderSidebar(store: Store) {
+function renderSidebar(store: Store, onNew: () => void = noop) {
   return render(
     <Sidebar
       store={store}
@@ -93,6 +96,7 @@ function renderSidebar(store: Store) {
       onSettings={noop}
       onTrash={noop}
       onRowMenu={noop}
+      onNew={onNew}
     />,
   )
 }
@@ -130,7 +134,7 @@ describe('Sidebar 列表', () => {
     const onSelect = vi.fn()
     const store = fakeStore({ notes: [summary('n1', { title: '第一条' }), summary('n2', { title: '第二条' })] })
     render(
-      <Sidebar store={store} onSelect={onSelect} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
+      <Sidebar store={store} onSelect={onSelect} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} onNew={noop} />,
     )
     fireEvent.click(screen.getByText('第一条'))
     expect(onSelect).toHaveBeenCalledWith('n1')
@@ -281,38 +285,213 @@ describe('Sidebar 统计', () => {
 })
 
 describe('Sidebar 新建', () => {
-  it('点「新建一条」创建空便笺并切过去', async () => {
-    const createNote = api.createNote as ReturnType<typeof vi.fn>
-    createNote.mockResolvedValue({ id: 'brand-new' })
-    const onSelect = vi.fn()
-    const reload = vi.fn().mockResolvedValue(undefined)
-    const store = fakeStore({ notes: [summary('n1')] }, { reload })
-    render(
-      <Sidebar store={store} onSelect={onSelect} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
-    )
+  /* 新建的实现在 App（Ctrl+N 与按钮共用同一条路径），
+     Sidebar 只负责"点了就通知我"。所以这里断言的是回调，
+     真正"传 allowEmpty=true / 失败要 toast"由 App.test.tsx 兜底。 */
+  it('点底部的「新建」会回调上层', () => {
+    const onNew = vi.fn()
+    renderSidebar(fakeStore({ notes: [summary('n1')] }), onNew)
 
     fireEvent.click(screen.getByTitle('新建一条（Ctrl N）'))
+    expect(onNew).toHaveBeenCalledTimes(1)
+  })
 
-    // 第三个参数 true：新建要的是空白便笺。漏传会被后端以「内容为空」拒绝，
-    // 正是这个按钮曾经点了就报错的根因。
-    await waitFor(() => expect(createNote).toHaveBeenCalledWith('', null, true))
-    await waitFor(() => expect(onSelect).toHaveBeenCalledWith('brand-new'))
-    // 新建后必须刷新列表，否则新便笺不出现在侧栏
+  /* 新建按钮原来挤在颜色筛选行右端，靠 flex 去跟 10px 的小圆点对齐，
+     两者视觉中心差 3px。挪到底部状态栏后这行只剩圆点，
+     这条测试钉住"筛选行里不该再有按钮"。 */
+  it('颜色筛选行里不再有按钮，只有色点', () => {
+    const { container } = renderSidebar(fakeStore({ notes: [summary('n1')] }))
+    const row = container.querySelector('.color-filter')!
+    const tags = Array.from(row.querySelectorAll('*')).map((el) => el.tagName.toLowerCase())
+    expect(tags).not.toContain('svg')
+    // 七个色点：六色 + 未分类
+    expect(row.querySelectorAll('.cf-dot, .cf-none')).toHaveLength(7)
+  })
+})
+
+/* ---------- 拖动排序 ----------
+ *
+ * jsdom 没有真实布局，getBoundingClientRect 全返回 0，
+ * 所以这里给 .item 手工打桩，让 indexAt() 有可用的坐标。
+ * 事件顺序必须写全（down → move… → up），且中间不留 await ——
+ * 这一组的第一条用例专门复现「同步事件序列里闭包里的 state 还没更新」
+ * 这个真实踩过的坑：原先 onUp 读闭包里的 draggingId 判断有没有在拖，
+ * 若松手发生在 React 重渲染之前就会被判为「没在拖」，整个拖动被丢弃。
+ */
+function stubRows(container: HTMLElement) {
+  const items = Array.from(container.querySelectorAll<HTMLElement>('.item'))
+  items.forEach((el, i) => {
+    // 每行 40px，第 i 行占 [100+40i, 140+40i)
+    const top = 100 + i * 40
+    el.getBoundingClientRect = () =>
+      ({ top, bottom: top + 40, height: 40, left: 0, right: 200, width: 200, x: 0, y: top, toJSON: () => ({}) }) as DOMRect
+  })
+  return items
+}
+
+const threeNotes = () => [
+  summary('a', { title: 'A' }),
+  summary('b', { title: 'B' }),
+  summary('c', { title: 'C' }),
+]
+
+describe('Sidebar 拖动排序', () => {
+  /* api 的 mock 是模块级的，调用记录会跨用例残留。
+     这个 describe 里大量用「不该被调用」做断言，
+     不清理的话前一条的调用会让后一条永远失败。 */
+  beforeEach(() => {
+    api.reorderNotes.mockClear()
+  })
+
+  it('同步的 down→move→up 也能改顺序（不依赖 React 重渲染时机）', async () => {
+    const store = fakeStore({ notes: threeNotes() })
+    const { container } = renderSidebar(store)
+    const items = stubRows(container)
+
+    // 按住第一条（中心 y=120），一路拖到第三条下沿之外（y=220）
+    fireEvent.pointerDown(items[0]!, { clientY: 120, button: 0, pointerId: 1 })
+    fireEvent.pointerMove(window, { clientY: 180, pointerId: 1 })
+    fireEvent.pointerMove(window, { clientY: 220, pointerId: 1 })
+    fireEvent.pointerUp(window, { clientY: 220, pointerId: 1 })
+
+    // 期望 A 挪到 C 后面：b, c, a
+    await waitFor(() => expect(api.reorderNotes).toHaveBeenCalledWith(['b', 'c', 'a']))
+  })
+
+  it('移动不到 4px 当普通点击，不写库（否则手抖一下也会重排）', async () => {
+    const store = fakeStore({ notes: threeNotes() })
+    const { container } = renderSidebar(store)
+    const items = stubRows(container)
+
+    fireEvent.pointerDown(items[0]!, { clientY: 120, button: 0, pointerId: 1 })
+    fireEvent.pointerMove(window, { clientY: 122, pointerId: 1 })
+    fireEvent.pointerUp(window, { clientY: 122, pointerId: 1 })
+
+    expect(api.reorderNotes).not.toHaveBeenCalled()
+  })
+
+  it('位置没变就不写库（拖了一圈又放回原处）', async () => {
+    const store = fakeStore({ notes: threeNotes() })
+    const { container } = renderSidebar(store)
+    const items = stubRows(container)
+
+    fireEvent.pointerDown(items[1]!, { clientY: 160, button: 0, pointerId: 1 })
+    fireEvent.pointerMove(window, { clientY: 150, pointerId: 1 })
+    fireEvent.pointerUp(window, { clientY: 150, pointerId: 1 })
+
+    expect(api.reorderNotes).not.toHaveBeenCalled()
+  })
+
+  it('搜索态不开放拖动（列表只是子集，"插第几条"没法解释）', () => {
+    const store = fakeStore({ notes: threeNotes(), query: 'A' })
+    const { container } = renderSidebar(store)
+    const items = stubRows(container)
+
+    fireEvent.pointerDown(items[0]!, { clientY: 120, button: 0, pointerId: 1 })
+    fireEvent.pointerMove(window, { clientY: 220, pointerId: 1 })
+    fireEvent.pointerUp(window, { clientY: 220, pointerId: 1 })
+
+    expect(api.reorderNotes).not.toHaveBeenCalled()
+  })
+
+  it('筛选态不开放拖动', () => {
+    const store = fakeStore({ notes: threeNotes(), filterColor: 'blue' })
+    const { container } = renderSidebar(store)
+    const items = stubRows(container)
+
+    fireEvent.pointerDown(items[0]!, { clientY: 120, button: 0, pointerId: 1 })
+    fireEvent.pointerMove(window, { clientY: 220, pointerId: 1 })
+    fireEvent.pointerUp(window, { clientY: 220, pointerId: 1 })
+
+    expect(api.reorderNotes).not.toHaveBeenCalled()
+  })
+
+  it('右键按下不启动拖动（要留给上下文菜单）', () => {
+    const store = fakeStore({ notes: threeNotes() })
+    const { container } = renderSidebar(store)
+    const items = stubRows(container)
+
+    fireEvent.pointerDown(items[0]!, { clientY: 120, button: 2, pointerId: 1 })
+    fireEvent.pointerMove(window, { clientY: 220, pointerId: 1 })
+    fireEvent.pointerUp(window, { clientY: 220, pointerId: 1 })
+
+    expect(api.reorderNotes).not.toHaveBeenCalled()
+  })
+
+  it('写库失败要 toast 并回读列表，不能停在错误顺序上', async () => {
+    ;(api.reorderNotes as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('库锁了'))
+    const toast = vi.fn()
+    const reload = vi.fn().mockResolvedValue(undefined)
+    const store = fakeStore({ notes: threeNotes() }, { toast, reload })
+    const { container } = renderSidebar(store)
+    const items = stubRows(container)
+
+    fireEvent.pointerDown(items[0]!, { clientY: 120, button: 0, pointerId: 1 })
+    fireEvent.pointerMove(window, { clientY: 220, pointerId: 1 })
+    fireEvent.pointerUp(window, { clientY: 220, pointerId: 1 })
+
+    await waitFor(() => expect(toast).toHaveBeenCalled())
     expect(reload).toHaveBeenCalled()
   })
 
-  it('新建失败要 toast，不能静默', async () => {
-    const createNote = api.createNote as ReturnType<typeof vi.fn>
-    createNote.mockRejectedValue(new Error('数据库只读'))
-    const toast = vi.fn()
-    const store = fakeStore({ notes: [summary('n1')] }, { toast })
-    render(
-      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
-    )
+  it('越过阈值时给 body 挂 reordering（拖动中禁选，不然会选中文字）', () => {
+    const store = fakeStore({ notes: threeNotes() })
+    const { container } = renderSidebar(store)
+    const items = stubRows(container)
 
-    fireEvent.click(screen.getByTitle('新建一条（Ctrl N）'))
-    await waitFor(() => expect(toast).toHaveBeenCalled())
-    expect(String((toast as unknown as { mock: { calls: unknown[][] } }).mock.calls[0]?.[0])).toContain('新建失败')
+    fireEvent.pointerDown(items[0]!, { clientY: 120, button: 0, pointerId: 1 })
+    fireEvent.pointerMove(window, { clientY: 180, pointerId: 1 })
+    expect(document.body.classList.contains('reordering')).toBe(true)
+
+    fireEvent.pointerUp(window, { clientY: 180, pointerId: 1 })
+    expect(document.body.classList.contains('reordering')).toBe(false)
+  })
+
+  /* 置顶项拖不出置顶组。
+   *
+   * 这是 e2e 里真实踩到的坑：`ORDER BY pinned DESC` 是第一排序键，
+   * 把置顶项拖到第 3 位、松手后它照样弹回第一位。用户看到条目跟着鼠标走、
+   * 插入线也画了，松手却原地不动 —— 会直接判定"拖动坏了"。
+   * 所以落点要夹在分组内，跨组拖动不产生任何动作预告。
+   */
+  it('置顶项拖不出置顶组（否则松手弹回原位，像坏了）', async () => {
+    const store = fakeStore({
+      notes: [
+        summary('p1', { title: '置顶项', pinned: true }),
+        summary('a', { title: 'A' }),
+        summary('b', { title: 'B' }),
+      ],
+    })
+    const { container } = renderSidebar(store)
+    const items = stubRows(container)
+
+    // 把唯一的置顶项一路拖到最下面
+    fireEvent.pointerDown(items[0]!, { clientY: 120, button: 0, pointerId: 1 })
+    fireEvent.pointerMove(window, { clientY: 200, pointerId: 1 })
+    fireEvent.pointerUp(window, { clientY: 200, pointerId: 1 })
+
+    // 落点被夹回 [0,1]，摘掉自己后 insertAt=0，等于没动 → 不该写库
+    expect(api.reorderNotes).not.toHaveBeenCalled()
+  })
+
+  it('非置顶项不能拖到置顶项前面', async () => {
+    const store = fakeStore({
+      notes: [
+        summary('p1', { title: '置顶项', pinned: true }),
+        summary('a', { title: 'A' }),
+        summary('b', { title: 'B' }),
+      ],
+    })
+    const { container } = renderSidebar(store)
+    const items = stubRows(container)
+
+    // 按住 A（第 2 行，中心 160）往上拖到置顶项之前
+    fireEvent.pointerDown(items[1]!, { clientY: 160, button: 0, pointerId: 1 })
+    fireEvent.pointerMove(window, { clientY: 110, pointerId: 1 })
+    fireEvent.pointerUp(window, { clientY: 110, pointerId: 1 })
+
+    // 落点被夹到 lo=1，摘掉 A 后 insertAt=1 → 位置没变，不该写库
+    expect(api.reorderNotes).not.toHaveBeenCalled()
   })
 })
 
@@ -320,7 +499,7 @@ describe('Sidebar 拖拽调宽', () => {
   it('拖动时实时改 CSS 变量（不等松手就有反馈）', () => {
     const store = fakeStore({ notes: [summary('n1')] })
     const { container } = render(
-      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
+      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} onNew={noop} />,
     )
 
     const resizer = container.querySelector('.resizer')!
@@ -334,7 +513,7 @@ describe('Sidebar 拖拽调宽', () => {
     const setSettings = vi.fn()
     const store = fakeStore({ notes: [summary('n1')] }, { setSettings })
     const { container } = render(
-      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
+      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} onNew={noop} />,
     )
 
     const resizer = container.querySelector('.resizer')!
@@ -350,7 +529,7 @@ describe('Sidebar 拖拽调宽', () => {
     const setSettings = vi.fn()
     const store = fakeStore({ notes: [summary('n1')] }, { setSettings })
     const { container } = render(
-      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
+      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} onNew={noop} />,
     )
 
     const resizer = container.querySelector('.resizer')!
@@ -373,7 +552,7 @@ describe('Sidebar 拖拽调宽', () => {
     document.documentElement.style.removeProperty('--sidebar-w')
     const store = fakeStore({ notes: [summary('n1')] })
     render(
-      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
+      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} onNew={noop} />,
     )
 
     fireEvent.pointerMove(window, { clientX: 400 })
@@ -384,7 +563,7 @@ describe('Sidebar 拖拽调宽', () => {
     ;(api.updateSettings as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('写不进去'))
     const store = fakeStore({ notes: [summary('n1')] })
     const { container } = render(
-      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} />,
+      <Sidebar store={store} onSelect={noop} onCapture={noop} onSettings={noop} onTrash={noop} onRowMenu={noop} onNew={noop} />,
     )
 
     const resizer = container.querySelector('.resizer')!

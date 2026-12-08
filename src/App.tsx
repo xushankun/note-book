@@ -94,18 +94,57 @@ export default function App() {
     async (id: string) => {
       if (id === currentId) return
       await autosave.flush()
+
+      // 切走前把「开了白纸但一个字没写」的草稿清掉。
+      //
+      // 为什么在这里清而不是新建时就拦：Ctrl+N 必须真的建出一条记录，
+      // 否则没地方可写（见 db::create 的注释）。而"用户到底会不会写"
+      // 只能等到他离开这条时才看得出来。
+      //
+      // 失败不能挡切换 —— 清理是收尾动作，清不掉最多多一条空便笺。
+      const prevId = currentId
+      if (prevId && state.settings.dropEmptyDraft) {
+        const prevContent = draftRef.current
+        if (!prevContent.trim()) {
+          try {
+            await api.dropEmptyDrafts(id)
+          } catch {
+            /* 清理失败不打断切换 */
+          }
+        }
+      }
+
       actions.setSwitching(true)
       try {
         const note = await api.getNote(id)
         actions.setCurrent(note)
+        await actions.reload()
       } catch (e) {
         actions.toast('读取失败', String(e))
       } finally {
         actions.setSwitching(false)
       }
     },
-    [actions, autosave, currentId],
+    [actions, autosave, currentId, state.settings.dropEmptyDraft],
   )
+
+  /* ---------- 新建 ----------
+   * Ctrl+N 和底部「新建」按钮走同一条路，所以抽成一个函数：
+   * 两处各写一遍的话，"新建失败怎么提示"迟早会不一致。
+   */
+  const createNew = useCallback(async () => {
+    try {
+      // allowEmpty: 新建就是要一条空白便笺 —— 不给 true 的话后端会
+      // 以「内容为空」拒绝，这个快捷键从上线起一直是坏的。
+      const n = await api.createNote('', null, true)
+      await actions.reload()
+      const full = await api.getNote(n.id)
+      actions.setCurrent(full)
+      setTimeout(() => document.getElementById('edBody')?.focus(), 60)
+    } catch (err) {
+      actions.toast('新建失败', String(err))
+    }
+  }, [actions])
 
   /* ---------- 删除 ---------- */
   const doDelete = useCallback(
@@ -215,19 +254,7 @@ export default function App() {
       }
       if (mod && e.key.toLowerCase() === 'n') {
         e.preventDefault()
-        void (async () => {
-          try {
-            // allowEmpty: 新建就是要一条空白便笺 —— 不给 true 的话后端会
-            // 以「内容为空」拒绝，这个快捷键从上线起一直是坏的。
-            const n = await api.createNote('', null, true)
-            await actions.reload()
-            const full = await api.getNote(n.id)
-            actions.setCurrent(full)
-            setTimeout(() => document.getElementById('edBody')?.focus(), 60)
-          } catch (err) {
-            actions.toast('新建失败', String(err))
-          }
-        })()
+        void createNew()
         return
       }
       if (mod && e.key.toLowerCase() === 's') {
@@ -239,11 +266,54 @@ export default function App() {
       if (mod && e.key.toLowerCase() === 'z' && state.undo && document.activeElement?.tagName !== 'TEXTAREA') {
         e.preventDefault()
         void undoDelete()
+        return
+      }
+
+      /* ---------- Del 删除当前选中 ----------
+       *
+       * 这条最容易出错的地方不是删除本身，而是"什么情况下不该删"：
+       *   1. 光标在正文/搜索框里 —— 用户按 Delete 是要删一个字，
+       *      绝不能把整条便笺删了。这是数据丢失级事故。
+       *   2. 有弹层开着（确认框、右键菜单、抽屉、快速记录浮层）——
+       *      此时按 Delete 的意图属于那一层，不该穿透到底下的列表。
+       *   3. 没有选中任何便笺 —— 无事可做。
+       *
+       * 只在真正命中时 preventDefault：否则会连带吃掉浏览器的默认行为。
+       */
+      if (e.key === 'Delete') {
+        // 带修饰键的 Delete 不接管（Alt+Del 之类另有含义）
+        if (mod || e.altKey || e.shiftKey) return
+        const ae = document.activeElement as HTMLElement | null
+        const tag = ae?.tagName
+        // 输入类元素里一律不接管
+        if (tag === 'TEXTAREA' || tag === 'INPUT' || ae?.isContentEditable) return
+        // 弹层开着时不接管
+        if (capture || confirmDel || ctx || settingsOpen || trashOpen || historyOpen) return
+        if (!currentId) return
+
+        e.preventDefault()
+        const t = state.notes.find((n) => n.id === currentId)
+        setConfirmDel({ id: currentId, title: t?.title || '未命名' })
+        return
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [actions, autosave, state.undo, undoDelete])
+  }, [
+    actions,
+    autosave,
+    capture,
+    confirmDel,
+    createNew,
+    currentId,
+    ctx,
+    historyOpen,
+    settingsOpen,
+    state.notes,
+    state.undo,
+    trashOpen,
+    undoDelete,
+  ])
 
   /* ---------- 托盘「快速记录」事件 ---------- */
   useEffect(() => {
@@ -349,6 +419,7 @@ export default function App() {
         onSettings={() => setSettingsOpen(true)}
         onTrash={() => setTrashOpen(true)}
         onRowMenu={(id, x, y) => setCtx({ id, x, y })}
+        onNew={() => void createNew()}
       />
 
       <Editor

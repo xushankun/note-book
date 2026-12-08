@@ -58,6 +58,8 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
   sidebarWidth: 258,
   autostart: false,
   closeToTrayHintShown: false,
+  globalShortcut: 'Ctrl+Alt+N',
+  dropEmptyDraft: true,
   ...over,
 })
 
@@ -186,7 +188,9 @@ describe('SettingsDrawer 开机自启', () => {
     fireEvent.click(screen.getByText('已关闭'))
 
     await waitFor(() => expect(toasts.length).toBeGreaterThan(0))
-    expect(String(toasts[0]?.[0])).toContain('自启未生效')
+    // 文案从「自启未生效」改成「有一项未生效」：警告来源现在不止自启，
+    // 全局快捷键被占用也走这条路径，标题不该写死成自启
+    expect(String(toasts[0]?.[0])).toContain('未生效')
     expect(String(toasts[0]?.[1])).toContain('组策略')
 
     // 必须回读真实状态：开关不能停在用户点的「开启」，否则界面与系统不一致
@@ -419,38 +423,80 @@ describe('SettingsDrawer 关闭', () => {
   })
 })
 
-describe('SettingsDrawer 不承诺没做的功能', () => {
-  /* 回归测试：设置页曾经写着「Ctrl+Alt+N 任意界面下唤出输入框」，
-   * 但全局快捷键从来没实现（缺 tauri-plugin-global-shortcut）。
-   * 用户按了没反应，还以为是坏了。本文件头的原则是「不隐藏降级」。
+describe('SettingsDrawer 全局快捷键', () => {
+  /* 历史：设置页曾经写着「Ctrl+Alt+N 任意界面下唤出」，但插件从没接上，
+   * 用户按了没反应。现在真的接了（tauri-plugin-global-shortcut），
+   * 断言随之反向 —— 从"不许出现"变成"必须能配置"。
    *
-   * 等真接上插件、功能可用了，把这几条一起改掉 —— 那时该断言的是
-   * 快捷键真的能唤起浮层（那属于 e2e）。 */
-  it('不再宣称支持全局快捷键', () => {
-    const { container } = renderSettings()
-    expect(container.textContent).not.toContain('Ctrl+Alt+N')
+   * 真正按下能唤出窗口属于系统级行为，只能 e2e 验，这里守的是界面契约：
+   * 有输入框、有应用按钮、默认值明确、失败要如实提示。 */
+  it('显示当前生效的全局快捷键', () => {
+    const { container } = renderSettings(settings({ globalShortcut: 'Ctrl+Alt+N' }))
+    expect(container.textContent).toContain('Ctrl+Alt+N')
   })
 
-  it('如实说明全局快捷键还没做，并指出可用的替代路径', () => {
-    /* 原来这里是一整行 Row（标签 + 「暂不可用」），摆成设置项的样子；
-     * 现在改成组末尾一句小字。断言跟着走，但守的约束不变：
-     *   1. 必须明确说"没做"，不能让人以为能按
-     *   2. 必须给出当下可用的替代路径
-     */
-    const { container } = renderSettings()
-    const text = container.textContent ?? ''
-    expect(text).toMatch(/全局快捷键还没做/)
-    expect(text).not.toMatch(/暂不可用/)
-    // 替代路径要写出来，否则用户只知道「不行」不知道「该怎么办」
-    expect(screen.getByText(/托盘图标选「记一条」/)).toBeTruthy()
+  it('提供可编辑的输入框和「应用」按钮', () => {
+    renderSettings()
+    expect(screen.getByPlaceholderText('例如 Ctrl+Alt+N')).toBeTruthy()
+    expect(screen.getByText('应用')).toBeTruthy()
   })
 
-  it('Ctrl+K / Ctrl+F / Ctrl+N 这三条真实可用的仍然列出', () => {
+  it('改键后调后端并给出成功提示', async () => {
+    const { toasts } = renderSettings(settings({ globalShortcut: 'Ctrl+Alt+N' }))
+    const input = screen.getByPlaceholderText('例如 Ctrl+Alt+N')
+
+    fireEvent.change(input, { target: { value: 'Ctrl+Shift+Space' } })
+    fireEvent.click(screen.getByText('应用'))
+
+    await waitFor(() =>
+      expect(api.updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ globalShortcut: 'Ctrl+Shift+Space' }),
+      ),
+    )
+    await waitFor(() => expect(toasts.length).toBeGreaterThan(0))
+    expect(String(toasts[0]?.[0])).toContain('Ctrl+Shift+Space')
+  })
+
+  /* 被别的软件占用是这个功能最常见的失败，必须如实说清并退回旧键，
+     否则用户以为改好了、按了却没反应。 */
+  it('注册失败时如实提示，并把输入框退回真实生效的值', async () => {
+    api.updateSettings.mockResolvedValue('「Ctrl+Shift+Space」注册失败，可能已被其他软件占用')
+    api.getSettings.mockResolvedValue(settings({ globalShortcut: 'Ctrl+Alt+N' }))
+    const { toasts } = renderSettings(settings({ globalShortcut: 'Ctrl+Alt+N' }))
+
+    const input = screen.getByPlaceholderText('例如 Ctrl+Alt+N') as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'Ctrl+Shift+Space' } })
+    fireEvent.click(screen.getByText('应用'))
+
+    await waitFor(() => expect(toasts.length).toBeGreaterThan(0))
+    expect(String(toasts[0]?.[0])).toContain('未生效')
+    expect(String(toasts[0]?.[1])).toContain('占用')
+    await waitFor(() => expect(input.value).toBe('Ctrl+Alt+N'))
+  })
+
+  it('清空则关闭全局快捷键', async () => {
+    const { toasts } = renderSettings(settings({ globalShortcut: 'Ctrl+Alt+N' }))
+    const input = screen.getByPlaceholderText('例如 Ctrl+Alt+N')
+
+    fireEvent.change(input, { target: { value: '' } })
+    fireEvent.click(screen.getByText('应用'))
+
+    await waitFor(() =>
+      expect(api.updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ globalShortcut: '' }),
+      ),
+    )
+    await waitFor(() => expect(toasts.length).toBeGreaterThan(0))
+    expect(String(toasts[0]?.[0])).toContain('已关闭')
+  })
+
+  it('Ctrl+K / Ctrl+F / Ctrl+N / Del 这几条应用内快捷键都列出', () => {
     const { container } = renderSettings()
     const keys = Array.from(container.querySelectorAll('.val')).map((e) => e.textContent?.replace(/\s/g, ''))
     expect(keys).toContain('CtrlK')
     expect(keys).toContain('CtrlF')
     expect(keys).toContain('CtrlN')
+    expect(keys).toContain('Del')
   })
 })
 

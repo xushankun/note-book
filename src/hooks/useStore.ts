@@ -66,6 +66,8 @@ export const INITIAL: State = {
     sidebarWidth: 258,
     autostart: false,
     closeToTrayHintShown: false,
+    globalShortcut: 'Ctrl+Alt+N',
+    dropEmptyDraft: true,
   },
   info: null,
   trash: [],

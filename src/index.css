@@ -301,9 +301,23 @@ summary:focus-visible {
  *
  * 为什么用伪元素而不是直接放大 width：直接放大圆点会让它和下面列表里的
  * 6px 小圆点（.dot）在视觉上打架；用伪元素可以"点击区大、视觉尺寸小"。
- * flex 布局下伪元素绝对定位，不占位，所以间距仍由 gap 控制。
+ *
+ * 这一行现在只放圆点，右侧不再挂「新建」按钮。
+ * 原来加号在同一行的右端，靠 flex 的 align-items 去对齐 —— 但圆点带
+ * 6px 的 margin，26px 的按钮又不带，两者算出来的视觉中心差 3px，
+ * 肉眼能看出加号比圆点"高半个头"。挪到底部状态栏后，两者都不再
+ * 需要互相凑对齐：圆点自成一行居中，按钮和文字同一基线。
  */
-.color-filter { display: flex; gap: 2px; padding: 6px 8px 4px; flex: 0 0 auto; }
+.color-filter {
+  display: flex;
+  gap: 2px;
+  padding: 6px 8px 4px;
+  flex: 0 0 auto;
+  /* 圆点自带 6px margin（为了撑点击区），行高因此被撑到 22px。
+     左侧再补 2px，让第一个圆点的视觉左边缘和上方搜索框对齐。 */
+  align-items: center;
+  padding-left: 10px;
+}
 
 .cf-dot,
 .cf-none {
@@ -372,6 +386,44 @@ summary:focus-visible {
 
 .item:focus-visible { outline: 1.5px solid var(--accent); outline-offset: -1.5px; }
 
+/* ---------- 拖动排序 ----------
+ *
+ * 视觉反馈分三层，缺一层用户就不知道自己拖成了什么样：
+ *   1. 被拖的那条本身变淡（dragging）—— 表示"它正在被拿起"
+ *   2. 插入位置的横线（drop-before / drop-after）—— 表示"松手会落在哪"
+ *   3. 拖动期间全局禁选（body.reordering）—— 否则鼠标划过文字会选中一片蓝
+ *
+ * 不用 transform 让被拖的行跟着鼠标跑：那需要每帧写 style，
+ * 而且列表项是按钮、内部还有 ellipsis 截断，位移之后文字会跟着抖。
+ * 「变淡 + 画线」是纯 CSS、零重排的做法，桌面端足够清楚。
+ */
+.item.dragging {
+  opacity: 0.4;
+  background: var(--hover);
+}
+
+.item.drop-before::after,
+.item.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.item.drop-before::after { top: -1px; }
+.item.drop-after::after { bottom: -1px; }
+
+body.reordering {
+  user-select: none;
+  cursor: grabbing;
+}
+
+body.reordering .item { cursor: grabbing; }
+
 .dot { width: 6px; height: 6px; border-radius: 50%; flex: 0 0 6px; margin-top: 7px; }
 .dot.blank { visibility: hidden; }
 
@@ -426,11 +478,22 @@ summary:focus-visible {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 8px 14px;
+  gap: 4px;
+  padding: 6px 10px;
   border-top: 1px solid var(--border);
   font-size: 11.5px;
   color: var(--text-3);
+}
+
+/* 条数挤在中间，新建和回收站分列两端。
+   新建是高频操作，放最左（拇指/鼠标常停的位置），
+   回收站是低频且"危险"，放最右。 */
+.foot-count {
+  flex: 1 1 auto;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .foot-btn {
@@ -440,9 +503,16 @@ summary:focus-visible {
   padding: 3px 6px;
   border-radius: 5px;
   color: var(--text-3);
+  /* 让按钮和文字行高一致，避免两个按钮高度不同导致底部条抖动 */
+  line-height: 18px;
+  flex: 0 0 auto;
 }
 
 .foot-btn:hover { background: var(--hover); color: var(--text-2); }
+
+/* 新建是主操作，给一点强调：鼠标移上去才显色，平时不抢注意力 */
+.foot-btn.new-btn { color: var(--text-2); }
+.foot-btn.new-btn:hover { color: var(--accent); background: var(--hover); }
 
 .foot-btn .badge {
   min-width: 15px;
@@ -887,6 +957,31 @@ summary:focus-visible {
 .note-box-hint b { font-weight: 500; color: var(--text); }
 .note-box-hint .li { display: flex; gap: 6px; margin-top: 3px; }
 .note-box-hint .li::before { content: '·'; color: var(--text-3); flex: 0 0 auto; }
+
+/* 全局快捷键的输入行：输入框 + 「应用」按钮。
+ * 高度对齐 .btn（6px padding + 12px 字 = 约 30px），
+ * 两者并排时不至于一高一低。 */
+.keycap-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.text-input {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 6px 9px;
+  border: 1px solid var(--border-2);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12.5px;
+  font-family: inherit;
+  transition: border-color 0.14s;
+}
+
+.text-input:focus { border-color: var(--accent); outline: none; }
+.text-input::placeholder { color: var(--text-3); }
 
 .seg { display: flex; gap: 1px; background: var(--panel-2); border-radius: 7px; padding: 2px; }
 

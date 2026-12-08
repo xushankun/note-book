@@ -42,6 +42,10 @@ export interface Settings {
   sidebarWidth: number
   autostart: boolean
   closeToTrayHintShown: boolean
+  /** 唤出窗口的全局快捷键，如 `Ctrl+Alt+N`；空串表示关闭 */
+  globalShortcut: string
+  /** 新建后没写内容就切走时，是否自动丢弃空白草稿 */
+  dropEmptyDraft: boolean
 }
 
 export interface AppInfo {

@@ -20,6 +20,13 @@ use tauri::{Manager, WindowEvent};
 
 use crate::core::db::Db;
 
+/// 是否以 `--silent` 启动（开机自启）。
+///
+/// 用全局原子而不是塞进 AppState：`frontend_ready` 命令要在窗口第一次
+/// 显示前读它，而那时 AppState 可能还没被 manage —— 一个 bool 不值得
+/// 引入那层耦合。
+pub static SILENT_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 全局应用状态。数据库连接放在 Mutex 里，
 /// 因为 rusqlite::Connection 不是 Sync，且写操作需要串行化。
 pub struct AppState {
@@ -38,9 +45,31 @@ pub fn run() {
     builder = builder.plugin(tauri_plugin_notification::init());
     builder = builder.plugin(tauri_plugin_dialog::init());
 
+    // 全局快捷键。handler 在插件 setup 时就装好，具体注册哪个键
+    // 在下面的 setup 里按用户设置决定（此时还没读到数据库）。
+    builder = builder.plugin(
+        tauri_plugin_global_shortcut::Builder::new()
+            .with_handler(|app, _shortcut, event| {
+                if crate::core::hotkey::is_press(event.state) {
+                    crate::core::hotkey::bring_to_front(app);
+                }
+            })
+            .build(),
+    );
+
     builder
         .setup(|app| {
             let handle = app.handle().clone();
+
+            // 开机自启时带 --silent：登录后只驻留托盘，不弹窗抢焦点。
+            // 用户刚开机，最不需要的就是一个便笺窗口盖在桌面上。
+            // 其余情况（正常双击启动）照旧显示窗口。
+            let silent = std::env::args().any(|a| a == "--silent");
+            if silent {
+                // 前端 frontend_ready 会无条件 show 窗口，这里先记一个标记，
+                // 由 frontend_ready 读它决定要不要显示。
+                SILENT_START.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
 
             // 数据库放在 %LOCALAPPDATA%\NotesBook\notes.db
             let db = Db::open_default().map_err(|e| {
@@ -73,10 +102,20 @@ pub fn run() {
             tray::setup_tray(&handle)?;
             tray::restore_window(&handle, restore);
 
+            // 注册全局快捷键。放在 restore_window 之后：此时已有主窗，
+            // 万一用户第一时间按下热键也能正确唤出。
+            // 注册失败不挡启动 —— 热键是锦上添花，被别的软件占用也得能用应用。
+            if let Err(e) = crate::core::hotkey::apply_from_store(&handle) {
+                eprintln!("[notes-book] 全局快捷键未生效：{e}");
+            }
+
             // 兜底：窗口配置为 visible:false，要等前端调 frontend_ready 才显示。
             // 若前端加载失败（资源路径错、JS 报错），窗口会永远不出现，用户只看到一个
             // 后台进程。这里延时强制显示一次，宁可白屏也要让用户看见窗口。
-            {
+            //
+            // 开机自启（--silent）时不做这个兜底：那条路径的"窗口不出现"
+            // 是设计行为，不是故障。强行显示会把自启变成开机弹窗。
+            if !silent {
                 let h = handle.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(2500));
@@ -120,6 +159,8 @@ pub fn run() {
             commands::empty_trash,
             commands::set_color,
             commands::toggle_pin,
+            commands::reorder_notes,
+            commands::drop_empty_drafts,
             commands::set_reminder,
             commands::clear_reminder,
             commands::due_reminders,

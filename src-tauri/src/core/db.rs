@@ -18,7 +18,8 @@ use crate::model::{
     WindowState,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+/// 2 = 增加 `notes.sort_order`（手动拖动排序）。
+const SCHEMA_VERSION: i64 = 2;
 const MAX_VERSIONS: i64 = 5;
 const MAX_CONTENT_CHARS: usize = 200_000;
 
@@ -91,7 +92,8 @@ impl Db {
                 remind_state TEXT NOT NULL DEFAULT 'none',
                 created_at   INTEGER NOT NULL,
                 updated_at   INTEGER NOT NULL,
-                deleted_at   INTEGER
+                deleted_at   INTEGER,
+                sort_order   INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS versions (
@@ -124,9 +126,39 @@ impl Db {
             })
             .optional()?;
 
+        let cur_ver = cur
+            .as_deref()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+
+        // v1 → v2：加手动排序字段。
+        //
+        // `sort_order` 为 NULL 表示「没有手动挪过」，排序退回更新时间；
+        // 一旦用户拖过一次，整张列表会被写入具体序号（见 `reorder`），
+        // 之后列表就按序号稳定排列。这样老库里已有的便笺不需要回填数据，
+        // 也不会因为加了这个字段就突然乱序。
+        if cur_ver < 2 {
+            // ALTER TABLE 加列在 SQLite 里是幂等的替代品：先查有没有，没有才加。
+            // （`ADD COLUMN IF NOT EXISTS` SQLite 不支持，只能查 pragma。）
+            let has_col = self
+                .conn
+                .prepare("SELECT COUNT(*) FROM pragma_table_info('notes') WHERE name = 'sort_order'")?
+                .query_row([], |r| r.get::<_, i64>(0))?
+                > 0;
+            if !has_col {
+                self.conn
+                    .execute("ALTER TABLE notes ADD COLUMN sort_order INTEGER", [])?;
+            }
+        }
+
         if cur.is_none() {
             self.conn.execute(
                 "INSERT INTO meta(key, value) VALUES('schema_version', ?1)",
+                params![SCHEMA_VERSION.to_string()],
+            )?;
+        } else if cur_ver < SCHEMA_VERSION {
+            self.conn.execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
                 params![SCHEMA_VERSION.to_string()],
             )?;
         }
@@ -168,7 +200,20 @@ impl Db {
         if include_trash {
             sql.push_str(" ORDER BY deleted_at DESC");
         } else {
-            sql.push_str(" ORDER BY pinned DESC, updated_at DESC");
+            // 排序优先级：置顶 > 手动序号 > 更新时间。
+            //
+            // `sort_order` 为 NULL 的便笺（从没拖过）排在已排序的后面，
+            // 内部再按 updated_at 倒序 —— 这样"没动过的老列表"看起来和
+            // v0.1.6 完全一样，不会因为加了这个字段就突然乱序。
+            //
+            // 为什么手动序号要压过 updated_at：用户拖动就是在说
+            // 「顺序由我定」，写一次字就把条目顶到最上面会把意图推翻。
+            sql.push_str(
+                " ORDER BY pinned DESC,
+                          CASE WHEN sort_order IS NULL THEN 1 ELSE 0 END,
+                          sort_order ASC,
+                          updated_at DESC",
+            );
         }
 
         let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
@@ -293,10 +338,13 @@ impl Db {
 
         let now = Utc::now().timestamp_millis();
         let id = new_id();
+        // 若列表已被手动排序过，新便笺要显式插到最前；否则留 NULL，
+        // 由 updated_at DESC 自然顶上去（与旧版本行为一致）。
+        let top = self.next_top_order(false)?;
         self.conn.execute(
-            "INSERT INTO notes(id, content, color, pinned, remind_state, created_at, updated_at)
-             VALUES(?1, ?2, ?3, 0, 'none', ?4, ?4)",
-            params![id, content, color, now],
+            "INSERT INTO notes(id, content, color, pinned, remind_state, created_at, updated_at, sort_order)
+             VALUES(?1, ?2, ?3, 0, 'none', ?4, ?4, ?5)",
+            params![id, content, color, now, top],
         )?;
         self.get(&id)?
             .ok_or_else(|| AppError::Db("新建后读取失败".into()))
@@ -402,6 +450,140 @@ impl Db {
             params![next, id],
         )?;
         Ok(next != 0)
+    }
+
+    /// 按给定顺序重排（拖动排序的落点）。
+    ///
+    /// `visible` 是**拖动结束后这一屏从上到下的完整顺序**，不是「只动了两条」。
+    /// 传完整列表是有意的：
+    ///   - 中途失败/程序被杀，库里的顺序也不会变成"一半新一半旧"
+    ///   - 不用维护"两个条目之间的缝隙序号"这类脆弱状态
+    ///
+    /// 关键点：搜索/颜色筛选下拖动时，`visible` 只是全部便笺的一个子集。
+    /// 做法是**把新顺序"缝合"回全量顺序**：全量列表里凡是出现在 `visible`
+    /// 中的位置，按新秩序依次填入；其余位置原地不动。
+    ///
+    /// 为什么不能"只给 visible 里的条目重新编号 0..n"：筛选态下那些序号
+    /// 会和没显示出来的便笺撞车，退出筛选后整张列表顺序全乱。
+    ///
+    /// 置顶分组不用在这里特殊处理：`ORDER BY` 的第一项就是 `pinned DESC`，
+    /// 序号只在同组内有意义。跨组拖动会被上层拦住，即使没拦住，
+    /// 结果也只是"序号排了但被 pinned 覆盖"，不会出现置顶项掉到下面。
+    ///
+    /// 顺带把 NULL 序号一次性实体化：缝完之后每条都有具体序号，
+    /// 之后列表完全按序号稳定排列，不再依赖 updated_at 兜底。
+    pub fn reorder(&mut self, visible: &[String]) -> AppResult<()> {
+        if visible.is_empty() {
+            return Ok(());
+        }
+
+        // 当前全量顺序（与 list 的排序口径保持一致）
+        let all: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM notes WHERE deleted_at IS NULL
+                 ORDER BY pinned DESC,
+                          CASE WHEN sort_order IS NULL THEN 1 ELSE 0 END,
+                          sort_order ASC,
+                          updated_at DESC",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+
+        let wanted: std::collections::HashSet<&str> = visible.iter().map(|s| s.as_str()).collect();
+        let mut next_visible = 0usize;
+        let mut plan: Vec<(i64, String)> = Vec::with_capacity(all.len());
+
+        for (idx, id) in all.iter().enumerate() {
+            if wanted.contains(id.as_str()) {
+                // 这个位置原本属于某个可见条目 —— 换成新顺序里的下一个。
+                // 新顺序里的 id 一定在全量列表里（拖动只对已加载的行发起）。
+                if let Some(replacement) = visible.get(next_visible) {
+                    plan.push((idx as i64, replacement.clone()));
+                    next_visible += 1;
+                    continue;
+                }
+            }
+            plan.push((idx as i64, id.clone()));
+        }
+
+        let tx = self.conn.transaction()?;
+        for (order, id) in plan {
+            tx.execute(
+                "UPDATE notes SET sort_order = ?1 WHERE id = ?2",
+                params![order, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 新便笺排到最前（同置顶组内的第 0 位）。
+    ///
+    /// 如果这张列表从没手动排过（全为 NULL），就不写序号 —— 让
+    /// `updated_at DESC` 自然把它顶到最前，跟旧版本行为一致。
+    /// 一旦列表已实体化序号，新条目必须显式插到最小序号之前，
+    /// 否则它会是 NULL，被排到所有已排序项后面（新便笺跑到列表底部）。
+    fn next_top_order(&self, pinned: bool) -> AppResult<Option<i64>> {
+        let min: Option<i64> = self.conn.query_row(
+            "SELECT MIN(sort_order) FROM notes
+             WHERE deleted_at IS NULL AND pinned = ?1 AND sort_order IS NOT NULL",
+            params![pinned as i64],
+            |r| r.get(0),
+        )?;
+        Ok(min.map(|m| m - 1))
+    }
+
+
+    /// 丢掉内容为空的便笺（彻底删除，不进回收站）。
+    ///
+    /// 用于把「Ctrl+N 开了一张白纸，但一个字都没写就切走」的草稿清理掉。
+    /// 为什么直接 purge 而不是 trash：这种便笺从没承载过任何内容，
+    /// 进回收站只会给用户增加噪音（"我到底删了什么？"）。
+    ///
+    /// `keep` 是要豁免的 id —— 必须传当前正在编辑的那条，否则
+    /// 「刚新建就刷新列表」会立刻把它自己删掉，用户看到的是
+    /// 一张还没开始写就消失的白纸。
+    ///
+    /// 返回真正被清掉的条数，供调用方决定要不要刷新列表。
+    pub fn drop_empty_drafts(&mut self, keep: Option<&str>) -> AppResult<i64> {
+        let ids: Vec<String> = {
+            // 注意 TRIM 的第二个参数：SQLite 默认只去**空格**，不认 \n \t \r，
+            // 而 Rust 侧 `content.trim()` 会去掉全部空白。不显式列出这些字符的话，
+            // 一条只打了几个空行的便笺在 Rust 眼里是空的、在 SQL 眼里不是 ——
+            // 于是它永远清不掉，而且查起来毫无头绪。
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM notes
+                 WHERE deleted_at IS NULL
+                   AND TRIM(COALESCE(content, ''), ' ' || char(9) || char(10) || char(13)) = ''
+                   AND remind_at IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        // 豁免当前正在编辑的那条
+        let ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| Some(id.as_str()) != keep)
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        for id in &ids {
+            tx.execute("DELETE FROM versions WHERE note_id = ?1", params![id])?;
+            tx.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(ids.len() as i64)
     }
 
     pub fn set_reminder(&mut self, id: &str, at: i64) -> AppResult<()> {
@@ -1248,6 +1430,197 @@ mod tests {
         db.toggle_pin(&a.id).unwrap();
         let list = db.list("", None, false).unwrap();
         assert_eq!(list[0].title, "A");
+    }
+
+    /* ---------- 手动拖动排序 ---------- */
+
+    fn titles(db: &Db) -> Vec<String> {
+        db.list("", None, false)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.title)
+            .collect()
+    }
+
+    /// 拖动后顺序必须按用户眼睛看到的结果落库。
+    #[test]
+    fn reorder_persists_user_order() {
+        let mut db = tmp_db();
+        let a = db.create("A", None, false).unwrap();
+        let b = db.create("B", None, false).unwrap();
+        let c = db.create("C", None, false).unwrap();
+        // 建完之后 updated_at 相同，用显式赋值把初始顺序固定成 A B C
+        db.reorder(&[a.id.clone(), b.id.clone(), c.id.clone()]).unwrap();
+        assert_eq!(titles(&db), vec!["A", "B", "C"]);
+
+        // 把 C 拖到最前
+        db.reorder(&[c.id.clone(), a.id.clone(), b.id.clone()]).unwrap();
+        assert_eq!(titles(&db), vec!["C", "A", "B"]);
+
+        // 再拖回去，验证可以反复改而不会累积错位
+        db.reorder(&[a.id.clone(), b.id.clone(), c.id.clone()]).unwrap();
+        assert_eq!(titles(&db), vec!["A", "B", "C"]);
+    }
+
+    /// 手动顺序必须压过「刚写过字就跳到最前」。
+    ///
+    /// 这是拖动排序最容易翻车的地方：用户排好了顺序，然后改了其中一条的
+    /// 内容，如果 `updated_at DESC` 还排在 `sort_order` 前面，那条会立刻
+    /// 跳到列表顶部，用户会认为"拖动没生效"。
+    #[test]
+    fn reorder_survives_content_edit() {
+        let mut db = tmp_db();
+        let a = db.create("A", None, false).unwrap();
+        let b = db.create("B", None, false).unwrap();
+        db.reorder(&[a.id.clone(), b.id.clone()]).unwrap();
+        assert_eq!(titles(&db), vec!["A", "B"]);
+
+        // 改 B 的内容：updated_at 变新，但顺序不该变
+        db.save(&b.id, "B 改过了").unwrap();
+        assert_eq!(
+            titles(&db),
+            vec!["A", "B 改过了"],
+            "编辑正文后手动顺序被 updated_at 推翻了"
+        );
+    }
+
+    /// 筛选态下拖动：只重排看得见的那几条，没显示出来的保持原位。
+    ///
+    /// 反面做法是「把 visible 里的条目重新编号 0..n」—— 那些序号会和
+    /// 未显示条目撞车，退出筛选后整张列表乱掉。
+    #[test]
+    fn reorder_under_filter_keeps_hidden_notes_in_place() {
+        let mut db = tmp_db();
+        let a = db.create("A", None, false).unwrap();
+        let b = db.create("B", None, false).unwrap();
+        let c = db.create("C", None, false).unwrap();
+        db.reorder(&[a.id.clone(), b.id.clone(), c.id.clone()]).unwrap();
+
+        // 模拟"只看 B 和 C"（颜色筛选后列表里只有这两条），把 C 拖到 B 前
+        db.reorder(&[c.id.clone(), b.id.clone()]).unwrap();
+
+        // A 应仍在第一位，B/C 交换
+        assert_eq!(titles(&db), vec!["A", "C", "B"]);
+    }
+
+    /// 置顶项不会被拖动顺序顶到普通项下面。
+    #[test]
+    fn reorder_never_breaks_pinned_group() {
+        let mut db = tmp_db();
+        let a = db.create("A", None, false).unwrap();
+        let b = db.create("B", None, false).unwrap();
+        db.toggle_pin(&a.id).unwrap();
+        db.reorder(&[b.id.clone(), a.id.clone()]).unwrap();
+        // 即便传进来的顺序把 B 放前面，置顶的 A 仍要在最上
+        assert_eq!(titles(&db), vec!["A", "B"]);
+    }
+
+    /// 排序过的列表里新建便笺，要出现在最前面（而不是掉到最下面）。
+    ///
+    /// 新条目若不写 sort_order 就是 NULL，而 NULL 排在所有具体序号之后 ——
+    /// 表现就是"按了 Ctrl+N，新便笺跑到列表底部去了"。
+    #[test]
+    fn new_note_goes_to_top_after_reorder() {
+        let mut db = tmp_db();
+        let a = db.create("A", None, false).unwrap();
+        let b = db.create("B", None, false).unwrap();
+        db.reorder(&[a.id.clone(), b.id.clone()]).unwrap();
+
+        db.create("新的", None, true).unwrap();
+        assert_eq!(titles(&db)[0], "新的");
+    }
+
+    /* ---------- 空白草稿清理 ---------- */
+
+    /// 没写过一个字的空白便笺要被清掉，有内容的不能碰。
+    #[test]
+    fn drop_empty_drafts_removes_only_blank_ones() {
+        let mut db = tmp_db();
+        db.create("", None, true).unwrap();
+        db.create("   \n\t ", None, true).unwrap();
+        db.create("有内容", None, false).unwrap();
+
+        let n = db.drop_empty_drafts(None).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(titles(&db), vec!["有内容"]);
+    }
+
+    /// 正在编辑的那条必须豁免。
+    ///
+    /// 不豁免的话，「新建 → 列表刷新」会立刻把新便笺自己删掉：
+    /// 用户看到的是一张还没开始写就消失的白纸。
+    #[test]
+    fn drop_empty_drafts_keeps_current() {
+        let mut db = tmp_db();
+        let blank = db.create("", None, true).unwrap();
+        db.create("", None, true).unwrap();
+
+        let n = db.drop_empty_drafts(Some(&blank.id)).unwrap();
+        assert_eq!(n, 1);
+        // 留下来的那条是空白，所以标题就是空串（"未命名"是前端的兜底文案，
+        // 后端只负责如实返回 extract_title 的结果）
+        assert_eq!(titles(&db), vec![""]);
+    }
+
+    /// 空白但设了提醒的便笺不清 —— 那可能是"先占位再填"，删了提醒就没了。
+    #[test]
+    fn drop_empty_drafts_keeps_reminder_notes() {
+        let mut db = tmp_db();
+        let n = db.create("", None, true).unwrap();
+        let at = Utc::now().timestamp_millis() + 3_600_000;
+        db.set_reminder(&n.id, at).unwrap();
+
+        assert_eq!(db.drop_empty_drafts(None).unwrap(), 0);
+        assert_eq!(titles(&db).len(), 1);
+    }
+
+    /// 空白草稿是彻底删除，不该进回收站（它们从没承载过内容）。
+    #[test]
+    fn dropped_drafts_do_not_enter_trash() {
+        let mut db = tmp_db();
+        db.create("", None, true).unwrap();
+        db.drop_empty_drafts(None).unwrap();
+        assert!(
+            db.list("", None, true).unwrap().is_empty(),
+            "空白草稿不该出现在回收站里"
+        );
+    }
+
+    /// 老库升级：v1 的 notes 表没有 sort_order，打开后要自动补上，
+    /// 且已有便笺的顺序不变。
+    #[test]
+    fn migrate_adds_sort_order_without_disturbing_order() {
+        let p = std::env::temp_dir().join(format!("nb-migrate-{}.db", new_id()));
+        {
+            // 手工造一个 v1 表结构
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE notes (
+                     id TEXT PRIMARY KEY, content TEXT NOT NULL DEFAULT '', color TEXT,
+                     pinned INTEGER NOT NULL DEFAULT 0, remind_at INTEGER,
+                     remind_state TEXT NOT NULL DEFAULT 'none',
+                     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER
+                 );
+                 CREATE TABLE versions (id INTEGER PRIMARY KEY AUTOINCREMENT, note_id TEXT NOT NULL,
+                     content TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES('schema_version', '1');
+                 INSERT INTO notes(id, content, pinned, remind_state, created_at, updated_at)
+                     VALUES('old1', '老便笺一', 0, 'none', 1, 1),
+                           ('old2', '老便笺二', 0, 'none', 2, 2);",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&p).unwrap();
+        assert_eq!(titles(&db), vec!["老便笺二", "老便笺一"], "升级后顺序变了");
+        let v: String = db
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION.to_string(), "schema_version 没跟着升上去");
+        let _ = fs::remove_file(&p);
     }
 
     #[test]

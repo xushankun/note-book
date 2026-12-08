@@ -8,6 +8,8 @@ const settings: Settings = {
   sidebarWidth: 258,
   autostart: false,
   closeToTrayHintShown: false,
+  globalShortcut: 'Ctrl+Alt+N',
+  dropEmptyDraft: true,
 }
 
 const note = (id: string, over: Partial<Note> = {}): Note => ({

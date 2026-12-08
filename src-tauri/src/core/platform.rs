@@ -15,6 +15,10 @@ const RUN_VALUE: &str = "NotesBook";
 ///
 /// 写入 HKCU 而非 HKLM：**不需要管理员权限**，不会触发 UAC。
 /// 这也是 per-user 安装的前提——受限账户也能用。
+///
+/// 命令行带 `--silent`：注册表 Run 项不带参数时，开机后应用会正常
+/// 显示主窗口，直接盖在用户刚登录的桌面上。带 --silent 后
+/// `tray::restore_window` 会把它当成「只驻留托盘」，窗口不出现。
 #[cfg(target_os = "windows")]
 pub fn set_autostart(enable: bool) -> AppResult<()> {
     use std::process::Command;
@@ -36,7 +40,7 @@ pub fn set_autostart(enable: bool) -> AppResult<()> {
             "/t",
             "REG_SZ",
             "/d",
-            &format!("\"{exe}\""),
+            &format!("\"{exe}\" --silent"),
             "/f",
         ]);
     } else {

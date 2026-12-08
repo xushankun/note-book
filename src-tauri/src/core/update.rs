@@ -709,21 +709,19 @@ fn fetch_sig_text(url: &str) -> AppResult<String> {
 /// `/UPDATE` —— 声明这是更新而非全新安装，跳过「清空旧数据目录」与
 ///              「删注册表卸载项」的分支（见 Tauri 模板里的 $UpdateMode）。
 /// `/S`      —— 静默安装，不弹向导。
-/// `/R`      —— **安装完成后自动重新启动应用**。
 ///
-/// 为什么以前不加 `/R`：注释里当时的理由是「新进程立刻拉起，可能撞上
-/// 还没退干净的旧进程，与单实例插件打架」。这个担心其实不成立 ——
-/// 安装器要覆盖 `notes-book.exe`，旧进程还在跑时文件被锁、覆盖会失败。
-/// 换句话说：**只要安装成功走到 `.onInstSuccess`，旧进程就一定已经退出**。
-/// 所以 Tauri 在那一刻用 `RunAsUser` 拉起的新进程必然是唯一实例。
+/// **这里刻意没有 `/R`。** 自动重启由安装器自己负责，见
+/// `src-tauri/windows/hooks.nsh` 的 `NSIS_HOOK_POSTINSTALL`。
 ///
-/// 代价是用户得自己去托盘或开始菜单再点一次 —— 明明刚点过「立即更新」，
-/// 却要再找一个入口把应用打开，这一步纯属多余。
+/// 为什么不用 `/R`：`/R` 是**调用方**传给安装器的参数，而调用方是
+/// **旧版本的应用**。于是「装上会自动重启」这件事只能从下一版开始生效 ——
+/// v0.1.6 写了 `/R`，但升到 v0.1.6 的那一次是 v0.1.5 在调用，它不知道 `/R`。
+/// 修 bug 的版本享受不到自己的修复，用户实测就是这么卡住的。
 ///
-/// 注意 `/R` 只对静默/被动模式生效（Tauri 模板里 .onInstSuccess 的判断），
-/// 图形向导本来就有「运行应用」勾选框。我们全程静默，所以必须显式传。
-fn installer_args() -> [&'static str; 3] {
-    ["/S", "/UPDATE", "/R"]
+/// 把决定权交给安装器，代际依赖才真正断掉：安装器永远是**刚下载的那个版本**，
+/// 它读注册表里的用户偏好自己判断。
+fn installer_args() -> [&'static str; 2] {
+    ["/S", "/UPDATE"]
 }
 
 /// 启动安装器并让本进程退出。
@@ -731,7 +729,8 @@ fn installer_args() -> [&'static str; 3] {
 /// 不加 `/ARGS`：那是把参数转发给重启后的应用，这里没有要传的。
 /// 也不加 `/P`（被动模式）：那个会显示进度条窗口，静默更新不需要。
 ///
-/// 注意：调用后本进程必须退出，否则安装器无法覆盖正在运行的 exe。
+/// 注意：调用后本进程必须退出，否则安装器无法覆盖正在运行的 exe
+/// （Tauri 模板里的 `CheckIfAppIsRunning` 会直接结束了它，退出码 0）。
 pub fn install(pending: &PendingUpdate) -> AppResult<()> {
     let exe = Path::new(&pending.installer);
     if !exe.is_file() {
@@ -1238,16 +1237,19 @@ mod tests {
     ///
     // ---------- 安装参数 ----------
 
-    /// `/R` 必须在参数里。
+    /// `/R` **不能在**参数里，自动重启归安装器管。
     ///
-    /// 这条是给「点立即更新后要手动再打开应用」那个体验兜底的：
-    /// 少了 `/R`，NSIS 装完就默默结束，用户得自己去找托盘图标。
-    /// 参数是字符串数组，漏了不会有任何编译错误或运行时报错 ——
-    /// 只能靠测试钉住。
+    /// 这条测试守的是一个反直觉的取舍：加 `/R` 看着更「完整」，
+    /// 但 `/R` 由调用方（旧版本）决定，会把重启能力锁在「下一版才生效」的死循环里。
+    /// 真要加回来，必须同时确认 hooks.nsh 里没有重复拉起。
     #[test]
-    fn installer_args_requests_restart() {
+    fn installer_args_leaves_restart_to_installer() {
         let args = installer_args();
-        assert!(args.contains(&"/R"), "缺少 /R 就不会自动重启，实际：{args:?}");
+        assert!(
+            !args.contains(&"/R"),
+            "自动重启已交给 hooks.nsh 的 NSIS_HOOK_POSTINSTALL，\
+             再加 /R 会拉起两个进程：{args:?}"
+        );
     }
 
     /// 静默 + 更新模式也不能丢，否则会弹出安装向导、
@@ -1263,7 +1265,7 @@ mod tests {
     #[test]
     fn installer_args_has_no_extra_flags() {
         let args = installer_args();
-        assert_eq!(args.len(), 3, "参数个数变了要重新确认每个的作用：{args:?}");
+        assert_eq!(args.len(), 2, "参数个数变了要重新确认每个的作用：{args:?}");
         assert!(!args.contains(&"/P"), "/P 会显示进度条窗口");
         assert!(!args.contains(&"/ARGS"), "/ARGS 需要跟值，这里没有");
     }
@@ -1314,6 +1316,67 @@ mod tests {
             "应按哈希不符拒绝，实际：{msg}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 读随 crate 编译进来的 NSIS 钩子文件。
+    ///
+    /// 用 `include_str!` 而不是运行时读磁盘：钩子文件本身不参与编译，
+    /// 这样 CI 上跑一次 `cargo test` 就能发现它被删了或改坏了。
+    fn hooks_nsh() -> &'static str {
+        include_str!("../../windows/hooks.nsh")
+    }
+
+    /// 自动重启的逻辑必须真的在钩子里，否则「装完自己回来」又没了。
+    ///
+    /// 这条的存在理由有点特别：重启从 Rust 挪到了 NSIS 脚本里，
+    /// Rust 侧的测试再也覆盖不到运行时行为。不在这里钉一下的话，
+    /// 把 hooks.nsh 里的 RunAsUser 删掉、或者 tauri.conf.json 里
+    /// 忘了配 installerHooks，所有测试仍然全绿 —— 而功能已经没了。
+    #[test]
+    fn hook_relaunches_after_install() {
+        let s = hooks_nsh();
+        assert!(
+            s.contains("NSIS_HOOK_POSTINSTALL"),
+            "钩子宏名必须叫 NSIS_HOOK_POSTINSTALL，Tauri 只认这个名字"
+        );
+        assert!(
+            s.contains("nsis_tauri_utils::RunAsUser"),
+            "钩子里没有 RunAsUser，装完不会重启"
+        );
+        assert!(
+            s.contains("${MAINBINARYNAME}.exe"),
+            "拉起的必须是安装后的主程序，别硬编码文件名"
+        );
+    }
+
+    /// 钩子只在「没有完成页可点」的通道里重启。
+    ///
+    /// 图形向导自带「运行应用」勾选框，我们再拉一次就是两个进程。
+    /// `installer_args()` 传的是 `/S`，所以正常更新一定走这个分支。
+    #[test]
+    fn hook_only_relaunches_for_silent_or_passive() {
+        let s = hooks_nsh();
+        assert!(
+            s.contains("$PassiveMode = 1") && s.contains("${Silent}"),
+            "缺少通道判断，图形安装时会和「运行应用」勾选框重复拉起"
+        );
+        // 判断必须在 RunAsUser 之前，否则等于无条件重启
+        let cond = s.find("${Silent}").expect("有 Silent 判断");
+        let run = s.find("RunAsUser").expect("有 RunAsUser");
+        assert!(cond < run, "通道判断必须在 RunAsUser 之前");
+    }
+
+    /// tauri.conf.json 要真的把钩子接上。
+    ///
+    /// 单独写这条，是因为「文件写好了但没配置」在本项目反复出现
+    /// （回收站清理、更新缓存清理都是这个形状）。
+    #[test]
+    fn conf_wires_the_installer_hooks() {
+        let conf = include_str!("../../tauri.conf.json");
+        assert!(
+            conf.contains("installerHooks") && conf.contains("hooks.nsh"),
+            "tauri.conf.json 没配 nsis.installerHooks，钩子不会被打进安装包"
+        );
     }
 
     /// 真实网络端到端：向公开仓库查最新 release，验证

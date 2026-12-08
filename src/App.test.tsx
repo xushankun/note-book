@@ -61,6 +61,8 @@ const api = vi.hoisted(() => ({
   installUpdate: vi.fn(),
   discardUpdate: vi.fn(),
   quitForUpdate: vi.fn(),
+  reorderNotes: vi.fn(),
+  dropEmptyDrafts: vi.fn(),
 }))
 vi.mock('./lib/api', () => ({ api }))
 
@@ -106,6 +108,8 @@ const settings = (): Settings => ({
   sidebarWidth: 258,
   autostart: false,
   closeToTrayHintShown: false,
+  globalShortcut: 'Ctrl+Alt+N',
+  dropEmptyDraft: true,
 })
 
 const info = (): AppInfo => ({
@@ -226,6 +230,9 @@ beforeEach(() => {
   api.restoreVersion.mockReset().mockResolvedValue(undefined)
   api.getSettings.mockReset().mockResolvedValue(settings())
   api.updateSettings.mockReset().mockResolvedValue(null)
+  api.reorderNotes.mockReset().mockResolvedValue(undefined)
+  // 默认"没什么可清"，避免每个用例都要显式 mock 一次
+  api.dropEmptyDrafts.mockReset().mockResolvedValue(0)
 
   // Clipboard：jsdom 里不存在
   Object.defineProperty(navigator, 'clipboard', {
@@ -342,6 +349,126 @@ describe('App 快捷键', () => {
     fireEvent.keyDown(window, { key: 'z', ctrlKey: true })
     await waitFor(() => expect(api.restoreNote).toHaveBeenCalledWith('n9'))
     expect(actions.setUndo).toHaveBeenCalledWith(null)
+  })
+})
+
+describe('App Del 键删除', () => {
+  /* Del 键的难点全在"什么情况下不该删"。这些边界一旦漏掉，
+     用户删一个字就把整条便笺弄没了 —— 属于数据丢失级事故。 */
+  it('不在输入框时按 Del 弹确认框', () => {
+    setStore({ current: note('n1'), notes: [summary('n1', { title: '会议' })] })
+    render(<App />)
+
+    fireEvent.keyDown(window, { key: 'Delete' })
+
+    const text = document.body.textContent ?? ''
+    expect(text).toContain('删除「会议」？')
+    // 先确认再删：Del 是一键操作，误触代价太高
+    expect(api.deleteNote).not.toHaveBeenCalled()
+  })
+
+  it('光标在正文里按 Del 只删字，绝不删整条便笺', () => {
+    setStore({ current: note('n1'), notes: [summary('n1')] })
+    render(<App />)
+
+    const body = document.getElementById('edBody')!
+    body.focus()
+    expect(document.activeElement).toBe(body)
+
+    fireEvent.keyDown(window, { key: 'Delete' })
+
+    expect(document.body.textContent).not.toContain('删除「')
+    expect(api.deleteNote).not.toHaveBeenCalled()
+  })
+
+  it('光标在搜索框里按 Del 也不该删便笺', () => {
+    setStore({ current: note('n1'), notes: [summary('n1')] })
+    render(<App />)
+
+    const input = screen.getByPlaceholderText('搜索标题和正文')
+    input.focus()
+    fireEvent.keyDown(window, { key: 'Delete' })
+
+    expect(document.body.textContent).not.toContain('删除「')
+  })
+
+  it('没选中任何便笺时按 Del 什么都不发生', () => {
+    setStore({ current: null, notes: [] })
+    render(<App />)
+
+    fireEvent.keyDown(window, { key: 'Delete' })
+    expect(document.body.textContent).not.toContain('删除「')
+  })
+
+  it('确认后真的删除，并留下撤销入口', async () => {
+    const { actions } = setStore({
+      current: note('n1'),
+      notes: [summary('n1', { title: '会议' })],
+    })
+    render(<App />)
+
+    fireEvent.keyDown(window, { key: 'Delete' })
+    fireEvent.click(screen.getByText('删除'))
+
+    await waitFor(() => expect(api.deleteNote).toHaveBeenCalledWith('n1'))
+    expect(actions.setUndo).toHaveBeenCalledWith({ id: 'n1', title: '会议' })
+  })
+
+  /* 弹层开着时按 Del，意图属于那一层（比如确认框里想取消），
+     不该穿透到底下的列表再弹一个确认框。 */
+  it('确认框已经开着时再按 Del 不会叠出第二个确认框', () => {
+    setStore({ current: note('n1'), notes: [summary('n1', { title: '会议' })] })
+    render(<App />)
+
+    fireEvent.keyDown(window, { key: 'Delete' })
+    fireEvent.keyDown(window, { key: 'Delete' })
+
+    // 只应有一个确认框（一个"删除「会议」？"标题）
+    const hits = (document.body.textContent ?? '').split('删除「会议」？').length - 1
+    expect(hits).toBe(1)
+  })
+})
+
+describe('App 空白草稿清理', () => {
+  /* 用户按 Ctrl+N 得到一张白纸，一个字没写就切走 —— 那条不该留在列表里。
+     反过来，写了字就必须保留。 */
+  it('从空白草稿切走时把它清掉', async () => {
+    setStore({
+      current: note('blank', { content: '' }),
+      notes: [summary('blank'), summary('n2')],
+    })
+    render(<App />)
+
+    // 点侧栏另一条。参数是"新选中的 id"：被清掉的是上一条空白草稿，
+    // 而当前这条（n2）要豁免 —— 传错就会把用户刚点开的也删了。
+    fireEvent.click(screen.getByText('标题 n2'))
+    await waitFor(() => expect(api.dropEmptyDrafts).toHaveBeenCalledWith('n2'))
+  })
+
+  it('写了内容的便笺切走时不能清', async () => {
+    setStore({
+      current: note('n1', { content: '有字' }),
+      notes: [summary('n1'), summary('n2')],
+    })
+    render(<App />)
+
+    fireEvent.click(screen.getByText('标题 n2'))
+    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n2'))
+    expect(api.dropEmptyDrafts).not.toHaveBeenCalled()
+  })
+
+  it('设置里关掉自动清理后就不清', async () => {
+    const store = setStore({
+      current: note('blank', { content: '' }),
+      notes: [summary('blank'), summary('n2')],
+    })
+    ;(store.store.state.settings as { dropEmptyDraft: boolean }).dropEmptyDraft = false
+
+    render(<App />)
+    fireEvent.click(screen.getByText('标题 n2'))
+
+    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n2'))
+    expect(api.dropEmptyDrafts).not.toHaveBeenCalled()
   })
 })
 

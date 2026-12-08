@@ -79,6 +79,25 @@ pub struct Settings {
     pub sidebar_width: i64,
     pub autostart: bool,
     pub close_to_tray_hint_shown: bool,
+    /// 唤出窗口的全局快捷键，形如 `Ctrl+Alt+N`；空串表示关闭。
+    ///
+    /// 用 `Option` + `#[serde(default)]` 而不是裸 String：老版本存下来的
+    /// settings JSON 里没有这个字段，反序列化会失败 —— 而 `settings()` 的
+    /// 兜底是「解析失败回落默认值」，等于把用户的主题、字号、侧栏宽
+    /// 全部悄悄重置。加 default 才能真正兼容旧配置。
+    #[serde(default = "default_global_shortcut")]
+    pub global_shortcut: String,
+    /// 新建空白便笺后，若一直没写内容就切走，是否自动丢弃。
+    #[serde(default = "default_true")]
+    pub drop_empty_draft: bool,
+}
+
+fn default_global_shortcut() -> String {
+    "Ctrl+Alt+N".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -89,6 +108,8 @@ impl Default for Settings {
             sidebar_width: 258,
             autostart: false,
             close_to_tray_hint_shown: false,
+            global_shortcut: default_global_shortcut(),
+            drop_empty_draft: true,
         }
     }
 }

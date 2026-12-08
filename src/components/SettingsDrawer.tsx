@@ -23,6 +23,15 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
   const { state, actions } = store
   const { settings, info } = state
   const [busy, setBusy] = useState<string | null>(null)
+  /** 全局快捷键输入框的草稿。单独存是为了「没点应用就不生效」：
+   *  直接绑 settings 会在每次按键都触发一次注册请求。 */
+  const [shortcutDraft, setShortcutDraft] = useState(settings.globalShortcut)
+
+  // 设置从后端回填后（比如打开抽屉时刷新），把输入框同步成真实值。
+  // 只跟 settings 走，不跟 draft 走，否则用户输入会被自己覆盖。
+  useEffect(() => {
+    setShortcutDraft(settings.globalShortcut)
+  }, [settings.globalShortcut])
 
   const patch = async (next: Partial<typeof settings>) => {
     const merged = { ...settings, ...next }
@@ -31,13 +40,44 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
       // 返回非空字符串表示「设置已存，但自启没写成」，如实提示而不是假装成功
       const warn = await api.updateSettings(merged)
       if (warn) {
-        actions.toast('设置已保存，但开机自启未生效', warn)
+        actions.toast('设置已保存，但有一项未生效', warn)
         // 回填真实状态，避免开关显示与系统不一致
         const real = await api.getSettings()
         actions.setSettings({ ...merged, autostart: real.autostart })
+        // 全局快捷键被占用的场景：输入框要退回真实生效的那个键，
+        // 否则用户以为已经改成了新的
+        setShortcutDraft(real.globalShortcut)
       }
     } catch (e) {
       actions.toast('设置未保存', String(e))
+    }
+  }
+
+  /** 应用全局快捷键。与 patch 分开：这条路径失败时必须把输入框还原，
+   *  而 patch 里失败只需回填 autostart。 */
+  const saveShortcut = async () => {
+    const next = shortcutDraft.trim()
+    if (next === settings.globalShortcut) return
+    setBusy('shortcut')
+    actions.setSettings({ ...settings, globalShortcut: next })
+    try {
+      const warn = await api.updateSettings({ ...settings, globalShortcut: next })
+      if (warn) {
+        actions.toast('快捷键未生效', warn)
+        // 后端已尝试退回旧键，这里把界面也拉回真实状态
+        const real = await api.getSettings()
+        actions.setSettings(real)
+        setShortcutDraft(real.globalShortcut)
+      } else if (next) {
+        actions.toast(`已启用 ${next}`, '在任何程序里按下都能唤出便笺')
+      } else {
+        actions.toast('已关闭全局快捷键')
+      }
+    } catch (e) {
+      actions.toast('快捷键未保存', String(e))
+      setShortcutDraft(settings.globalShortcut)
+    } finally {
+      setBusy(null)
     }
   }
 
@@ -184,7 +224,7 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
 
       <div className="sec">
         <div className="sec-t">行为</div>
-        <Row label="开机自动启动" desc="登录 Windows 后在托盘静默启动">
+        <Row label="开机自动启动" desc="登录 Windows 后在托盘静默启动，不弹窗">
           <button
             className={`btn${settings.autostart ? '' : ' ghost'}`}
             onClick={() => void patch({ autostart: !settings.autostart })}
@@ -195,6 +235,61 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
         <Row label="关闭窗口时" desc="点右上角 × 收进托盘，不退出程序">
           <span className="val">最小化到托盘</span>
         </Row>
+        <Row
+          label="丢弃空白草稿"
+          desc="新建后一个字没写就切走时，不把它留在列表里"
+        >
+          <button
+            className={`btn${settings.dropEmptyDraft ? '' : ' ghost'}`}
+            onClick={() => void patch({ dropEmptyDraft: !settings.dropEmptyDraft })}
+          >
+            {settings.dropEmptyDraft ? '已开启' : '已关闭'}
+          </button>
+        </Row>
+      </div>
+
+      <div className="sec">
+        <div className="sec-t">全局快捷键</div>
+        {/* 这是唯一一个"按了之后全系统都能唤出"的开关，
+            所以单独成组，不混在「行为」里当一行。
+            输入框而不是录制按钮：录制要处理修饰键单独按下、组合键回显、
+            非法组合拒绝，一套做下来比手输更容易出错，而用户要写的
+            本来就只是 "Ctrl+Alt+N" 这么几个字符。 */}
+        <Row
+          label="唤出窗口"
+          desc="在任何程序里按下都把便笺叫到前台；清空则关闭"
+        >
+          <span className="val">
+            <kbd>{settings.globalShortcut || '未设置'}</kbd>
+          </span>
+        </Row>
+        <div className="keycap-row">
+          <input
+            className="text-input"
+            value={shortcutDraft}
+            placeholder="例如 Ctrl+Alt+N"
+            spellCheck={false}
+            onChange={(e) => setShortcutDraft(e.target.value)}
+            onBlur={() => void saveShortcut()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                void saveShortcut()
+              }
+              if (e.key === 'Escape') {
+                setShortcutDraft(settings.globalShortcut)
+                e.currentTarget.blur()
+              }
+            }}
+          />
+          <button className="btn" disabled={busy !== null} onClick={() => void saveShortcut()}>
+            应用
+          </button>
+        </div>
+        <div className="sec-foot">
+          需要至少一个修饰键（Ctrl / Alt / Shift / Win）。若提示「已被其他软件占用」，
+          换个组合即可 —— 这类冲突很常见，微信、QQ 音乐都注册过全局热键。
+        </div>
       </div>
 
       <div className="sec">
@@ -248,7 +343,7 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
 
       <div className="sec">
         <div className="sec-t">快捷键</div>
-        <Row label="应用内记录" desc="窗口已在前台时；窗口在托盘时用托盘菜单「记一条」">
+        <Row label="应用内记录" desc="窗口已在前台时">
           <span className="val">
             <kbd>Ctrl</kbd> <kbd>K</kbd>
           </span>
@@ -263,11 +358,17 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
             <kbd>Ctrl</kbd> <kbd>N</kbd>
           </span>
         </Row>
-        {/* 原来这里有一整行「快速记录（全局）— 尚未实现 — 暂不可用」。
-            把没做的功能摆成一行设置项，等于向用户承诺一个按了没反应的东西，
-            还占掉一整行视觉重量。改成末尾一句小字，说明现状与替代路径。 */}
+        <Row label="删除当前便笺" desc="会先弹确认，删后仍可撤销">
+          <span className="val">
+            <kbd>Del</kbd>
+          </span>
+        </Row>
+        <Row label="调整顺序" desc="在列表里按住任意一条上下拖动">
+          <span className="val">拖动</span>
+        </Row>
         <div className="sec-foot">
-          「任意界面下唤出输入框」的全局快捷键还没做。要随时记一条，点托盘图标选「记一条」。
+          唤出窗口的全局快捷键在上面「全局快捷键」一组里设置 —— 它可以做到
+          窗口在托盘时也把便笺叫出来，不限于应用内。
         </div>
       </div>
 
