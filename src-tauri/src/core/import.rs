@@ -230,8 +230,20 @@ mod tests {
      */
 
     /// 在临时目录建文件，跑完自动清理。
+    ///
+    /// 目录名必须**每个测试都不一样**。最初用 `process::id()` 做后缀，
+    /// 而 Rust 的测试默认是多线程并行 —— 同一个进程里几个测试拿到同一个目录名，
+    /// 互相 `remove_dir_all` 把对方的文件删了，表现是随机某个测试读到
+    /// 「文件不存在」。这种偶发失败比没有测试更糟，因为会训练人忽略红灯。
     fn with_temp_files<T>(files: &[(&str, Vec<u8>)], f: impl FnOnce(&Path) -> T) -> T {
-        let dir = std::env::temp_dir().join(format!("notesbook-import-{}", std::process::id()));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "notesbook-import-{}-{}",
+            std::process::id(),
+            n
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("建临时目录");
         for (name, body) in files {

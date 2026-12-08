@@ -8,6 +8,7 @@
  *   3. 待办勾选要回写正文（不是只改 UI），否则重新打开又变回未完成
  */
 
+import { useState } from 'react'
 import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { Editor } from './Editor'
@@ -314,5 +315,105 @@ describe('Editor 保存状态指示', () => {
     const { container } = renderEditor()
     const el = container.querySelector('.save-state')
     expect(el?.textContent?.trim()).toBe('')
+  })
+})
+
+/* ---------- 待办键盘增强 ----------
+ *
+ * 纯函数在 lib/text.test.ts 里已经测透了，这里只测**接线**：
+ * 按下某个键之后，正文是否真的被改、光标是否被放回去。
+ * 这类「逻辑对但没挂上事件」的 bug，纯函数测试一条都发现不了。
+ */
+describe('Editor 待办键盘增强', () => {
+  /** 受控 textarea 需要跟着 setDraft 更新 value，否则读不到新内容 */
+  function renderControlled(initial: string) {
+    const store = fakeStore(note({ content: initial }))
+    const autosave = fakeAutosave()
+    const setDraft = vi.fn()
+    function Wrap() {
+      const [v, setV] = useState(initial)
+      return (
+        <Editor
+          store={store}
+          autosave={autosave}
+          onTogglePin={noop}
+          onPickColor={noop}
+          onRemind={noop}
+          onHistory={noop}
+          onDelete={noop}
+          draft={v}
+          setDraft={(s: string) => {
+            setDraft(s)
+            setV(s)
+          }}
+        />
+      )
+    }
+    render(<Wrap />)
+    const ta = screen.getByPlaceholderText(/写点什么/) as HTMLTextAreaElement
+    return { ta, setDraft, autosave, store }
+  }
+
+  it('Ctrl+Enter 在光标行下方插一条待办', () => {
+    const { ta, setDraft } = renderControlled('第一行')
+    ta.setSelectionRange(3, 3)
+    fireEvent.keyDown(ta, { key: 'Enter', ctrlKey: true })
+    expect(setDraft).toHaveBeenCalledWith('第一行\n- [ ] ')
+  })
+
+  it('待办行尾按 Enter 续写，且不产生普通换行', () => {
+    const { ta, setDraft } = renderControlled('- [ ] 买牛奶')
+    ta.setSelectionRange(10, 10)
+    fireEvent.keyDown(ta, { key: 'Enter' })
+    expect(setDraft).toHaveBeenCalledWith('- [ ] 买牛奶\n- [ ] ')
+  })
+
+  it('普通文本行按 Enter 不接管（交给浏览器换行）', () => {
+    const { ta, setDraft } = renderControlled('普通一行')
+    ta.setSelectionRange(4, 4)
+    fireEvent.keyDown(ta, { key: 'Enter' })
+    expect(setDraft).not.toHaveBeenCalled()
+  })
+
+  it('Ctrl+D 勾选当前待办', () => {
+    const { ta, setDraft } = renderControlled('- [ ] 买牛奶')
+    ta.setSelectionRange(5, 5)
+    fireEvent.keyDown(ta, { key: 'd', ctrlKey: true })
+    expect(setDraft).toHaveBeenCalledWith('- [x] 买牛奶')
+  })
+
+  it('有选区时 Ctrl+D 不接管（那是用户想复制/查找）', () => {
+    const { ta, setDraft } = renderControlled('- [ ] 买牛奶')
+    ta.setSelectionRange(2, 6)
+    fireEvent.keyDown(ta, { key: 'd', ctrlKey: true })
+    expect(setDraft).not.toHaveBeenCalled()
+  })
+
+  it('输入法组词时按 Enter 绝不能插待办', () => {
+    const { ta, setDraft } = renderControlled('- [ ] 买牛奶')
+    ta.setSelectionRange(10, 10)
+    // nativeEvent.isComposing 才是关键：拼音选词时 Enter 是这个状态
+    fireEvent.keyDown(ta, { key: 'Enter', isComposing: true })
+    expect(setDraft).not.toHaveBeenCalled()
+  })
+
+  it('行首敲 [] 后自动补成标准待办', () => {
+    const { ta, setDraft } = renderControlled('')
+    // 模拟用户刚敲完 "[]"，光标在末尾
+    fireEvent.change(ta, { target: { value: '[]', selectionStart: 2 } })
+    expect(setDraft).toHaveBeenCalledWith('- [ ] ')
+  })
+
+  it('行内出现的 [] 不被改写', () => {
+    const { ta, setDraft } = renderControlled('')
+    fireEvent.change(ta, { target: { value: '数组 arr[] 后面', selectionStart: 12 } })
+    expect(setDraft).toHaveBeenCalledWith('数组 arr[] 后面')
+  })
+
+  it('Shift+Enter 不被接管（要用来在待办里换行）', () => {
+    const { ta, setDraft } = renderControlled('- [ ] 买牛奶')
+    ta.setSelectionRange(10, 10)
+    fireEvent.keyDown(ta, { key: 'Enter', shiftKey: true })
+    expect(setDraft).not.toHaveBeenCalled()
   })
 })
