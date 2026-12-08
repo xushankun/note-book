@@ -51,6 +51,18 @@ pub fn run() {
             let restore = db.load_window_state().ok().flatten();
             app.manage(AppState { db: Mutex::new(db) });
 
+            // 清掉「已经装过」的更新缓存。
+            //
+            // 安装器启动后本进程必须退出（要覆盖正在运行的 exe），所以 install()
+            // 里没机会清理。不在这里补一刀的话，升级完成重启后设置页会一直显示
+            // 「v0.1.4 已下载 · 待安装」—— 而运行的正是 v0.1.4，安装包还白占磁盘。
+            //
+            // 忽略错误：缓存目录读不了不该挡住启动，用户打开应用是为了写东西。
+            if let Ok(dir) = crate::core::db::data_dir() {
+                let v = env!("CARGO_PKG_VERSION");
+                let _ = crate::core::update::cleanup_stale_pending(&dir, v);
+            }
+
             // 首次启动的示例数据
             if let Some(state) = handle.try_state::<AppState>() {
                 if let Ok(db) = state.db.lock() {

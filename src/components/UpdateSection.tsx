@@ -21,6 +21,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { api } from '../lib/api'
+import { isNewer } from '../lib/version'
 import type { DownloadProgress, PendingUpdate, UpdateCheck } from '../types'
 import { EVENT_UPDATE_PROGRESS } from '../types'
 import type { Store } from '../hooks/useStore'
@@ -105,18 +106,27 @@ export function UpdateSection({ store, currentVersion }: Props) {
 
   // 打开设置页先看磁盘上有没有已下载的更新 —— 有就直接进 ready，
   // 这样「昨天下了、今天再装」不用重新下载。
+  //
+  // 但必须过滤掉「已经不新」的缓存：后端启动时虽已清过一遍，这里再挡一次。
+  // 否则一旦清理漏掉（旧版残留、清理失败），界面就会在 v0.1.4 上显示
+  // 「v0.1.4 已下载 · 待安装」，让人以为还能再装一次。
   useEffect(() => {
     void api
       .pendingUpdate()
       .then((p) => {
         if (!alive.current || !p) return
+        // 当前版本已知且缓存不比它新 → 这条缓存没有意义，主动丢弃
+        if (currentVersion && !isNewer(p.version, currentVersion)) {
+          void api.discardUpdate().catch(() => {})
+          return
+        }
         setPending(p)
         setPhase('ready')
       })
       .catch(() => {
         // 读缓存失败不影响主流程（比如目录权限异常），静默降级到 idle
       })
-  }, [])
+  }, [currentVersion])
 
   // 订阅下载进度。只在下拉期间有效，卸载时解绑。
   useEffect(() => {

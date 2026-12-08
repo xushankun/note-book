@@ -142,17 +142,29 @@ describe('UpdateSection 检查更新', () => {
     expect(screen.getAllByText('v0.1.1').length).toBeGreaterThan(1)
   })
 
-  it('已是最新时清掉比当前更旧的残留缓存', async () => {
+  it('磁盘上残留比当前更旧的缓存时，挂载即丢弃、不进待安装态', async () => {
     // 磁盘上躺着一个 0.1.0 的包，而当前已经是 0.1.1。
-    // 不清理的话，那个包既占地方，也可能在某种路径下被误装成降级。
+    // 不清理的话，那个包既占地方，也会让界面显示一个根本不该装的版本。
+    //
+    // 这条以前是「先显示立即更新、点检查更新后再清」。现在改成挂载时
+    // 直接丢弃：既然缓存版本 <= 当前版本，它就没有任何存在意义，
+    // 让用户在那一瞬间看到「立即更新」本身就是错的。
     api.pendingUpdate.mockResolvedValue(pending({ version: '0.1.0' }))
-    api.checkUpdate.mockResolvedValue(checkResult({ available: false, latest: '0.1.1' }))
     renderSection()
 
-    await waitFor(() => expect(screen.getByText('立即更新')).toBeTruthy())
-    fireEvent.click(screen.getByText('检查更新'))
-
     await waitFor(() => expect(api.discardUpdate).toHaveBeenCalled())
+    // 不该出现待安装面板
+    expect(screen.queryByText(/v0\.1\.0 已下载/)).toBeNull()
+    expect(screen.queryByText('立即更新')).toBeNull()
+  })
+
+  it('缓存版本比当前版本新时才进入待安装态', async () => {
+    // 反过来：真正「下了还没装」的包必须留着，否则用户白下载 2.6MB
+    api.pendingUpdate.mockResolvedValue(pending({ version: '0.1.2' }))
+    renderSection()
+
+    await waitFor(() => expect(screen.getByText(/v0\.1\.2 已下载/)).toBeTruthy())
+    expect(api.discardUpdate).not.toHaveBeenCalled()
   })
 
   it('发现新版本时显示版本号、体积与更新日志', async () => {

@@ -160,6 +160,35 @@ pub fn load_pending(data_dir: &Path) -> Option<PendingUpdate> {
     Some(p)
 }
 
+/// 清掉「已经装过、或比当前版本还旧」的更新缓存。启动时调一次。
+///
+/// 为什么必须有这一步：`install()` 启动 NSIS 安装器后本进程就被要求退出，
+/// **没有任何机会清理缓存** —— 安装器要覆盖正在运行的 exe，进程必须先走。
+/// 于是升级完成后重启，新版本读到的 `pending.json` 还指着「刚装完的那个包」，
+/// 设置页就开始显示「v0.1.4 已下载 · 待安装」，可运行中的明明就是 v0.1.4。
+/// 用户点「立即更新」只会再装一遍，安装包还白占 2.6MB 磁盘。
+///
+/// 判据很简单：缓存版本 <= 当前版本 ⇒ 它已经没有意义了。
+/// 用 `!is_newer(pending, current)` 而不是 `==`，顺带处理跨版本跳级、
+/// 以及用户手动降级后残留更高版本缓存的边角情况。
+///
+/// 返回是否真的清掉了东西，便于日志与测试断言。
+pub fn cleanup_stale_pending(data_dir: &Path, current: &str) -> bool {
+    let Some(p) = load_pending(data_dir) else {
+        // 没有 pending，但仍然可能有孤儿安装包（pending.json 丢了、exe 还在）
+        prune_old(data_dir, None);
+        return false;
+    };
+    if is_newer(&p.version, current) {
+        // 确实是「还没装上的新版本」，留着，用户下次打开还能直接装
+        return false;
+    }
+    let _ = clear_pending(data_dir);
+    // 顺手扫掉可能残留的其他旧包（跳过前几个版本没装的场景）
+    prune_old(data_dir, None);
+    true
+}
+
 /// 写入待安装记录。先写临时文件再改名，避免写一半断电留下坏 JSON。
 pub fn save_pending(data_dir: &Path, p: &PendingUpdate) -> AppResult<()> {
     let dir = updates_dir(data_dir);
@@ -1090,6 +1119,99 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // ---------- 升级后清理残留缓存 ----------
+
+    /// 造一个「已下载待安装」的现场，返回 (dir, installer 路径)。
+    fn seed_pending(dir: &Path, version: &str) -> PathBuf {
+        let ud = updates_dir(dir);
+        fs::create_dir_all(&ud).unwrap();
+        let installer = ud.join(installer_name(version));
+        fs::write(&installer, vec![0u8; 64]).unwrap();
+        let p = PendingUpdate {
+            version: version.into(),
+            installer: installer.display().to_string(),
+            size: 64,
+            sha256: None,
+            notes: String::new(),
+            downloaded_at: 0,
+        };
+        save_pending(dir, &p).unwrap();
+        installer
+    }
+
+    /// 核心回归：升级到 v0.1.4 后重启，v0.1.4 自己的安装包必须被清掉。
+    ///
+    /// 这就是用户报的那个现象 —— 装完新版，设置页还写着
+    /// 「v0.1.4 已下载 · 待安装」，而运行的正是 v0.1.4。
+    /// 根因是 install() 启动安装器后进程必须退出，没人清缓存。
+    #[test]
+    fn cleanup_removes_cache_of_current_version() {
+        let dir = tmp_dir("stale_same");
+        let installer = seed_pending(&dir, "0.1.4");
+
+        // 当前版本 = 缓存版本 → 已经装上了，必须清
+        let cleaned = cleanup_stale_pending(&dir, "0.1.4");
+        assert!(cleaned, "同版本缓存应被清掉");
+        assert!(!pending_path(&dir).exists(), "pending.json 应删除");
+        assert!(!installer.exists(), "安装包应删除，否则白占 2.6MB");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 缓存版本比当前版本还旧，同样是垃圾（下载后又没装成、或手动降级）。
+    #[test]
+    fn cleanup_removes_older_cache() {
+        let dir = tmp_dir("stale_old");
+        let installer = seed_pending(&dir, "0.1.2");
+
+        let cleaned = cleanup_stale_pending(&dir, "0.1.4");
+        assert!(cleaned);
+        assert!(!installer.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 反过来：缓存确实比当前版本新，那是「下了还没装」的正常状态，
+    /// **绝对不能清** —— 清了用户就得重下一遍 2.6MB。
+    /// 这条守的是修复不能矫枉过正。
+    #[test]
+    fn cleanup_keeps_newer_pending() {
+        let dir = tmp_dir("stale_newer");
+        let installer = seed_pending(&dir, "0.1.5");
+
+        let cleaned = cleanup_stale_pending(&dir, "0.1.4");
+        assert!(!cleaned, "更新的缓存不该被清");
+        assert!(pending_path(&dir).exists());
+        assert!(installer.exists());
+        assert_eq!(load_pending(&dir).unwrap().version, "0.1.5");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 没有 pending.json 但 updates/ 下躺着孤儿 exe（pending 丢了、
+    /// 或上次清理只删了 json），也该顺手扫掉。
+    #[test]
+    fn cleanup_removes_orphan_installers() {
+        let dir = tmp_dir("stale_orphan");
+        let ud = updates_dir(&dir);
+        fs::create_dir_all(&ud).unwrap();
+        let orphan = ud.join(installer_name("0.1.3"));
+        fs::write(&orphan, vec![0u8; 32]).unwrap();
+
+        let cleaned = cleanup_stale_pending(&dir, "0.1.4");
+        assert!(!cleaned, "没有 pending 不算清过记录");
+        assert!(!orphan.exists(), "孤儿安装包应被扫掉");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 空目录 / 目录不存在都不能 panic，这只是启动时的一次尽力而为。
+    #[test]
+    fn cleanup_on_empty_dir_is_noop() {
+        let dir = tmp_dir("stale_empty");
+        assert!(!cleanup_stale_pending(&dir, "0.1.4"));
+        // 目录整个不存在的极端情况
+        let missing = dir.join("nope");
+        assert!(!cleanup_stale_pending(&missing, "0.1.4"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// 真实签名验证：用本地打出来的包 + 它的 .sig + 内置公钥，
     /// 走一遍完整校验链。这是「签名能用」这件事唯一的硬证据 ——
     /// 前面所有测试都只验证了自己的逻辑，没验证过 tauri 产出的格式
@@ -1097,6 +1219,7 @@ mod tests {
     /// 「所有用户都装不上更新」，而单测全绿。
     ///
     /// 样本不存在时跳过（CI 上没打包就没这个文件），但本地发版前必须跑过。
+    ///
     /// 真实网络端到端：向公开仓库查最新 release，验证
     /// GitHub API 的返回能被我们的结构体正确解析、资产能被挑出来。
     ///
