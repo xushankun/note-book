@@ -18,11 +18,16 @@ export default defineConfig({
        *  1. 纯逻辑层（lib）必须 100%，用 glob 阈值硬卡 —— 改一行就得配测试。
        *  2. 其余（hooks / 组件 / App）只统计、不卡门槛。它们真正跑起来依赖
        *     WebView2 的真实 IPC、定时器和窗口事件，完整覆盖归 e2e
-       *     （.shots/e2e.mjs，32 条断言）。单测这边只覆盖「不依赖后端也能验证
+       *     （.shots/e2e.mjs，53 条断言）。单测这边只覆盖「不依赖后端也能验证
        *     的交互」，硬凑到 100% 只会变成测 mock 的调用顺序，反而给假信心。
        *
-       * 必须把 App.tsx 也列进来，否则「全 src 覆盖率」是假的 —— 那 476 行
-       * 正是快捷键分发、撤销、托盘事件的主要逻辑，漏掉它会让数字虚高十几个点。
+       * 必须把 App.tsx 也列进来，否则「全 src 覆盖率」是假的 —— 那 685 行
+       * 正是快捷键分发、撤销、托盘事件、拖放导入的主要逻辑，漏掉它会让
+       * 数字虚高十几个点。
+       *
+       * 同理 lib 下每个文件都要列全：version.ts 长期只测不统计，等于用
+       * 一个不参与分母的测试撑「lib 层 100%」的门面。fonts.ts 是纯常量，
+       * 列进来成本为零，但能防住以后往里加逻辑却忘了配测试。
        *
        * 排除 types.ts 与 main.tsx：前者是纯类型声明（没有可执行语句），
        * 后者只有三行挂载代码。把它们算进分母没有信息量。
@@ -37,6 +42,8 @@ export default defineConfig({
         'src/lib/autosave.ts',
         'src/lib/remindQuick.ts',
         'src/lib/sublabel.ts',
+        'src/lib/version.ts',
+        'src/lib/fonts.ts',
         'src/hooks/**/*.ts',
         'src/components/**/*.tsx',
         'src/App.tsx',
@@ -54,6 +61,8 @@ export default defineConfig({
         'src/lib/autosave.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/remindQuick.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/sublabel.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
+        'src/lib/version.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
+        'src/lib/fonts.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
       },
     },
   },

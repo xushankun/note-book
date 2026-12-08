@@ -10,8 +10,11 @@
 
 /** "v0.1.2" / "0.1.2" / "0.1.2-beta.1" → [0,1,2]；解析失败返回 null。 */
 function parseVersion(v: string): [number, number, number] | null {
-  // 丢掉预发布/构建后缀，只比主干数字
-  const core = v.trim().replace(/^[vV]/, '').split(/[-+]/)[0] ?? ''
+  // 丢掉预发布/构建后缀，只比主干数字。
+  // 用 replace 而不是 split(...)[0] ——split 在 noUncheckedIndexedAccess 下
+  // 必须写成 `[0] ?? ''`，而 split 必定返回至少一个元素，那个 `?? ''` 是
+  // 永远为假的分支，覆盖率会一直挂着一条不可能是真事的红行。
+  const core = v.trim().replace(/^[vV]/, '').replace(/[-+].*$/, '')
   const parts = core.split('.')
   if (parts.length < 2) return null
   const nums: number[] = []

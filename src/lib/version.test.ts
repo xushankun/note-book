@@ -44,6 +44,18 @@ describe('isNewer', () => {
     expect(isNewer('0.1.1', '')).toBe(false)
   })
 
+  it('只有一段数字视为非法', () => {
+    // "1" 这种既不是完整版本号也推不出 major/minor，按脏数据处理。
+    // 与之相对，"1.0" 只缺 patch，规则是补 0（见上一条），不要混为一谈。
+    expect(isNewer('1', '0.1.1')).toBe(false)
+    expect(isNewer('0.1.1', '1')).toBe(false)
+  })
+
+  it('段内带非数字视为非法', () => {
+    expect(isNewer('0.1.x', '0.1.1')).toBe(false)
+    expect(isNewer('0.1.1', 'v0.1.beta')).toBe(false)
+  })
+
   it('忽略预发布后缀', () => {
     expect(isNewer('0.2.0-beta', '0.1.1')).toBe(true)
     expect(isNewer('0.1.2-beta.1', '0.1.2')).toBe(false)
