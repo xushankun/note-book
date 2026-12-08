@@ -97,7 +97,9 @@ function summarize(out, name) {
     return { detail: `${passed} 条通过`, extra: cov ? `覆盖 ${cov}%` : '' }
   }
   if (name === 'rust') {
-    const failed = pick(out, /test result: FAILED\. (\d+) passed; (\d+) failed/)
+    // 构建期失败（LNK1104 等）根本跑不到测试，别报「条数未解析」——
+    // 那会让人以为是用例挂了，方向直接错。
+    if (diagnose(out)) return { detail: '构建被文件锁打断（不是测试失败）', extra: '' }
     if (out.includes('test result: FAILED')) {
       const m = stripAnsi(out).match(/test result: FAILED\. (\d+) passed; (\d+) failed/)
       return { detail: m ? `${m[2]} 条失败` : '有失败', extra: '' }
@@ -114,14 +116,64 @@ function summarize(out, name) {
   return { detail: '', extra: '' }
 }
 
+/**
+ * 识别「不是测试失败、而是环境把构建拦住了」的那一类错误。
+ *
+ * 目前只认一种：`LNK1104`（无法打开 target 里的某个 `.dll`）。
+ * 根源几乎总是 rust-analyzer —— VS Code 开着这个项目，它的 proc-macro
+ * 服务长期映射着 `serde_derive-*.dll`，杀掉后又会自动重启。
+ *
+ * 为什么值得单独识别：这个错**跟代码完全无关**，但形式上是一大段 linker
+ * 参数、结论行又是「条数未解析」，看起来像测试挂了。实测踩过三次，
+ * 每次都要重新判断一遍「是不是我的改动坏了」。
+ *
+ * 命中返回一段可读说明，否则返回 null。
+ */
+function diagnose(out) {
+  if (!/\bLNK1104\b/.test(out)) return null
+
+  const m = out.match(/LNK1104[:：]\s*(?:无法打开文件|cannot open file)\s*[“"]?([^”"\r\n]+)[”"]?/)
+  const file = (m?.[1] || '').trim()
+  const what = file ? file.split(/[\\/]/).pop() : 'target 下的某个产物'
+
+  return [
+    '构建被文件锁打断了 —— 不是测试失败，也不是代码问题。',
+    '',
+    `  ${what} 正被别的进程占着（绝大多数情况是 rust-analyzer，`,
+    '  也就是 VS Code 还开着这个项目）。',
+    '',
+    '  处理方式任选：',
+    '    1. 关掉 VS Code（最省事，锁立刻释放）',
+    '    2. 杀掉 rust-analyzer 后立刻重跑（它会自动重启，动作要快）',
+    '    3. CARGO_TARGET_DIR=C:/temp/xxx 换个目录跑，与编辑器物理隔离',
+    '',
+    '  注意：这种情况下测试一条都没跑，上面的「条数」不代表任何结果。',
+  ].join('\n')
+}
+
 /** 打印失败摘要：只贴关键几行，不刷屏 */
 function printFailure(name, out) {
+  console.log(`\n---- ${name} 失败详情 ----`)
+
+  // 先看是不是「环境把构建拦住了」那一类。这类错误没有任何测试结果，
+  // 报错形式又是一大段 linker 参数，直接贴出来只会把人带偏。
+  const diag = diagnose(out)
+  if (diag) {
+    console.log(diag)
+    const err = out.split('\n').find((l) => /^error: could not compile|^error\[/i.test(l.trim()))
+    if (err) console.log(`\n  原始错误：${err.trim()}`)
+    return
+  }
+
   const lines = out.split('\n')
   const bad = lines.filter(
     (l) => /FAIL|✗|×|error\[|panicked|AssertionError|Expected|Received/.test(l) && l.trim(),
   )
-  console.log(`\n---- ${name} 失败详情 ----`)
-  console.log((bad.slice(0, 25) || lines.slice(-25)).join('\n') || out.slice(-2000))
+  // 兜底要显式判长度。原先写的是 `bad.slice(0, 25) || lines.slice(-25)`，
+  // 而 `[]` 在 JS 里是真值 —— 只要一行都没匹配上，`||` 后面那段永远不会执行，
+  // 结果打印一个空字符串。这正是 LNK1104 那种输出「既没重点也没兜底」的原因。
+  const shown = bad.length ? bad.slice(0, 25) : lines.slice(-25)
+  console.log(shown.join('\n') || out.slice(-2000))
   if (bad.length > 25) console.log(`...（还有 ${bad.length - 25} 行）`)
 }
 
