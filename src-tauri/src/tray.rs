@@ -16,6 +16,7 @@ const MENU_QUIT: &str = "quit";
 pub const EVENT_CAPTURE: &str = "tray://capture";
 
 /// 显示并聚焦主窗。托盘单击、单实例二次启动都走这里。
+/// 显示主窗并聚焦。托盘菜单「打开主窗」「记一条」用这个。
 pub fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         if w.is_minimized().unwrap_or(false) {
@@ -24,6 +25,39 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = w.show();
         let _ = w.set_focus();
     }
+}
+
+/// 全局快捷键专用：窗口可见且在前台时隐藏，否则显示并提到前面。
+///
+/// 为什么要分三种情况而不是「可见就隐藏」：
+///   - 最小化时 `is_visible()` 仍返回 true（窗口没被隐藏，只是收进任务栏），
+///     直接 hide 会得到一个「按钮在任务栏上亮着、窗口却不见了」的怪状态；
+///   - 窗口可见但被其他程序盖住时，用户按快捷键的本意是「把它叫到前面」。
+///     这时如果直接隐藏，用户会以为快捷键失灵了——他要的东西明明就在那儿。
+///
+/// 所以判定顺序是：最小化 → 还原并聚焦；可见且是前台 → 隐藏；
+/// 其余（隐藏 / 被遮挡）→ 显示并聚焦。
+pub fn toggle_main_window(app: &AppHandle) {
+    let Some(w) = app.get_webview_window("main") else {
+        return;
+    };
+
+    if w.is_minimized().unwrap_or(false) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+
+    // 隐藏态：is_visible() 为 false，直接走「显示」分支
+    let visible = w.is_visible().unwrap_or(false);
+    if visible && w.is_focused().unwrap_or(false) {
+        let _ = w.hide();
+        return;
+    }
+
+    let _ = w.show();
+    let _ = w.set_focus();
 }
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {

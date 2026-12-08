@@ -4,6 +4,8 @@ export type RemindState = 'none' | 'pending' | 'fired' | 'missed'
 export type ColorKey = 'yellow' | 'blue' | 'green' | 'pink' | 'orange' | 'purple'
 export type FontSize = 'sm' | 'md' | 'lg'
 export type ThemeMode = 'system' | 'light' | 'dark'
+/** 正文字体。存的是字体族标识而不是完整 CSS 栈，具体栈由前端映射。 */
+export type FontFamily = 'system' | 'yahei' | 'source' | 'kaiti' | 'dengxian'
 
 export interface Note {
   id: string
@@ -39,6 +41,8 @@ export interface VersionItem {
 export interface Settings {
   theme: ThemeMode
   fontSize: FontSize
+  /** 界面与正文字体。老版本存下来的 settings 里没有这个字段，后端有 serde default 兜底 */
+  fontFamily: FontFamily
   sidebarWidth: number
   autostart: boolean
   closeToTrayHintShown: boolean
@@ -107,6 +111,20 @@ export interface PendingUpdate {
 export interface DownloadProgress {
   downloaded: number
   total: number
+}
+
+/** 单个文件导入成功后的信息（不含正文，正文已落库）。 */
+export interface ImportedNote {
+  name: string
+  id: string
+  title: string
+  chars: number
+}
+
+/** 批量导入结果。`errors` 非空不代表整体失败。 */
+export interface ImportReport {
+  imported: ImportedNote[]
+  errors: string[]
 }
 
 export const COLORS: ColorKey[] = ['yellow', 'blue', 'green', 'pink', 'orange', 'purple']

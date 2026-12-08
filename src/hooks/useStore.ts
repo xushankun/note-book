@@ -11,6 +11,7 @@ import type {
   ThemeMode,
 } from '../types'
 import { api } from '../lib/api'
+import { FONT_STACKS } from '../lib/fonts'
 
 export type FilterColor = ColorKey | 'none' | null
 
@@ -63,6 +64,7 @@ export const INITIAL: State = {
   settings: {
     theme: 'system',
     fontSize: 'md',
+    fontFamily: 'system',
     sidebarWidth: 258,
     autostart: false,
     closeToTrayHintShown: false,
@@ -194,6 +196,24 @@ export function useStore() {
   useEffect(() => {
     document.documentElement.dataset.size = state.settings.fontSize
   }, [state.settings.fontSize])
+
+  /* ---------- 字体 ----------
+   *
+   * 存的是标识，这里映射成完整字体栈。
+   *
+   * 每个栈都以系统字体打头做兜底：用户没装「霞鹜文楷」时，
+   * 浏览器会往后找，最终落到 system-ui —— 至少是正常可读的中文，
+   * 而不是变成方框或默认宋体。这比"检测不到就弹提示"更省事：
+   * 一个便笺工具不该因为字体没装就打断用户。
+   *
+   * 只在根节点设 --font-ui 和 --font-body，body 与 .ed-body 各自引用，
+   * 这样「界面字体」和「正文字体」将来要分开也很容易。
+   */
+  useEffect(() => {
+    const stack = FONT_STACKS[state.settings.fontFamily] ?? FONT_STACKS['system']!
+    document.documentElement.style.setProperty('--font-ui', stack)
+    document.documentElement.style.setProperty('--font-body', stack)
+  }, [state.settings.fontFamily])
 
   /* ---------- 侧栏宽 ---------- */
   useEffect(() => {

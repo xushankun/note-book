@@ -64,6 +64,7 @@ const api = vi.hoisted(() => ({
   reorderNotes: vi.fn(),
   dropEmptyDrafts: vi.fn(),
   exportNoteTxt: vi.fn(),
+  importFiles: vi.fn(),
 }))
 vi.mock('./lib/api', () => ({ api }))
 
@@ -109,11 +110,34 @@ vi.mock('@tauri-apps/api/window', () => ({
   }),
 }))
 
+/* 拖放事件：把注册进来的回调存下来，用例里手动触发
+   enter / drop / leave，模拟真实的文件拖入。 */
+type DropPayload =
+  | { type: 'enter'; paths: string[] }
+  | { type: 'over' }
+  | { type: 'drop'; paths: string[] }
+  | { type: 'leave' }
+
+const webview = vi.hoisted(() => ({
+  fire: null as null | ((e: { payload: DropPayload }) => void),
+  off: vi.fn(),
+}))
+
+vi.mock('@tauri-apps/api/webview', () => ({
+  getCurrentWebview: () => ({
+    onDragDropEvent: (cb: (e: { payload: DropPayload }) => void) => {
+      webview.fire = cb
+      return Promise.resolve(webview.off)
+    },
+  }),
+}))
+
 /* ---------- 构造假 store ---------- */
 
 const settings = (): Settings => ({
   theme: 'system',
   fontSize: 'md',
+  fontFamily: 'system',
   sidebarWidth: 258,
   autostart: false,
   closeToTrayHintShown: false,
@@ -217,6 +241,10 @@ beforeEach(() => {
   h.autosave.onChange.mockReset()
   tauri.captured = null
   tauri.closeHandler = null
+  // webview.fire 必须清掉：它是模块级变量，不清的话下个用例
+  // 的 waitWebview 会立刻通过，然后拿上个用例已卸载实例的回调去 fire，
+  // 表现是「单独跑过、全量跑失败」。
+  webview.fire = null
   tauri.listen.mockReset().mockResolvedValue(() => {})
   tauri.onCloseRequested.mockReset().mockResolvedValue(() => {})
   tauri.hide.mockReset().mockResolvedValue(undefined)
@@ -243,6 +271,9 @@ beforeEach(() => {
   // 默认"没什么可清"，避免每个用例都要显式 mock 一次
   api.dropEmptyDrafts.mockReset().mockResolvedValue(0)
   api.exportNoteTxt.mockReset().mockResolvedValue(undefined)
+  // 默认"没导入任何东西"：绝大多数用例不关心导入，
+  // 不 reset 会让上一个用例的调用记录漏到下一个（表现是 not.toHaveBeenCalled 失败）。
+  api.importFiles.mockReset().mockResolvedValue({ imported: [], errors: [] })
   // 保存框默认返回"用户取消"。不 reset 的话上一个用例
   // mockResolvedValue 的路径会漏到下一个用例里。
   dialog.save.mockReset().mockResolvedValue(undefined)
@@ -970,5 +1001,100 @@ describe('App 历史回滚后刷新', () => {
     // 恢复后主列表与回收站计数都要更新
     await waitFor(() => expect(actions.reload).toHaveBeenCalled())
     expect(api.appInfo).toHaveBeenCalled()
+  })
+})
+
+describe('拖放导入 txt / md', () => {
+  /** 等拖放回调注册好（它是异步注册的）。 */
+  const waitWebview = () => waitFor(() => expect(webview.fire).toBeTruthy())
+
+  it('拖入时显示遮罩，移出后收起', async () => {
+    setStore({ notes: [] })
+    render(<App />)
+    await waitWebview()
+
+    act(() => webview.fire!({ payload: { type: 'enter', paths: ['C:/a.txt'] } }))
+    await waitFor(() => expect(screen.getByText('松手导入')).toBeTruthy())
+
+    act(() => webview.fire!({ payload: { type: 'leave' } }))
+    await waitFor(() => expect(screen.queryByText('松手导入')).toBeNull())
+  })
+
+  it('放下 txt/md 后调用导入并刷新列表', async () => {
+    const { actions } = setStore({ notes: [] })
+    api.importFiles.mockResolvedValue({
+      imported: [{ name: 'a.txt', id: 'new1', title: '第一条', chars: 3 }],
+      errors: [],
+    })
+    api.getNote.mockResolvedValue(note('new1', { title: '第一条' }))
+    render(<App />)
+    await waitWebview()
+
+    act(() => webview.fire!({ payload: { type: 'drop', paths: ['C:/a.txt', 'C:/b.md'] } }))
+    await waitFor(() => expect(api.importFiles).toHaveBeenCalledWith(['C:/a.txt', 'C:/b.md']))
+
+    // 导入后必须刷新列表，否则新便笺要等下次操作才出现
+    await waitFor(() => expect(actions.reload).toHaveBeenCalled())
+    // 并直接把新导入的那条打开
+    expect(api.getNote).toHaveBeenCalledWith('new1')
+  })
+
+  it('混入非 txt/md 时不把它们交给后端，且提示跳过数量', async () => {
+    setStore({ notes: [] })
+    api.importFiles.mockResolvedValue({
+      imported: [{ name: 'a.txt', id: 'n1', title: 'x', chars: 1 }],
+      errors: [],
+    })
+    api.getNote.mockResolvedValue(note('n1', { title: 'x' }))
+    render(<App />)
+    await waitWebview()
+
+    act(() => webview.fire!({ payload: { type: 'drop', paths: ['C:/a.txt', 'C:/p.png'] } }))
+    // 图片在本地就被筛掉了，不该出现在传给后端的路径里
+    await waitFor(() => expect(api.importFiles).toHaveBeenCalledWith(['C:/a.txt']))
+  })
+
+  it('全是非支持格式时不调用后端，只提示', async () => {
+    const { actions } = setStore({ notes: [] })
+    render(<App />)
+    await waitWebview()
+
+    act(() => webview.fire!({ payload: { type: 'drop', paths: ['C:/x.png', 'C:/y.pdf'] } }))
+    // toast 由 store 驱动，mock 里只是 spy，所以断言调用而不是屏幕文本
+    await waitFor(() => expect(actions.toast).toHaveBeenCalledWith('没有可导入的文件', '只支持 .txt 和 .md'))
+    expect(api.importFiles).not.toHaveBeenCalled()
+  })
+
+  it('后端部分失败时仍然刷新列表', async () => {
+    const { actions } = setStore({ notes: [] })
+    api.importFiles.mockResolvedValue({
+      imported: [{ name: 'a.txt', id: 'n1', title: 'x', chars: 1 }],
+      errors: ['b.exe：只支持 .txt 和 .md 文件'],
+    })
+    api.getNote.mockResolvedValue(note('n1', { title: 'x' }))
+    render(<App />)
+    await waitWebview()
+
+    act(() => webview.fire!({ payload: { type: 'drop', paths: ['C:/a.txt'] } }))
+    await waitFor(() => expect(actions.reload).toHaveBeenCalled())
+  })
+
+  it('导入抛错时提示失败，不刷新列表', async () => {
+    const { actions } = setStore({ notes: [] })
+    api.importFiles.mockRejectedValue('磁盘满了')
+    render(<App />)
+    await waitWebview()
+
+    act(() => webview.fire!({ payload: { type: 'drop', paths: ['C:/a.txt'] } }))
+    await waitFor(() => expect(api.importFiles).toHaveBeenCalled())
+    expect(actions.reload).not.toHaveBeenCalled()
+  })
+
+  it('useEffect 卸载时会注销监听', async () => {
+    setStore({ notes: [] })
+    const { unmount } = render(<App />)
+    await waitWebview()
+    unmount()
+    expect(webview.off).toHaveBeenCalled()
   })
 })

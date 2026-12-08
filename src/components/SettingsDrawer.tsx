@@ -7,7 +7,8 @@ import { useEffect, useState } from 'react'
 import { save as saveDialog, open as openDialog } from '@tauri-apps/plugin-dialog'
 import { api } from '../lib/api'
 import { stampName } from '../lib/text'
-import type { FontSize, ThemeMode } from '../types'
+import type { FontFamily, FontSize, ThemeMode } from '../types'
+import { FONT_OPTIONS, FONT_STACKS } from '../lib/fonts'
 import type { Store } from '../hooks/useStore'
 import { Drawer, Row, Seg } from './Overlays'
 import { IconDownload, IconFolder, ICON } from './icons'
@@ -186,7 +187,7 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
       onClose={onClose}
       footer={
         <button
-          className="btn ghost block"
+          className="btn primary block"
           onClick={() => {
             onRestored()
             onClose()
@@ -220,6 +221,29 @@ export function SettingsDrawer({ store, onClose, onRestored }: Props) {
             onChange={(v) => void patch({ fontSize: v })}
           />
         </Row>
+        <Row label="字体" desc="同时作用于界面与正文">
+          {/* 用下拉而不是 Seg：5 个选项横排放不下，且字体名长度差异大。
+              选项里带「需自行安装」的标注 —— 那两种没装时会静默回退到
+              系统字体，不提前说一句用户会当成设置失效。 */}
+          <select
+            className="sel"
+            value={settings.fontFamily}
+            onChange={(e) => void patch({ fontFamily: e.target.value as FontFamily })}
+          >
+            {FONT_OPTIONS.map((o) => (
+              <option key={o.v} value={o.v}>
+                {o.label}
+                {o.hint ? ` · ${o.hint}` : ''}
+              </option>
+            ))}
+          </select>
+        </Row>
+        {/* 字体预览：选完当场能看出差别，不用先关掉设置面板再回来看正文。
+            用当前设置的字号，和正文观感一致。 */}
+        <div className="font-preview" style={{ fontFamily: FONT_STACKS[settings.fontFamily] }}>
+          便笺 · 随手记，随时找
+          <span className="fp-sub">The quick brown fox 0123456789</span>
+        </div>
       </div>
 
       <div className="sec">

@@ -28,6 +28,7 @@ vi.mock('../lib/api', () => ({ api }))
 const settings: Settings = {
   theme: 'dark',
   fontSize: 'md',
+  fontFamily: 'system',
   sidebarWidth: 258,
   autostart: false,
   closeToTrayHintShown: false,

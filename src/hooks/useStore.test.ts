@@ -5,6 +5,7 @@ import type { AppInfo, Note, NoteSummary, Settings } from '../types'
 const settings: Settings = {
   theme: 'dark',
   fontSize: 'md',
+  fontFamily: 'system',
   sidebarWidth: 258,
   autostart: false,
   closeToTrayHintShown: false,

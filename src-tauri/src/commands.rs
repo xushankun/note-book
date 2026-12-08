@@ -266,6 +266,55 @@ pub fn export_note_txt(state: State<'_, AppState>, id: String, path: String) -> 
     })
 }
 
+/// 从拖放进来的文件批量导入便笺。
+///
+/// **每个文件建一条便笺**，而不是把多个文件合并成一条：用户拖进来 3 个文件，
+/// 期待的是列表里多 3 条，合并成一条等于逼他再手动拆开。
+///
+/// 部分失败不整体失败 —— 拖 5 个进来其中 1 个是图片，另外 4 个照常导入，
+/// 只把那 1 个的原因回给前端弹提示。这个函数只有"锁坏了"才会返回 Err。
+#[tauri::command]
+pub fn import_files(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<ImportReport, String> {
+    let (items, mut errors) = crate::core::import::read_many(&paths);
+    if items.is_empty() {
+        return Ok(ImportReport {
+            imported: Vec::new(),
+            errors,
+        });
+    }
+
+    let mut imported = Vec::with_capacity(items.len());
+    with_db(&state, |db| {
+        for (content, name, _title) in items {
+            // 导入的便笺不设颜色：颜色是用户自己的分类习惯，替他挑一个反而要改。
+            // allow_empty 用 true —— 前面已经挡掉空文件了，这里不该再被拒一次。
+            match db.create(&content, None, true) {
+                Ok(note) => imported.push(crate::core::import::Imported {
+                    name,
+                    id: note.id,
+                    title: note.title,
+                    chars: content.chars().count(),
+                }),
+                Err(e) => errors.push(format!("{name}：{e}")),
+            }
+        }
+        Ok(())
+    })?;
+
+    Ok(ImportReport { imported, errors })
+}
+
+/// 导入结果。`errors` 非空时前端要提示，但 `imported` 里的已经落库了。
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    pub imported: Vec<crate::core::import::Imported>,
+    pub errors: Vec<String>,
+}
+
 /// 把便笺渲染成纯文本字节（含 BOM、CRLF）。
 ///
 /// 单独拆出来是为了能测：这段逻辑有三个容易出错的判断

@@ -83,7 +83,10 @@ html, body, #root { height: 100%; }
 body {
   background: var(--bg);
   color: var(--text);
-  font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  /* --font-ui / --font-body 由 useStore 按设置写入根节点。
+     这里给一个与「系统默认」相同的兜底值，保证首帧（设置还没读出来时）
+     就已经是正确字体，不会闪一下别的字形。 */
+  font-family: var(--font-ui, system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif);
   font-size: 14px;
   line-height: 1.6;
   overflow: hidden;
@@ -102,7 +105,7 @@ svg { display: block; }
  * 边框也调淡一档，避免 kbd 方块在状态栏里比文字更显眼。
  */
 kbd {
-  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-family: var(--font-mono, ui-monospace, 'Cascadia Code', Consolas, monospace);
   font-size: 11px;
   padding: 1px 5px;
   border: 1px solid var(--border);
@@ -111,6 +114,33 @@ kbd {
   background: var(--panel-2);
   line-height: 1.45;
 }
+
+/* ---------- 文本光标与选区 ----------
+ *
+ * caret 的形状、粗细、闪烁频率由 Chromium 控制，CSS 只能改颜色
+ * （caret-shape / caret-animation 在 Chromium 里都没实现）。
+ * 所以这里能做的是三件事：
+ *   1. caret 用 --accent 而不是系统默认的黑/白 —— 后者会和正文同色，
+ *      在一行密集汉字里很难一眼找到插入点
+ *   2. 选区配色从前面的「系统蓝」换成同色系的低饱和版本，
+ *      深色主题下系统蓝压在暗底上会刺眼，而且和 --accent 打架
+ *   3. 给 textarea 一个略粗的 caret（Chromium 支持 caret 宽度跟随 font-weight，
+ *      但不可靠，这里靠颜色对比解决可辨识度，不赌宽度）
+ */
+::selection {
+  background: var(--accent-soft);
+  color: inherit;
+}
+
+textarea::selection,
+input::selection {
+  /* 输入控件里的选区要比正文更显眼一档：这里正在被编辑，
+     选区是"下一步要操作的对象"，不是"看过的痕迹"。 */
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+  color: inherit;
+}
+
+.caret-color { caret-color: var(--accent); }
 
 ::-webkit-scrollbar { width: 11px; height: 11px; }
 ::-webkit-scrollbar-track { background: transparent; }
@@ -256,14 +286,33 @@ summary:focus-visible {
    紧贴在一起会让人误点。 */
 .side-actions { display: flex; gap: 2px; }
 
+/* 小一档的图标按钮：只用于输入框内部这类「不能撑大控件」的位置。
+   全应用只有搜索框的清除按钮用得上，其余一律 28px。 */
+.icon-btn.xs {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+}
+
+/* 图标按钮：全应用唯一一种尺寸。
+ *
+ * 原来是 26×26，但 .ed-tools .icon-btn 又被单独覆盖成 28×28 —— 同一套图标
+ * 在侧栏和正文工具栏里就不一样大，视觉上像两个组件。现在统一 28×28：
+ * 装 ICON.md(17) 留下 5.5px 内边距，是 17~28 最常见的一组比例。
+ *
+ * 用 grid + place-items 而不是 flex 居中：flex 居中在按钮里有隐藏的行高
+ * 基线偏移（inline 子项会带着字体基线一起居中），grid 的 place-items
+ * 按几何盒居中，图标不会因为字体不同而上下飘 0.5px。
+ */
 .icon-btn {
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   display: grid;
   place-items: center;
   border-radius: 6px;
   color: var(--text-2);
   transition: background 0.12s, color 0.12s;
+  flex: 0 0 auto;
 }
 
 .icon-btn:hover { background: var(--hover); color: var(--text); }
@@ -389,19 +438,39 @@ summary:focus-visible {
 
 /* ---------- 拖动排序 ----------
  *
- * 视觉反馈分三层，缺一层用户就不知道自己拖成了什么样：
- *   1. 被拖的那条本身变淡（dragging）—— 表示"它正在被拿起"
- *   2. 插入位置的横线（drop-before / drop-after）—— 表示"松手会落在哪"
- *   3. 拖动期间全局禁选（body.reordering）—— 否则鼠标划过文字会选中一片蓝
+ * 视觉反馈四层，缺一层用户就不知道自己拖成了什么样：
+ *   1. 被拖的那条跟着指针走（transform: translateY）+ 抬起感（阴影/放大）
+ *   2. 其余行给被拖的那条让位（shifting → 位移一个行高）
+ *   3. 插入位置的横线（drop-before / drop-after）—— 说明"松手会落在哪"
+ *   4. 拖动期间全局禁选（body.reordering）—— 否则鼠标划过文字会选中一片蓝
  *
- * 不用 transform 让被拖的行跟着鼠标跑：那需要每帧写 style，
- * 而且列表项是按钮、内部还有 ellipsis 截断，位移之后文字会跟着抖。
- * 「变淡 + 画线」是纯 CSS、零重排的做法，桌面端足够清楚。
+ * 关于第 1、2 层：原来只做「变淡 + 画线」，被拖的行完全不动，
+ * 指针动得再快列表也纹丝不动，只有一条细线在跳 —— 用户反馈「没有跟手效果」
+ * 就是这个。位移用 transform 而不是改 margin/top：transform 不参与布局，
+ * 不会引起整列表重排，60fps 下也不掉帧。
  */
+
+/* 拖动中的行：抬起感靠「放大一点点 + 投影 + 不透明」。
+   原来用 opacity:0.4 表示"被拿起"，方向正好相反 ——
+   半透明读作"已禁用"，而这里它是全场唯一的操作对象。 */
 .item.dragging {
-  opacity: 0.4;
-  background: var(--hover);
+  opacity: 1;
+  background: var(--panel);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16), 0 1px 3px rgba(0, 0, 0, 0.1);
+  /* 拖动时不要过渡：跟手要即时响应，加过渡就变成"追着鼠标跑"，手感发飘 */
+  transition: none;
+  cursor: grabbing;
 }
+
+/* 让位的行加过渡，形成"被推开"的缓动。
+   被拖的行本身不带这个过渡（上面 transition:none 覆盖了）。 */
+.item.shifting {
+  transition: transform 0.14s cubic-bezier(0.2, 0, 0.2, 1);
+}
+
+/* 列表整体：拖动时把移到外面的部分裁掉，避免被拖的行溢出到搜索框/底栏上。
+   overflow-y 已经是 auto，这里只补 overflow-x。 */
+.list { overflow-x: hidden; }
 
 .item.drop-before::after,
 .item.drop-after::after {
@@ -599,7 +668,9 @@ body.reordering .item { cursor: grabbing; }
 
 .ed-colors .sep { width: 1px; height: 14px; background: var(--border); margin: 0 4px; }
 .ed-tools { margin-left: auto; display: flex; gap: 1px; }
-.ed-tools .icon-btn { width: 28px; height: 28px; }
+/* 这里曾经有一条 .ed-tools .icon-btn { width:28; height:28 } 的覆盖。
+   现在 .icon-btn 本身就是 28，这条覆盖等于没有 —— 删掉，
+   顺便消灭「同排按钮尺寸不一致」这个已经不存在的隐患。 */
 
 /* 滚动条贴边方案：
  *
@@ -1008,6 +1079,52 @@ body.reordering .item { cursor: grabbing; }
 
 .seg button.on { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1); }
 
+/* 原生下拉。尺寸和 .seg 对齐，但去掉浏览器默认的立体感 ——
+   那和整个界面格格不入。5 个字体选项横排放不下，所以这一个用下拉。 */
+.sel {
+  height: 27px;
+  min-width: 146px;
+  max-width: 230px;
+  padding: 0 22px 0 8px;
+  border: 1px solid var(--border-2);
+  border-radius: 6px;
+  background-color: var(--panel-2);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  appearance: none;
+  /* 自绘箭头：appearance:none 之后原生箭头消失，
+     用两层线性渐变拼一个小三角。 */
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-2) 50%),
+    linear-gradient(135deg, var(--text-2) 50%, transparent 50%);
+  background-position: calc(100% - 13px) 11px, calc(100% - 8px) 11px;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  text-overflow: ellipsis;
+}
+
+.sel:hover { border-color: var(--text-3); }
+.sel:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* 字体预览块。虚线框表示「这是一段样例」，不会被误认为正文。 */
+.font-preview {
+  margin-top: 9px;
+  padding: 9px 11px;
+  border: 1px dashed var(--border-2);
+  border-radius: 7px;
+  font-size: var(--fs-body);
+  line-height: 1.6;
+  color: var(--text);
+}
+
+.font-preview .fp-sub {
+  display: block;
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  letter-spacing: 0.02em;
+}
+
 .btn {
   padding: 6px 11px;
   border: 1px solid var(--border-2);
@@ -1039,6 +1156,31 @@ body.reordering .item { cursor: grabbing; }
 .btn.ghost:hover { background: var(--hover); color: var(--text); }
 .btn.danger { color: var(--danger); border-color: var(--danger-soft); }
 .btn.danger:hover { background: var(--danger-soft); }
+
+/* 主按钮：实心强调色。
+ *
+ * 设置抽屉底部原来用的是 .btn.ghost —— 那个变体是 border-color: transparent
+ * 加 color: var(--text-2)，结果整块按钮区只剩「完成」两个字飘在面板上，
+ * 没有任何可点的暗示。抽屉是「改完就走」的场景，这里必须是全场唯一的实心块。
+ *
+ * 用 --accent 做底、反过来用 --panel 做字色，两者在深浅两个主题下都保持了
+ * 足够的对比（浅色 #c07300 配白字约 4.6:1，深色 #e8a33d 配深字约 7:1）。
+ */
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--panel);
+  font-weight: 500;
+}
+
+.btn.primary:hover {
+  /* 实心块不能再靠 --hover 提亮（那层很淡，压在实心色上看不出变化）。
+     用 filter 整体提一档，深浅主题都不用各配一个色值。 */
+  background: var(--accent);
+  filter: brightness(1.08);
+}
+
+.btn.primary:active { filter: brightness(0.95); }
 
 .note-box {
   font-size: 12px;
@@ -1373,3 +1515,54 @@ body.reordering .item { cursor: grabbing; }
 .confirm .cf { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 .confirm .cf .primary { background: var(--danger); color: #fff; border-color: transparent; }
 .confirm .cf .primary:hover { filter: brightness(1.08); }
+
+/* ---------- 拖放导入遮罩 ----------
+ *
+ * 两层结构：外层铺满窗口做暗化，内层是一张虚线卡片。
+ * 用 inset: 12px 而不是 0，让卡片和窗口边缘留出呼吸，
+ * 视觉上更像"把文件放进这个框里"。
+ *
+ * pointer-events: none 是硬要求 —— Tauri 的 drop 判定看的是 webview
+ * 收到的事件，遮罩一旦拦截，用户会看到"框亮着，松手却什么都没发生"。
+ */
+.drop-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  backdrop-filter: blur(1.5px);
+  animation: dropFade 0.12s ease-out;
+}
+
+.drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 34px 54px 30px;
+  border: 1.5px dashed var(--accent);
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--accent);
+  box-shadow: var(--shadow);
+}
+
+.drop-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text-1);
+  margin-top: 2px;
+}
+
+.drop-sub {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+@keyframes dropFade {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}

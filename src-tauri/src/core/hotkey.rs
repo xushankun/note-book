@@ -128,9 +128,12 @@ pub fn is_press(state: ShortcutState) -> bool {
     state == ShortcutState::Pressed
 }
 
-/// 真正把窗口唤出来。抽成函数是为了让 lib.rs 里的闭包只留一行。
+/// 真正响应全局快捷键：显隐切换。
+///
+/// 不是「只唤出」——同一个键按第二下时用户期望它收起来。
+/// 三种状态的分支见 `tray::toggle_main_window` 的注释。
 pub fn bring_to_front(app: &AppHandle) {
-    tray::show_main_window(app);
+    tray::toggle_main_window(app);
 }
 
 #[cfg(test)]

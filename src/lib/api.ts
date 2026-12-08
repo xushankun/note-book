@@ -5,6 +5,7 @@ import type {
   AppInfo,
   BackupResult,
   ColorKey,
+  ImportReport,
   Note,
   NoteSummary,
   PendingUpdate,
@@ -101,6 +102,14 @@ export const api = {
 
   /** 单条便笺存成纯文本（UTF-8 with BOM，CRLF）。不带 front matter。 */
   exportNoteTxt: (id: string, path: string) => invoke<void>('export_note_txt', { id, path }),
+
+  /**
+   * 从拖放进来的文件批量导入。一个文件建一条便笺。
+   *
+   * 部分失败不会整体失败：`errors` 里是被跳过的文件及原因，
+   * `imported` 里的已经落库了。调用方两个都要看。
+   */
+  importFiles: (paths: string[]) => invoke<ImportReport>('import_files', { paths }),
 
   backupDatabase: (path: string) => invoke<BackupResult>('backup_database', { path }),
 

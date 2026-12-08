@@ -55,6 +55,7 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 const settings = (over: Partial<Settings> = {}): Settings => ({
   theme: 'system',
   fontSize: 'md',
+  fontFamily: 'system',
   sidebarWidth: 258,
   autostart: false,
   closeToTrayHintShown: false,

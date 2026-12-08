@@ -7,7 +7,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import type { ColorKey, Note } from '../types'
 import { COLORS, COLOR_LABEL } from '../types'
-import { parseTodos, relTime, toggleTodo } from '../lib/text'
+import {
+  autoFormatTodo,
+  continueTodoOnEnter,
+  insertTodoAfter,
+  parseTodos,
+  relTime,
+  toggleTodo,
+  toggleTodoAtCaret,
+  type EditResult,
+} from '../lib/text'
 import {
   IconBell,
   IconClock,
@@ -72,10 +81,11 @@ export function Editor({
     return () => el.removeEventListener('blur', onBlur)
   }, [autosave])
 
-  const onInput = (v: string) => {
+  const onInput = (v: string, caret: number) => {
     setDraft(v)
     autosave.onChange(v)
     actions.patchCurrent({ content: v })
+    maybeAutoFormat(v, caret)
   }
 
   const checkTodo = (line: number, done: boolean) => {
@@ -83,6 +93,76 @@ export function Editor({
     setDraft(next)
     autosave.onChange(next)
     actions.patchCurrent({ content: next })
+  }
+
+  /** 应用一次编辑结果，并把光标放到指定位置。
+   *
+   *  光标必须手动还回去：受控 textarea 在 value 变化后，
+   *  React 会把光标推到末尾（或保留旧位置），不 setSelectionRange 的话
+   *  用户敲完 Ctrl+D 光标会莫名其妙跳到文末。
+   *
+   *  用 requestAnimationFrame 而不是直接设：此刻 DOM 里的 value 还是旧的，
+   *  要等这一帧提交完才能按新文本算位置。 */
+  const applyEdit = (r: EditResult) => {
+    setDraft(r.content)
+    autosave.onChange(r.content)
+    actions.patchCurrent({ content: r.content })
+    requestAnimationFrame(() => {
+      const el = bodyRef.current
+      if (!el) return
+      el.setSelectionRange(r.caret, r.caret)
+    })
+  }
+
+  /** 正文键盘增强：Ctrl+D 勾选、Ctrl+Enter 加待办、行尾 Enter 续写。
+   *
+   *  只在确实命中时才 preventDefault —— 普通打字、Shift+Enter、
+   *  行中间的 Enter 都要留给浏览器，抢过来只会让编辑器变得不听话。 */
+  const onBodyKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // 中文输入法正在组词时的 Enter/Esc 是「确认候选词」，不是用户的编辑意图。
+    // 不挡掉的话，用拼音打「待办」按 Enter 选词会顺手插进一条空待办。
+    if (e.nativeEvent.isComposing) return
+
+    const el = e.currentTarget
+    const caret = el.selectionStart
+    const mod = e.ctrlKey || e.metaKey
+
+    // Ctrl+D 勾选当前待办（不选中文本时才有意义 —— 有选区时 Ctrl+D 应该是别的语义，
+    // 直接放行让浏览器处理，避免抢走用户想做的复制/查找）
+    if (mod && e.key.toLowerCase() === 'd' && el.selectionStart === el.selectionEnd) {
+      const r = toggleTodoAtCaret(draft, caret)
+      if (r) {
+        e.preventDefault()
+        applyEdit(r)
+        return
+      }
+    }
+
+    // Ctrl+Enter 在下方插入一条新待办
+    if (mod && e.key === 'Enter') {
+      e.preventDefault()
+      applyEdit(insertTodoAfter(draft, caret))
+      return
+    }
+
+    // Enter 在待办行末尾自动续写。不是待办行就放行走默认换行
+    if (e.key === 'Enter' && !mod && !e.shiftKey && !e.altKey) {
+      const r = continueTodoOnEnter(draft, caret)
+      if (r) {
+        e.preventDefault()
+        applyEdit(r)
+        return
+      }
+    }
+  }
+
+  /** 输入后检查要不要把 `[] ` 变成标准待办。
+   *
+   *  放在 onChange 之后而不是 keydown 里：要拿到"已经敲进去的字符"才能判断，
+   *  keydown 时 value 还是旧的。 */
+  const maybeAutoFormat = (v: string, caret: number) => {
+    const r = autoFormatTodo(v, caret)
+    if (r) applyEdit(r)
   }
 
   if (!note) {
@@ -160,7 +240,8 @@ export function Editor({
             className="ed-body"
             value={draft}
             placeholder="写点什么。支持 - [ ] 待办、# 标题。"
-            onChange={(e) => onInput(e.target.value)}
+            onChange={(e) => onInput(e.target.value, e.target.selectionStart)}
+            onKeyDown={onBodyKeyDown}
             spellCheck={false}
           />
         </div>
@@ -204,6 +285,12 @@ export function Editor({
               <IconClock size={ICON.sm} /> {remindText}
             </span>
           )}
+          <span>
+            <kbd>Ctrl</kbd> <kbd>Enter</kbd> 加待办
+          </span>
+          <span>
+            <kbd>Ctrl</kbd> <kbd>D</kbd> 勾选
+          </span>
           <span>
             <kbd>Ctrl</kbd> <kbd>K</kbd> 记录
           </span>

@@ -21,7 +21,7 @@ use crate::model::{
 /// 2 = 增加 `notes.sort_order`（手动拖动排序）。
 const SCHEMA_VERSION: i64 = 2;
 const MAX_VERSIONS: i64 = 5;
-const MAX_CONTENT_CHARS: usize = 200_000;
+pub(crate) const MAX_CONTENT_CHARS: usize = 200_000;
 
 pub struct Db {
     conn: Connection,

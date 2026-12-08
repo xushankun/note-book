@@ -76,6 +76,13 @@ pub struct VersionItem {
 pub struct Settings {
     pub theme: String,
     pub font_size: String,
+    /// 界面与正文字体标识（system / yahei / source / kaiti / dengxian）。
+    ///
+    /// 同样要 `#[serde(default)]`：老配置里没有这个字段，缺了会让整份
+    /// settings 反序列化失败，进而把主题、字号、侧栏宽一起重置。
+    /// 存标识而不是完整 CSS 栈：字体栈是前端的事，改栈不该动已有数据。
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
     pub sidebar_width: i64,
     pub autostart: bool,
     pub close_to_tray_hint_shown: bool,
@@ -96,6 +103,10 @@ fn default_global_shortcut() -> String {
     "Ctrl+Alt+N".to_string()
 }
 
+fn default_font_family() -> String {
+    "system".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -105,6 +116,7 @@ impl Default for Settings {
         Self {
             theme: "system".into(),
             font_size: "md".into(),
+            font_family: default_font_family(),
             sidebar_width: 258,
             autostart: false,
             close_to_tray_hint_shown: false,

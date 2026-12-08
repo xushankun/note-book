@@ -42,6 +42,123 @@ export function toggleTodo(content: string, lineIdx: number, makeDone: boolean):
   return lines.join('\n')
 }
 
+/* ---------- 待办编辑（键盘增强） ----------
+ *
+ * 手打 `- [ ] ` 是 6 个字符，记一件事的成本全耗在这上面了。
+ * 下面这几个纯函数把高频动作变成一次按键，全部返回「新正文 + 新光标位置」，
+ * 不碰 DOM、不碰 React，方便单测覆盖边界。
+ *
+ * 统一约定：返回的 `caret` 是字符下标（与 textarea.selectionStart 同单位）。
+ */
+
+export interface EditResult {
+  content: string
+  caret: number
+}
+
+const TODO_LINE = /^(\s*)([-*])\s*\[([ xX])\]\s?/
+
+/** 光标所在的行号与行首/行尾字符下标。 */
+function lineBounds(content: string, caret: number): { start: number; end: number; text: string } {
+  const start = content.lastIndexOf('\n', Math.max(0, caret - 1)) + 1
+  const nl = content.indexOf('\n', caret)
+  const end = nl === -1 ? content.length : nl
+  return { start, end, text: content.slice(start, end) }
+}
+
+/** 在光标处另起一行，插入一条空待办。用于 Ctrl+Enter。
+ *
+ *  语义是「在当前行下面加一条」：
+ *   - 当前行本来就是待办 → 跟着同样的缩进
+ *   - 当前行不是待办 → 也插一条待办（用户按这个键就是要加待办）
+ */
+export function insertTodoAfter(content: string, caret: number): EditResult {
+  const { end, text } = lineBounds(content, caret)
+  const m = text.match(TODO_LINE)
+  const indent = m ? m[1]! : ''
+  const bullet = m ? m[2]! : '-'
+  const line = `${indent}${bullet} [ ] `
+  // 空正文不预置换行，否则第一条待办上面会挂着一条空行
+  if (content === '') return { content: line, caret: line.length }
+  const next = `${content.slice(0, end)}\n${line}${content.slice(end)}`
+  return { content: next, caret: end + 1 + line.length }
+}
+
+/** 待办行末尾按 Enter：自动续写一条新待办。
+ *
+ *  返回 null 表示「这不是待办行（或光标不在行尾）」，交给浏览器默认行为，
+ *  我们不要抢走普通换行。
+ *
+ *  空待办上按 Enter 的约定（和主流待办工具一致）：
+ *  把这条空待办**删掉**并跳出列表 —— 否则列表永远关不上，用户只能手动删。
+ */
+export function continueTodoOnEnter(content: string, caret: number): EditResult | null {
+  const { start, end, text } = lineBounds(content, caret)
+  // 只在行尾触发：行中间按 Enter 应该是拆行，不是新增待办
+  if (caret !== end) return null
+
+  const m = text.match(TODO_LINE)
+  if (!m) return null
+
+  const indent = m[1]!
+  const bullet = m[2]!
+  // 去掉前缀后如果没有正文，说明这是一条空待办
+  const body = text.slice(m[0].length)
+  if (body.trim() === '') {
+    // 删掉这一行，但**只删一个**换行，否则会把上下两行粘成一行。
+    // 优先删行尾那个（"a\n- [ ]\nb" → "a\nb"），没有才删行首那个（末行的情况）。
+    const before = content.slice(0, start)
+    const after = content.slice(end)
+    if (after.startsWith('\n')) return { content: before + after.slice(1), caret: start }
+    if (before.endsWith('\n')) return { content: before.slice(0, -1), caret: start - 1 }
+    return { content: '', caret: 0 }
+  }
+
+  const line = `${indent}${bullet} [ ] `
+  const next = `${content.slice(0, end)}\n${line}${content.slice(end)}`
+  return { content: next, caret: end + 1 + line.length }
+}
+
+/** Ctrl+D：勾选/取消光标所在的那条待办。不是待办行则返回 null。 */
+export function toggleTodoAtCaret(content: string, caret: number): EditResult | null {
+  const { start, text } = lineBounds(content, caret)
+  const m = text.match(TODO_LINE)
+  if (!m) return null
+  const done = m[3]!.toLowerCase() === 'x'
+  const newText = done
+    ? text.replace(/\[[xX]\]/, '[ ]')
+    : text.replace(/\[ \]/, '[x]')
+  return {
+    content: content.slice(0, start) + newText + content.slice(start + text.length),
+    // 勾选后光标留在原位（行内容长度不变，只是 [ ] ↔ [x]）
+    caret,
+  }
+}
+
+/** 行首输入 `[] ` 或 `[x] ` 时自动补成标准待办。
+ *
+ *  只在**行首**（允许前导空白）触发，行内出现的 `[]` 不动 ——
+ *  否则正文里写个数组 `[1,2]` 都会被改写。
+ */
+export function autoFormatTodo(content: string, caret: number): EditResult | null {
+  const { start, text } = lineBounds(content, caret)
+  // 光标必须在刚敲完的位置之后
+  const head = content.slice(start, caret)
+  // 尾部的 `\s?` 是给「打完 `[]` 顺手敲了个空格」这个习惯留的：
+  // 用户敲的是 `[] `，不该因为我们只认 `[]` 而不触发。
+  const m = head.match(/^(\s*)\[\s?\]\s?$/)
+  const mx = head.match(/^(\s*)\[[xX]\]\s?$/)
+  const hit = m ?? mx
+  if (!hit) return null
+  // 已经带列表符号的不再重复处理
+  if (/^\s*[-*]\s/.test(text)) return null
+
+  const done = Boolean(mx)
+  const prefix = `${hit[1]!}- [${done ? 'x' : ' '}] `
+  const next = content.slice(0, start) + prefix + content.slice(start + hit[0].length)
+  return { content: next, caret: start + prefix.length }
+}
+
 /** 把时间戳格式化为列表副行的时间，规则见 PRD FR-04。 */
 export function fmtTime(ts: number): string {
   const d = new Date(ts)

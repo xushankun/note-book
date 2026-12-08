@@ -32,6 +32,7 @@ ureq = { version = "3", features = ["json"] }
 sha2 = "0.10"
 minisign-verify = "0.3"
 tauri-plugin-global-shortcut = "2"
+encoding_rs = "0.8.35"
 
 # 直接写注册表，绕开 reg.exe（会被安全软件/组策略拦截）
 [target.'cfg(windows)'.dependencies]

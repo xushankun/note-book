@@ -28,7 +28,13 @@ interface P {
   sw?: number
 }
 
-/** 统一档位，避免各处再写散数字 */
+/** 统一档位，避免各处再写散数字。
+ *
+ *  **同排图标的铁律**：凡是并排出现在同一行按钮组里的图标，必须用同一档。
+ *  侧栏头部的「+ / 闪电 / 齿轮」三个按钮就踩过这条：加号传的是 sm(15)，
+ *  另外两个是 md(17)，2px 的差在 28px 按钮里非常明显 —— 加号看着"小一号"，
+ *  像是没画满。现在三个都用 md。
+ */
 export const ICON = {
   xs: 11,
   sm: 15,
@@ -106,6 +112,15 @@ export const IconHistory = ({ size = ICON.md, sw = 1.8 }: P) => (
   </svg>
 )
 
+/** 拖放导入用的「文件落进托盘」图标。只在遮罩里出现，默认给 lg。 */
+export const IconImport = ({ size = ICON.lg, sw = 1.6 }: P) => (
+  <svg {...base(size)} strokeWidth={sw}>
+    <path d="M4 15v3.2A1.8 1.8 0 005.8 20h12.4A1.8 1.8 0 0020 18.2V15" />
+    <path d="M12 3.5v10" />
+    <path d="M8 9.5l4 4 4-4" />
+  </svg>
+)
+
 export const IconSettings = ({ size = ICON.md, sw = 1.8 }: P) => (
   <svg {...base(size)} strokeWidth={sw}>
     <circle cx="12" cy="12" r="3.1" />
@@ -121,7 +136,9 @@ export const IconDownload = ({ size = ICON.md, sw = 1.8 }: P) => (
   </svg>
 )
 
-export const IconPlus = ({ size = ICON.sm, sw = 2 }: P) => (
+/* 加号默认用 md：它主要出现在侧栏头部的图标按钮组里，
+   必须和同排的闪电、齿轮同尺寸。搜索框内那个清除按钮会显式传 sm。 */
+export const IconPlus = ({ size = ICON.md, sw = 2 }: P) => (
   <svg {...base(size)} strokeWidth={sw}>
     <path d="M12 5v14M5 12h14" />
   </svg>

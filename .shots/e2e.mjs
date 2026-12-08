@@ -589,6 +589,79 @@ async function main() {
     }
   }
 
+  /* ---------- 11.6b 拖放导入 txt / md ----------
+   *
+   * 拖放本身是系统级 OLE 交互，CDP 造不出真实的文件拖拽。
+   * 但「拖放」在代码里的落点是明确的：拿到 paths 之后调 import_files。
+   * 所以这里验证那条链路的全部实质：
+   *   1. 真实文件（GBK / UTF-8 / BOM）能被正确解码并建出便笺
+   *   2. 非 txt/md 会被挡下并给出原因，且不拖累同批的好文件
+   *   3. 导入的便笺真的在列表里、内容对得上、标题推导正确
+   *
+   * 用工程里现成的样本来建文件，避免依赖工作区里手工放的测试文件。
+   */
+  const impDir = path.join(TEST_EXPORT_DIR, 'import-src')
+  fs.mkdirSync(impDir, { recursive: true })
+
+  // GBK 编码的「采购清单」：中文 Windows 上最常见、也最容易读成乱码的一种
+  const gbkBody = Buffer.from([
+    0xB2, 0xC9, 0xB9, 0xBA, 0xC7, 0xE5, 0xB5, 0xA5, 0x0D, 0x0A, // 采购清单\r\n
+    0x0D, 0x0A,
+    0x2D, 0x20, 0x5B, 0x20, 0x5D, 0x20, // - [ ] 
+    0xB4, 0xF2, 0xD3, 0xA1, 0xD6, 0xBD, // 打印纸
+  ])
+  const gbkPath = path.join(impDir, '采购清单.txt')
+  fs.writeFileSync(gbkPath, gbkBody)
+
+  // UTF-8 with BOM 的 md
+  const bomPath = path.join(impDir, '周会记录.md')
+  fs.writeFileSync(
+    bomPath,
+    Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('# 周会记录\n\n1. 排期对齐\n', 'utf8')]),
+  )
+
+  // 不该被导入的
+  const pngPath = path.join(impDir, 'pic.png')
+  fs.writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4E, 0x47]))
+
+  const impR = await ipc(cdp, 'import_files', { paths: [gbkPath, bomPath, pngPath] })
+  log(impR?.ok === true, '导入命令可调用', impR?.ok ? '' : String(impR?.e).slice(0, 60))
+
+  const imported = impR?.v?.imported ?? []
+  const impErrs = impR?.v?.errors ?? []
+  log(imported.length === 2, '两个合法文件各建一条便笺', `实际 ${imported.length} 条`)
+  log(impErrs.length === 1, 'png 被挡下并给出原因', JSON.stringify(impErrs).slice(0, 80))
+
+  // GBK 那条：内容必须真的是中文，不是替换符
+  const gbkNote = imported.find((x) => x.name === '采购清单.txt')
+  if (gbkNote) {
+    const full = await ipc(cdp, 'get_note', { id: gbkNote.id })
+    const body = full?.v?.content ?? ''
+    log(body.includes('采购清单'), 'GBK 正文解码正确', JSON.stringify(body.slice(0, 20)))
+    log(body.includes('打印纸'), 'GBK 正文未截断', `${body.length} 字符`)
+    log(!body.includes('\uFFFD'), 'GBK 无乱码替换符')
+    log(!body.includes('\r'), 'CRLF 已归一为 LF')
+    log(gbkNote.title === '采购清单', '标题从首行推导', gbkNote.title)
+  } else {
+    log(false, 'GBK 文件导入成功', '没找到 采购清单.txt')
+  }
+
+  // BOM 那条：BOM 不能进标题
+  const bomNote = imported.find((x) => x.name === '周会记录.md')
+  if (bomNote) {
+    log(bomNote.title === '周会记录', 'BOM 未污染标题', JSON.stringify(bomNote.title))
+    const full = await ipc(cdp, 'get_note', { id: bomNote.id })
+    log(!(full?.v?.content ?? '').startsWith('\uFEFF'), 'BOM 未进入正文')
+  } else {
+    log(false, 'md 文件导入成功', '没找到 周会记录.md')
+  }
+
+  // 导入的便笺必须真的进列表 —— 只建库不刷新，用户看不到
+  await waitFor(cdp, `${JSON.stringify(imported.map((x) => x.title))}.every(t => document.body.innerText.includes(t))`)
+  const listAfter = await ipc(cdp, 'list_notes', { query: '', includeTrash: false })
+  const titles = (listAfter?.v ?? []).map((n) => n.title)
+  log(titles.includes('采购清单') && titles.includes('周会记录'), '导入结果出现在列表里', `${titles.length} 条`)
+
   /* ---------- 11.7 按颜色筛选（FR-07 的筛选部分）----------
    *
    * 前面第 8 段只验证了「设颜色后出现色点」，没验证筛选能不能用。

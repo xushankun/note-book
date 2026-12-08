@@ -1,15 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  autoFormatTodo,
   colorVar,
+  continueTodoOnEnter,
   extractTitle,
   fmtDateTime,
   fmtTime,
+  insertTodoAfter,
   parseTodos,
   relTime,
   safeFileName,
   splitHighlight,
   stampName,
   toggleTodo,
+  toggleTodoAtCaret,
 } from './text'
 
 describe('extractTitle', () => {
@@ -242,5 +246,190 @@ describe('stampName', () => {
     vi.setSystemTime(new Date('2026-01-05T10:00:00'))
     expect(stampName('x', 'txt')).toBe('x-20260105.txt')
     vi.useRealTimers()
+  })
+})
+
+describe('insertTodoAfter（Ctrl+Enter）', () => {
+  it('在当前行下方插入一条空待办', () => {
+    const c = '第一行'
+    const r = insertTodoAfter(c, c.length)
+    expect(r.content).toBe('第一行\n- [ ] ')
+    expect(r.caret).toBe(r.content.length)
+  })
+
+  it('光标在行中间也插到该行行尾之后', () => {
+    const c = 'abcdef'
+    const r = insertTodoAfter(c, 2)
+    expect(r.content).toBe('abcdef\n- [ ] ')
+  })
+
+  it('当前行是待办时沿用缩进与列表符号', () => {
+    const c = '  * [ ] 已有事项'
+    const r = insertTodoAfter(c, c.length)
+    expect(r.content).toBe('  * [ ] 已有事项\n  * [ ] ')
+    expect(r.caret).toBe(r.content.length)
+  })
+
+  it('无缩进待办沿用 - 号', () => {
+    const c = '- [x] 做完了'
+    const r = insertTodoAfter(c, c.length)
+    expect(r.content).toBe('- [x] 做完了\n- [ ] ')
+  })
+
+  it('空正文不产生前导空行', () => {
+    const r = insertTodoAfter('', 0)
+    expect(r.content).toBe('- [ ] ')
+    expect(r.caret).toBe(6)
+  })
+
+  it('多行时只影响光标所在那一行', () => {
+    const c = 'a\nb\nc'
+    expect(insertTodoAfter(c, 3).content).toBe('a\nb\n- [ ] \nc')
+    expect(insertTodoAfter(c, 0).content).toBe('a\n- [ ] \nb\nc')
+  })
+})
+
+describe('continueTodoOnEnter（行尾 Enter 续写）', () => {
+  it('有内容的待办行尾续写一条', () => {
+    const c = '- [ ] 买牛奶'
+    const r = continueTodoOnEnter(c, c.length)
+    expect(r?.content).toBe('- [ ] 买牛奶\n- [ ] ')
+    expect(r?.caret).toBe(r!.content.length)
+  })
+
+  it('已完成待办的续写是未完成状态', () => {
+    const c = '- [x] 已完成'
+    expect(continueTodoOnEnter(c, c.length)?.content).toBe('- [x] 已完成\n- [ ] ')
+  })
+
+  it('保留缩进', () => {
+    const c = '    - [ ] 子项'
+    expect(continueTodoOnEnter(c, c.length)?.content).toBe('    - [ ] 子项\n    - [ ] ')
+  })
+
+  it('光标不在行尾时不动，交给默认换行', () => {
+    const c = '- [ ] 买牛奶'
+    expect(continueTodoOnEnter(c, 5)).toBeNull()
+  })
+
+  it('普通文本行不动', () => {
+    const c = '普通一行'
+    expect(continueTodoOnEnter(c, c.length)).toBeNull()
+  })
+
+  it('空待办上按 Enter 删掉这一行并上移光标', () => {
+    const c = 'a\n- [ ] \nb'
+    const r = continueTodoOnEnter(c, 8)
+    expect(r?.content).toBe('a\nb')
+    expect(r?.caret).toBe(2)
+  })
+
+  it('中间空待办不会被上下行粘连', () => {
+    const c = 'a\n- [ ]\nb'
+    // '-' 在 2，' ]' 收尾在 6，行尾（'\n' 之前）是 7
+    expect(continueTodoOnEnter(c, 7)?.content).toBe('a\nb')
+  })
+
+  it('末行空待办删除后回到上一行行尾', () => {
+    const c = 'a\n- [ ] '
+    const r = continueTodoOnEnter(c, c.length)
+    expect(r?.content).toBe('a')
+    expect(r?.caret).toBe(1)
+  })
+
+  it('整篇只有一个空待办时删成空正文', () => {
+    const c = '- [ ] '
+    const r = continueTodoOnEnter(c, c.length)
+    expect(r?.content).toBe('')
+    expect(r?.caret).toBe(0)
+  })
+
+  it('只有空白的待办也视为空', () => {
+    const c = '- [ ]   '
+    expect(continueTodoOnEnter(c, c.length)?.content).toBe('')
+  })
+})
+
+describe('toggleTodoAtCaret（Ctrl+D）', () => {
+  it('未完成变完成', () => {
+    const c = '- [ ] 买牛奶'
+    const r = toggleTodoAtCaret(c, 8)
+    expect(r?.content).toBe('- [x] 买牛奶')
+  })
+
+  it('完成变未完成', () => {
+    const c = '- [x] 买牛奶'
+    expect(toggleTodoAtCaret(c, 0)?.content).toBe('- [ ] 买牛奶')
+  })
+
+  it('大写 X 也能取消', () => {
+    const c = '- [X] 买牛奶'
+    expect(toggleTodoAtCaret(c, 0)?.content).toBe('- [ ] 买牛奶')
+  })
+
+  it('非待办行返回 null', () => {
+    expect(toggleTodoAtCaret('普通一行', 2)).toBeNull()
+  })
+
+  it('光标停在前一行时切换后一行', () => {
+    const c = '- [ ] 甲\n- [ ] 乙'
+    // 光标在第 1 行末尾（index 5，正好是 '甲' 之后）
+    expect(toggleTodoAtCaret(c, 5)?.content).toBe('- [x] 甲\n- [ ] 乙')
+  })
+
+  it('只改目标行，不影响其他待办', () => {
+    const c = '- [ ] 甲\n- [ ] 乙\n- [ ] 丙'
+    expect(toggleTodoAtCaret(c, 8)?.content).toBe('- [ ] 甲\n- [x] 乙\n- [ ] 丙')
+  })
+
+  it('切换后光标位置不变', () => {
+    const c = '- [ ] 买牛奶'
+    const r = toggleTodoAtCaret(c, 9)
+    expect(r?.caret).toBe(9)
+  })
+})
+
+describe('autoFormatTodo（行首 [] 自动补全）', () => {
+  it('行首打 [] 补成待办', () => {
+    const r = autoFormatTodo('[]', 2)
+    expect(r?.content).toBe('- [ ] ')
+    expect(r?.caret).toBe(6)
+  })
+
+  it('带空格 []  也识别', () => {
+    expect(autoFormatTodo('[] ', 3)?.content).toBe('- [ ] ')
+  })
+
+  it('[x] 补成已完成待办', () => {
+    expect(autoFormatTodo('[x]', 3)?.content).toBe('- [x] ')
+  })
+
+  it('[X] 大写同样识别', () => {
+    expect(autoFormatTodo('[X]', 3)?.content).toBe('- [x] ')
+  })
+
+  it('保留行首缩进', () => {
+    expect(autoFormatTodo('    []', 6)?.content).toBe('    - [ ] ')
+  })
+
+  it('行内出现的 [] 不被改写', () => {
+    expect(autoFormatTodo('数组 arr[] 后面', 10)).toBeNull()
+  })
+
+  it('已经有列表符号的不重复处理', () => {
+    expect(autoFormatTodo('- []', 4)).toBeNull()
+  })
+
+  it('普通文本返回 null', () => {
+    expect(autoFormatTodo('随便写点', 4)).toBeNull()
+  })
+
+  it('光标不在刚敲完的位置时不触发', () => {
+    expect(autoFormatTodo('[]', 0)).toBeNull()
+  })
+
+  it('只处理光标所在的这一行', () => {
+    const c = '上一行\n[]'
+    expect(autoFormatTodo(c, c.length)?.content).toBe('上一行\n- [ ] ')
   })
 })
