@@ -263,3 +263,95 @@ pub fn persist_window_now(app: &AppHandle) {
         persist_window_state(app, &w);
     }
 }
+
+// ---------- 贴纸窗几何 ----------
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 读一个窗口的几何，做与主窗同一套校验，不合法就返回 None。
+///
+/// 复用的理由：贴纸窗同样会遇到「隐藏时 inner_size 为 0」「坐标是 -32000 哨兵」
+/// 「拔掉副屏后坐标落在屏幕外」这三种脏数据。抄一份判断迟早会漏掉其中一条。
+fn read_valid_geometry(window: &WebviewWindow) -> Option<(i32, i32, u32, u32)> {
+    let inner = window.inner_size().ok()?;
+    let pos = window.outer_position().ok()?;
+
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
+    // 贴纸窗的最小尺寸比主窗小得多，不能套 MIN_WIDTH/MIN_HEIGHT
+    if inner.width < STICKER_MIN_WIDTH || inner.height < STICKER_MIN_HEIGHT {
+        return None;
+    }
+    if pos.x <= HIDDEN_COORD_SENTINEL || pos.y <= HIDDEN_COORD_SENTINEL {
+        return None;
+    }
+    if !is_position_on_screen(window, pos.x, pos.y) {
+        return None;
+    }
+    Some((pos.x, pos.y, inner.width, inner.height))
+}
+
+/// 贴纸窗的最小尺寸。比主窗（640×420）小得多 —— 它本来就只放一条便笺。
+const STICKER_MIN_WIDTH: u32 = 180;
+const STICKER_MIN_HEIGHT: u32 = 140;
+
+/// 贴纸窗移动时的落盘（节流）。
+///
+/// 拖动一次会触发几十次 `Moved`，每次都进数据库是几十次加锁 + UPSERT。
+/// 间隔判断在 `core::window_policy::should_flush_now` 里，有单测。
+pub fn persist_sticker_geometry_throttled(app: &AppHandle, label: &str) {
+    let Some(note_id) = crate::core::window_policy::note_id_of_label(label) else {
+        return;
+    };
+    let Some(w) = app.get_webview_window(label) else { return };
+    let Some(state) = app.try_state::<AppState>() else { return };
+
+    let now = now_ms();
+    // 用显式 match 绑定而不是 `if let Ok(guard)`：
+    // 后者的 Result 临时值会活到函数末尾，而 `state` 在那之前就 drop，
+    // 会撞 E0597。这是 MutexGuard + State 组合的固定写法要求。
+    match state.sticker_flush.lock() {
+        Ok(mut last) => {
+            if !crate::core::window_policy::should_flush_now(now, last.get(note_id).copied()) {
+                return;
+            }
+            last.insert(note_id.to_string(), now);
+        }
+        Err(_) => return,
+    }
+
+    let Some((x, y, width, height)) = read_valid_geometry(&w) else { return };
+    if let Ok(db) = state.db.lock() {
+        let _ = db.save_sticker_geometry(note_id, x as i64, y as i64, width as i64, height as i64);
+    };
+}
+
+/// 关闭贴纸窗前补一次落盘。
+///
+/// 节流有个必然的副作用：最后一次拖动可能落在节流窗口内，被跳过。
+/// 关窗这一刻必须无条件写一次，否则「拖到新位置立刻关掉」会丢掉这次移动。
+pub fn flush_sticker_geometry(app: &AppHandle, label: &str) {
+    let Some(note_id) = crate::core::window_policy::note_id_of_label(label) else {
+        return;
+    };
+    let Some(w) = app.get_webview_window(label) else { return };
+    let Some(state) = app.try_state::<AppState>() else { return };
+    let Some((x, y, width, height)) = read_valid_geometry(&w) else { return };
+
+    if let Ok(db) = state.db.lock() {
+        let _ = db.save_sticker_geometry(note_id, x as i64, y as i64, width as i64, height as i64);
+    };
+    match state.sticker_flush.lock() {
+        Ok(mut last) => {
+            last.remove(note_id);
+        }
+        // 锁坏了不影响已经写进库的几何；这里只是清理节流状态
+        Err(_) => {}
+    };
+}

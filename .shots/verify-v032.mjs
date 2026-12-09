@@ -21,6 +21,7 @@ import path from 'node:path'
 import net from 'node:net'
 import { fileURLToPath } from 'node:url'
 import { resetTestDataDir, childEnv, ROOT, prepareTestApp, killTestApp } from './lib/testenv.mjs'
+import { pickMainTarget } from './lib/cdp-targets.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
@@ -106,13 +107,9 @@ async function findPage() {
     if (!(await portOpen(PORT))) continue
     try {
       const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json()
-      const page = list.find(
-        (t) =>
-          t.type === 'page' &&
-          t.webSocketDebuggerUrl &&
-          /tauri\.localhost|localhost/.test(t.url || ''),
-      )
-      if (page) return page
+      // 只连主窗：贴纸窗也满足「localhost + page」，条件里不排除它会连错。
+      const page = pickMainTarget(list)
+      if (page && page.webSocketDebuggerUrl) return page
     } catch {
       /* 端口刚开还没就绪，继续等 */
     }

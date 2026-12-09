@@ -14,6 +14,7 @@ import path from 'node:path'
 import http from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { resetTestDataDir, childEnv, prepareTestApp, killTestApp } from './lib/testenv.mjs'
+import { pickMainTarget } from './lib/cdp-targets.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
@@ -228,7 +229,9 @@ async function main() {
     await sleep(600)
     try {
       const list = await getJSON('http://127.0.0.1:9222/json')
-      const page = list.find((t) => t.type === 'page')
+      // 必须显式挑主窗：多窗口后 list 里还有贴纸窗，find(第一个 page)
+      // 会随机连到贴纸窗上。判据见 lib/cdp-targets.mjs
+      const page = pickMainTarget(list)
       if (page && page.webSocketDebuggerUrl) {
         wsUrl = page.webSocketDebuggerUrl
         break

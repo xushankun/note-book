@@ -47,6 +47,23 @@ pub struct Note {
 }
 
 /// 列表项：正文只在需要时加载，列表查询不返回完整 content。
+/// 一条桌面贴纸窗的记录。
+///
+/// `deleted_at` 透传给前端：便笺进了回收站时窗口要关，但记录保留 ——
+/// 用户从回收站恢复后贴纸应当自动回来，而不是让他重新贴一遍。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickerRow {
+    pub note_id: String,
+    pub title: String,
+    pub x: Option<i64>,
+    pub y: Option<i64>,
+    pub width: i64,
+    pub height: i64,
+    pub always_on_top: bool,
+    pub deleted_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteSummary {

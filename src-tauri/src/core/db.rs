@@ -14,12 +14,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::core::text;
 use crate::error::{AppError, AppResult};
 use crate::model::{
-    AppInfo, BackupResult, Note, NoteSummary, RemindState, RestoreResult, Settings, VersionItem,
-    WindowState,
+    AppInfo, BackupResult, Note, NoteSummary, RemindState, RestoreResult, Settings, StickerRow,
+    VersionItem, WindowState,
 };
 
-/// 2 = 增加 `notes.sort_order`（手动拖动排序）。
-const SCHEMA_VERSION: i64 = 2;
+/// 3 = 增加 `stickers` 表（桌面贴纸窗）。
+const SCHEMA_VERSION: i64 = 3;
 
 /// 历史版本的分层保留档位（由近及远）。**顺序即优先级**。
 ///
@@ -166,6 +166,26 @@ impl Db {
             CREATE TABLE IF NOT EXISTS settings (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            /* 桌面贴纸窗。
+             *
+             * note_id 做主键 —— 一条便笺最多贴一个贴纸窗。这比另给一个
+             * 自增 id 再查重更省事，而且让「重复贴同一条」天然变成
+             * 幂等操作（INSERT OR IGNORE + 聚焦已有窗口）。
+             *
+             * 位置允许为 NULL：第一次贴出来时由后端挑一个位置，
+             * 用户没拖过就没有「用户指定的位置」。
+             *
+             * 宽高存绝对值（物理像素），和 settings['window'] 同一口径。 */
+            CREATE TABLE IF NOT EXISTS stickers (
+                note_id       TEXT PRIMARY KEY,
+                x             INTEGER,
+                y             INTEGER,
+                width         INTEGER NOT NULL DEFAULT 260,
+                height        INTEGER NOT NULL DEFAULT 300,
+                always_on_top INTEGER NOT NULL DEFAULT 1,
+                created_at    INTEGER NOT NULL
             );
             "#,
         )?;
@@ -431,6 +451,8 @@ impl Db {
     pub fn purge(&mut self, id: &str) -> AppResult<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM versions WHERE note_id = ?1", params![id])?;
+        // 贴纸记录一起删：留下的孤儿行会让下次启动去开一个不存在的便笺窗口
+        tx.execute("DELETE FROM stickers WHERE note_id = ?1", params![id])?;
         tx.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
         tx.commit()?;
         Ok(())
@@ -449,6 +471,7 @@ impl Db {
         };
         for id in &ids {
             tx.execute("DELETE FROM versions WHERE note_id = ?1", params![id])?;
+            tx.execute("DELETE FROM stickers WHERE note_id = ?1", params![id])?;
         }
         tx.execute("DELETE FROM notes WHERE deleted_at IS NOT NULL", [])?;
         tx.commit()?;
@@ -953,6 +976,117 @@ impl Db {
             params![json],
         )?;
         Ok(())
+    }
+
+    // ---------- 桌面贴纸窗 ----------
+
+    /// 最多同时存在几个贴纸窗。
+    ///
+    /// 不是一个随便定的数：每个贴纸窗是一个独立 WebView2 进程（约 50-80MB）。
+    /// 8 个已经是 400-600MB 的额外占用。上限存在的意义是让「贴太多」
+    /// 变成一句明确的提示，而不是让应用慢慢吃掉用户的物理内存。
+    pub const MAX_STICKERS: i64 = 8;
+
+    /// 当前贴纸数量（给上限判断用）。
+    pub fn count_stickers(&self) -> AppResult<i64> {
+        let n = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM stickers", [], |r| r.get::<_, i64>(0))?;
+        Ok(n)
+    }
+
+    /// 列出所有贴纸。
+    ///
+    /// 用 INNER JOIN notes，顺手把「便笺已被彻底删除但贴纸行还在」的
+    /// 僵尸记录过滤掉 —— 这类记录不该让应用去开一个不存在的便笺窗口。
+    /// 返回 deleted_at 让调用方自己决定：软删的便笺不开窗（但保留记录，
+    /// 恢复时还能自动贴回来）。
+    pub fn list_stickers(&self) -> AppResult<Vec<StickerRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.note_id, n.content, s.x, s.y, s.width, s.height, s.always_on_top, n.deleted_at
+             FROM stickers s JOIN notes n ON n.id = s.note_id
+             ORDER BY s.created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let content: String = r.get(1)?;
+            Ok(StickerRow {
+                note_id: r.get(0)?,
+                title: text::extract_title(&content),
+                x: r.get(2)?,
+                y: r.get(3)?,
+                width: r.get::<_, i64>(4)?,
+                height: r.get::<_, i64>(5)?,
+                always_on_top: r.get::<_, i64>(6)? != 0,
+                deleted_at: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 新增一条贴纸记录。已存在则不覆盖（幂等）。
+    ///
+    /// 用 INSERT OR IGNORE 而不是 REPLACE：重复贴同一条便笺时，
+    /// 用户已经调好的位置和尺寸必须保留，不能被重置成默认值。
+    pub fn add_sticker(&self, note_id: &str, x: i64, y: i64, width: i64, height: i64) -> AppResult<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO stickers(note_id, x, y, width, height, always_on_top, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6)",
+            params![
+                note_id,
+                x,
+                y,
+                width,
+                height,
+                Utc::now().timestamp_millis()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 只更新位置与尺寸。置顶、创建时间不动。
+    pub fn save_sticker_geometry(
+        &self,
+        note_id: &str,
+        x: i64,
+        y: i64,
+        width: i64,
+        height: i64,
+    ) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE stickers SET x = ?2, y = ?3, width = ?4, height = ?5 WHERE note_id = ?1",
+            params![note_id, x, y, width, height],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_sticker_pinned(&self, note_id: &str, on: bool) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE stickers SET always_on_top = ?2 WHERE note_id = ?1",
+            params![note_id, if on { 1 } else { 0 }],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_sticker(&self, note_id: &str) -> AppResult<()> {
+        self.conn
+            .execute("DELETE FROM stickers WHERE note_id = ?1", params![note_id])?;
+        Ok(())
+    }
+
+    /// 清掉「便笺已经不在了」的贴纸记录。
+    ///
+    /// 正常的删除路径会显式 remove_sticker，这里是兜底：
+    /// 备份恢复、导入覆盖、或某些异常退出都可能留下孤儿行。
+    pub fn prune_orphan_stickers(&self) -> AppResult<usize> {
+        let n = self.conn.execute(
+            "DELETE FROM stickers WHERE note_id NOT IN (SELECT id FROM notes)",
+            [],
+        )?;
+        Ok(n)
     }
 
     // ---------- 统计与信息 ----------
@@ -2116,5 +2250,195 @@ mod tests {
         std::env::remove_var("NOTESBOOK_DATA_DIR");
         let _ = fs::remove_dir_all(&dir);
         result.unwrap();
+    }
+
+    // ---------- 桌面贴纸窗 ----------
+
+    #[test]
+    fn sticker_geometry_roundtrip() {
+        let mut db = tmp_db();
+        let n = db.create("要贴到桌面的一条", None, false).unwrap();
+        db.add_sticker(&n.id, 100, 200, 260, 300).unwrap();
+
+        let rows = db.list_stickers().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].note_id, n.id);
+        assert_eq!(rows[0].x, Some(100));
+        assert_eq!(rows[0].width, 260);
+        // 新贴出来的默认置顶
+        assert!(rows[0].always_on_top);
+        assert_eq!(rows[0].deleted_at, None);
+
+        db.save_sticker_geometry(&n.id, 300, 400, 320, 380)
+            .unwrap();
+        let rows = db.list_stickers().unwrap();
+        assert_eq!(rows[0].x, Some(300));
+        assert_eq!(rows[0].y, Some(400));
+        assert_eq!(rows[0].width, 320);
+        assert_eq!(rows[0].height, 380);
+    }
+
+    /// 重复贴同一条便笺必须保留用户已调好的位置。
+    ///
+    /// `INSERT OR REPLACE` 会把它重置成默认值 —— 用户拖好的位置白丢了，
+    /// 而且没有任何提示。这条断言就是钉住这个选择。
+    #[test]
+    fn add_sticker_is_idempotent_and_keeps_geometry() {
+        let mut db = tmp_db();
+        let n = db.create("重复贴的一条", None, false).unwrap();
+        db.add_sticker(&n.id, 10, 20, 260, 300).unwrap();
+        db.save_sticker_geometry(&n.id, 500, 600, 280, 320)
+            .unwrap();
+        // 再贴一次
+        db.add_sticker(&n.id, 1, 2, 260, 300).unwrap();
+
+        let rows = db.list_stickers().unwrap();
+        assert_eq!(rows.len(), 1, "一条便笺只能有一个贴纸记录");
+        assert_eq!(rows[0].x, Some(500), "重复贴不该重置用户摆好的位置");
+        assert_eq!(rows[0].width, 280);
+    }
+
+    #[test]
+    fn sticker_pin_can_be_toggled() {
+        let mut db = tmp_db();
+        let n = db.create("置顶开关", None, false).unwrap();
+        db.add_sticker(&n.id, 10, 20, 260, 300).unwrap();
+        assert!(db.list_stickers().unwrap()[0].always_on_top);
+
+        db.set_sticker_pinned(&n.id, false).unwrap();
+        assert!(!db.list_stickers().unwrap()[0].always_on_top);
+
+        db.set_sticker_pinned(&n.id, true).unwrap();
+        assert!(db.list_stickers().unwrap()[0].always_on_top);
+    }
+
+    #[test]
+    fn count_and_remove_sticker() {
+        let mut db = tmp_db();
+        let a = db.create("甲", None, false).unwrap();
+        let b = db.create("乙", None, false).unwrap();
+        assert_eq!(db.count_stickers().unwrap(), 0);
+
+        db.add_sticker(&a.id, 0, 0, 260, 300).unwrap();
+        db.add_sticker(&b.id, 0, 0, 260, 300).unwrap();
+        assert_eq!(db.count_stickers().unwrap(), 2);
+
+        db.remove_sticker(&a.id).unwrap();
+        assert_eq!(db.count_stickers().unwrap(), 1);
+        // 重复删除不报错（关闭窗口的路径可能被触发两次）
+        db.remove_sticker(&a.id).unwrap();
+        assert_eq!(db.count_stickers().unwrap(), 1);
+    }
+
+    /// 软删除的便笺要保留贴纸记录，但把 `deleted_at` 透出来。
+    ///
+    /// 窗口该关（贴一条回收站里的便笺没意义），记录不能删 ——
+    /// 用户从回收站恢复后，贴纸应当自动回来，而不是让他重新贴一遍。
+    #[test]
+    fn trashed_note_keeps_sticker_row_but_marks_deleted() {
+        let mut db = tmp_db();
+        let n = db.create("会被扔进回收站的一条", None, false).unwrap();
+        db.add_sticker(&n.id, 10, 20, 260, 300).unwrap();
+
+        db.trash(&n.id).unwrap();
+
+        let rows = db.list_stickers().unwrap();
+        assert_eq!(rows.len(), 1, "软删不该删掉贴纸记录");
+        assert!(rows[0].deleted_at.is_some(), "要能让调用方知道该关窗");
+
+        db.restore(&n.id).unwrap();
+        let rows = db.list_stickers().unwrap();
+        assert_eq!(rows[0].deleted_at, None, "恢复后贴纸应当能自动回来");
+    }
+
+    #[test]
+    fn purge_removes_sticker_row() {
+        let mut db = tmp_db();
+        let n = db.create("会被彻底删掉的一条", None, false).unwrap();
+        db.add_sticker(&n.id, 10, 20, 260, 300).unwrap();
+        db.trash(&n.id).unwrap();
+
+        db.purge(&n.id).unwrap();
+        assert_eq!(db.count_stickers().unwrap(), 0, "彻底删除必须连带清掉贴纸");
+        assert!(db.list_stickers().unwrap().is_empty());
+    }
+
+    #[test]
+    fn empty_trash_removes_sticker_rows() {
+        let mut db = tmp_db();
+        let n = db.create("清空回收站", None, false).unwrap();
+        db.add_sticker(&n.id, 10, 20, 260, 300).unwrap();
+        db.trash(&n.id).unwrap();
+
+        let n_gone = db.empty_trash().unwrap();
+        assert_eq!(n_gone, 1);
+        assert_eq!(db.count_stickers().unwrap(), 0);
+    }
+
+    #[test]
+    fn prune_orphan_stickers() {
+        let mut db = tmp_db();
+        let n = db.create("留着的一条", None, false).unwrap();
+        let gone = db.create("马上消失的一条", None, false).unwrap();
+        db.add_sticker(&n.id, 0, 0, 260, 300).unwrap();
+        db.add_sticker(&gone.id, 0, 0, 260, 300).unwrap();
+
+        // 绕过 purge 直接删 notes，制造孤儿记录（模拟备份恢复等路径）
+        db.conn
+            .execute("DELETE FROM notes WHERE id = ?1", params![gone.id])
+            .unwrap();
+
+        let removed = db.prune_orphan_stickers().unwrap();
+        assert_eq!(removed, 1);
+        let rows = db.list_stickers().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].note_id, n.id);
+    }
+
+    /// v2 库升到 v3 必须不丢数据。
+    ///
+    /// 这是整个 schema 改动里唯一真正有风险的地方：用户装着的库里已经有
+    /// 几十条便笺。迁移只加一张新表，但「只加表」这件事也得验 ——
+    /// 曾经有过在 CREATE 批次里写错一句就把整段迁移搞挂的情况。
+    #[test]
+    fn migrate_v2_to_v3_keeps_notes_and_adds_stickers() {
+        let p = std::env::temp_dir().join(format!("nb-mig-{}.db", new_id()));
+        let keep_id;
+        {
+            let mut db = Db::open(&p).unwrap();
+            let n = db.create("迁移前就有的便笺", None, false).unwrap();
+            keep_id = n.id;
+            // 伪装成 v2：删掉 stickers 表、把版本号改回 2
+            db.conn
+                .execute_batch(
+                    "DROP TABLE stickers;
+                     UPDATE meta SET value = '2' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+        }
+
+        let db = Db::open(&p).unwrap();
+
+        // 便笺还在，内容没被动过
+        let list = db.list("", None, false).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "迁移前就有的便笺");
+        assert_eq!(list[0].id, keep_id);
+
+        // stickers 表被重建，且能正常写入
+        assert_eq!(db.count_stickers().unwrap(), 0);
+        db.add_sticker(&keep_id, 10, 20, 260, 300).unwrap();
+        assert_eq!(db.count_stickers().unwrap(), 1);
+
+        // 版本号确实升上去了
+        let v: String = db
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(v, "3");
+
+        let _ = fs::remove_file(&p);
     }
 }

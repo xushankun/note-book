@@ -14,6 +14,7 @@
 import { spawn } from 'node:child_process'
 import path from 'node:path'
 import { resetTestDataDir, childEnv, ROOT, prepareTestApp, killTestApp } from './lib/testenv.mjs'
+import { pickMainTarget } from './lib/cdp-targets.mjs'
 
 const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
 const PORT = 9222
@@ -69,7 +70,7 @@ async function main() {
   for (let i = 0; i < 120; i++) {
     try {
       const list = await fetch(`http://127.0.0.1:${PORT}/json/list`).then((r) => r.json())
-      const page = list.find((t) => t.type === 'page')
+      const page = pickMainTarget(list)
       if (page?.webSocketDebuggerUrl) {
         wsUrl = page.webSocketDebuggerUrl
         break

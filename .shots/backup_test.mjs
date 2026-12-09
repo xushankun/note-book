@@ -15,6 +15,7 @@ import path from 'node:path'
 import http from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { resetTestDataDir, childEnv, TEST_DATA_DIR, prepareTestApp, killTestApp } from './lib/testenv.mjs'
+import { pickMainTarget } from './lib/cdp-targets.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
@@ -131,7 +132,7 @@ async function main() {
     await sleep(600)
     try {
       const list = await getJSON('http://127.0.0.1:9222/json')
-      const page = list.find((t) => t.type === 'page')
+      const page = pickMainTarget(list)
       if (page) {
         wsUrl = page.webSocketDebuggerUrl
         break

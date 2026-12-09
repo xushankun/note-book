@@ -39,6 +39,12 @@ pub struct AppState {
     ///
     /// 正常情况下这个槽位从设置到进程退出只用一次，不需要清理。
     pub installer_child: Mutex<Option<std::process::Child>>,
+    /// 每个贴纸窗上次落盘位置的时间戳（毫秒）。
+    ///
+    /// 拖动时 `Moved` 连续触发，这里用来做节流。键是 note_id ——
+    /// 一个便笺最多一个贴纸窗，用 note_id 比用 label 少一次解析。
+    /// 关窗时会移除对应键，不留垃圾。
+    pub sticker_flush: Mutex<std::collections::HashMap<String, i64>>,
 }
 
 /// 单实例 + 托盘 + 关窗隐藏 + 窗口尺寸持久化。
@@ -89,6 +95,7 @@ pub fn run() {
             app.manage(AppState {
                 db: Mutex::new(db),
                 installer_child: Mutex::new(None),
+                sticker_flush: Mutex::new(std::collections::HashMap::new()),
             });
 
             // 清掉「已经装过」的更新缓存。
@@ -164,17 +171,39 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             match event {
-                // 关窗 = 收起到托盘，进程继续常驻。
+                // 关窗策略按窗口类型分流，判断在 core::window_policy 里（有单测）：
+                //   主窗 = 收起到托盘，进程继续常驻
+                //   贴纸窗 = 真正销毁（hide 会白留一个 WebView2，50-80MB）
+                //
+                // 行为对主窗完全等价于改动前，这是有意的：多窗口引入时，
+                // 旧路径必须一次也不改变。
                 WindowEvent::CloseRequested { api, .. } => {
-                    api.prevent_close();
-                    let _ = window.hide();
+                    match crate::core::window_policy::close_action(window.label()) {
+                        crate::core::window_policy::CloseAction::Hide => {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
+                        crate::core::window_policy::CloseAction::Destroy => {
+                            // 不 prevent，让默认行为销毁窗口。
+                            // 贴纸的几何信息在 destroy 之前补写一次（节流可能漏掉最后一次拖动）。
+                            crate::tray::flush_sticker_geometry(window.app_handle(), window.label());
+                        }
+                    }
                 }
                 // 移动/缩放后记住位置与尺寸（客户区口径，见 core::window_state）。
                 // 回调给的是 &Window，持久化函数要 WebviewWindow，按 label 取回即可。
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
-                    let app = window.app_handle();
-                    if let Some(w) = app.get_webview_window(window.label()) {
-                        tray::persist_window_state(app, &w);
+                    let label = window.label();
+                    // 只有主窗写 settings['window']。贴纸窗写进去会让
+                    // 「拖一下贴纸 → 下次打开主窗变成贴纸大小」。
+                    if crate::core::window_policy::should_persist_window_state(label) {
+                        let app = window.app_handle();
+                        if let Some(w) = app.get_webview_window(label) {
+                            tray::persist_window_state(app, &w);
+                        }
+                    } else {
+                        // 贴纸走自己的表，并节流
+                        crate::tray::persist_sticker_geometry_throttled(window.app_handle(), label);
                     }
                 }
                 _ => {}
