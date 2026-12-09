@@ -33,6 +33,7 @@ const api = vi.hoisted(() => ({
   checkUpdate: vi.fn(),
   downloadUpdate: vi.fn(),
   installUpdate: vi.fn(),
+  installerAlive: vi.fn(),
   discardUpdate: vi.fn(),
   quitForUpdate: vi.fn(),
 }))
@@ -128,6 +129,7 @@ beforeEach(() => {
   api.checkUpdate.mockReset()
   api.downloadUpdate.mockReset()
   api.installUpdate.mockReset().mockResolvedValue(undefined)
+  api.installerAlive.mockReset().mockResolvedValue(true)
   api.discardUpdate.mockReset().mockResolvedValue(undefined)
   api.quitForUpdate.mockReset().mockResolvedValue(undefined)
   dlg.save.mockReset().mockResolvedValue('D:/b.nbbackup')

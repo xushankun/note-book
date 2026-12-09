@@ -31,6 +31,14 @@ pub static SILENT_START: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// 因为 rusqlite::Connection 不是 Sync，且写操作需要串行化。
 pub struct AppState {
     pub db: Mutex<Db>,
+    /// 更新安装器的子进程句柄。
+    ///
+    /// 前端在退出前会调 `installer_alive` 探一次：安全软件拦截更新时，
+    /// 安装器常在启动的瞬间就被终止，此时若照常退出，用户只会看到
+    /// 程序凭空消失。存下句柄才有办法区分「正在装」与「已经被拦」。
+    ///
+    /// 正常情况下这个槽位从设置到进程退出只用一次，不需要清理。
+    pub installer_child: Mutex<Option<std::process::Child>>,
 }
 
 /// 单实例 + 托盘 + 关窗隐藏 + 窗口尺寸持久化。
@@ -78,7 +86,10 @@ pub fn run() {
             })?;
 
             let restore = db.load_window_state().ok().flatten();
-            app.manage(AppState { db: Mutex::new(db) });
+            app.manage(AppState {
+                db: Mutex::new(db),
+                installer_child: Mutex::new(None),
+            });
 
             // 清掉「已经装过」的更新缓存。
             //
@@ -207,6 +218,7 @@ pub fn run() {
             commands::pending_update,
             commands::download_update,
             commands::install_update,
+            commands::installer_alive,
             commands::discard_update,
             commands::quit_for_update,
             commands::exit_app,

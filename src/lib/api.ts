@@ -144,6 +144,15 @@ export const api = {
   installUpdate: () => invoke<void>('install_update'),
 
   /**
+   * 安装器进程还活着吗。退出前探一次，用来识别「被安全软件拦下」。
+   *
+   * - `true`  还在跑 → 正常，可以退出让位
+   * - `false` 已经退了 → 没装上，不要退出（否则程序凭空消失）
+   * - `null`  没启动过 / 无从判断 → 按原逻辑退出
+   */
+  installerAlive: () => invoke<boolean | null>('installer_alive'),
+
+  /**
    * 真正退出进程。调用前必须先 `flush()` —— 这条命令只负责退，
    * 不会替你落盘（托盘「退出应用」走的就是这条路）。
    */

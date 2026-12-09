@@ -300,7 +300,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `src/lib/autosave.test.ts` | 21 | 自动保存队列、重试退避、**串稿防护**（id 与内容绑定） |
 | `src/lib/remindQuick.test.ts` | 39 | 快捷时间（今晚 20 点 / 明早 9 点 / 下周同一时间）跨天、月末、年末、闰年 |
 | `src/lib/sublabel.test.ts` | 16 | 列表副行文案与拼接顺序，置顶/已错过不重复 |
-| `src/lib/api.test.ts` | 43 | 37 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
+| `src/lib/api.test.ts` | 44 | 38 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
 | `src/lib/version.test.ts` | 9 | 版本号解析与比较，带 `v` 前缀与预发布后缀；单段 `"1"`、`"0.1.x"` 等非法输入一律判「没有更新」 |
 | `src/hooks/useStore.test.ts` | 22 | reducer 状态迁移（全部 action） |
 | `src/hooks/useStore.hook.test.tsx` | 28 | **重载丢弃过期响应**、首启失败进 fatal、卸载后不写入、主题/字号/侧栏宽副作用、toast 与撤销条自动关闭 |
@@ -312,7 +312,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `src/components/Overlays.test.tsx` | 40 | **Confirm 的 Esc/遮罩/Enter**、Drawer、右键菜单贴边与外部关闭、提醒浮层、Toast、撤销条、**Row 的 row-main 结构** |
 | `src/components/TrashDrawer.test.tsx` | 17 | 加载态不显示「空」、**彻底删除与清空都要二次确认**、取消不执行、失败可重试 |
 | `src/components/SettingsDrawer.test.tsx` | 43 | **恢复必二次确认且提示自动备份**、自启失败如实回填、备份校验失败额外警告、**「关于与更新」只有一个标题且版本号不重复** |
-| `src/components/UpdateSection.test.tsx` | 28 | **「暂不更新」绝不删缓存**、重启后仍能装已下载的包、最新时清理旧包、下载失败可重试、安装失败不假装成功、下载进度与不确定进度 |
+| `src/components/UpdateSection.test.tsx` | 32 | **「暂不更新」绝不删缓存**、重启后仍能装已下载的包、最新时清理旧包、下载失败可重试、安装失败不假装成功、**被安全软件拦下时不退出应用且可重试**、下载进度与不确定进度 |
 | `src/components/CaptureOverlay.test.tsx` | 14 | **中文输入法选词时 Enter 不提交**、Shift+Enter 换行、**空内容不产生空便笺**、长内容截到 40 字 |
 | `src/components/HistoryDrawer.test.tsx` | 14 | 回滚必确认且写明「当前内容会保留」、回滚的是选中那版而非第一条、失败不关闭 |
 | `src/App.test.tsx` | 74 | 快捷键分发、**Ctrl+Z 在正文框里不抢编辑器撤销**、**Ctrl+N 传 allowEmpty=true**、删除→撤销、搜索后编辑区跟随、托盘事件、关窗前落盘、右键改色、抽屉回滚后刷新 |
@@ -568,7 +568,15 @@ git push origin main --tags
 - **开机自启可能失败**。写 `HKCU\...\Run`（命令带 `--silent`），被组策略或安全软件拦截时会提示「未生效」，其余设置照常保存。退出应用**不会**自动删掉这条注册表项 —— 想取消就关掉设置里的开关。
 - **静默启动依赖 `--silent` 参数**。手动双击 exe 不会静默；只有自启注册表项带这个参数。另有一条兜底：若 2.5 秒内前端没就绪且不是静默启动，会强制显示窗口，避免「开机自启了但托盘里也找不到」。
 - **通知可能被静默拦截**。未签名应用的系统通知在部分环境不弹，已降级为应用内提示。
-- **未签名**。首次运行有 SmartScreen 提示。
+- **未签名**。首次运行有 SmartScreen 提示。同样因为未签名，点「立即更新」时
+  安全软件（360、火绒等）可能把「安装包替换程序自身 exe」判为可疑并拦截。
+  被拦时应用**不会退出**：它会探一次安装器进程，发现它刚启动就没了，就停在
+  「安装没能开始」并说明原因，允许你在放行后重试。代码层面无法消除这个判定
+  —— 根治只有代码签名（见下）。
+- **`--no-sandbox` 是硬依赖**。本机 WebView2 沙箱环境异常，去掉后渲染进程
+  根本不创建（窗口标题退化成 `com.shankun.notesbook-siw`，前端 JS 一行不跑）。
+  多次实测均复现，见 `.workbuddy/memory/2026-12-08.md` 与 `2026-12-09.md`。
+  副作用是渲染进程没有沙箱隔离，且多一条被安全软件盯上的特征。
 - **只支持 Windows**。`platform.rs` 是 Win32 实现，跨平台需要重写。
 
 ## 许可

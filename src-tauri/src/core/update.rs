@@ -704,6 +704,29 @@ fn fetch_sig_text(url: &str) -> AppResult<String> {
 
 // ---------- 安装 ----------
 
+/// 安装器进程的存活判定。
+///
+/// 单独抽成纯函数是为了能测：`installer_alive` 命令需要完整的 Tauri App
+/// 才能构造 `State`，而这里真正要守的只是「三种 try_wait 结果怎么映射」。
+///
+/// 语义（与 `commands::installer_alive` 的返回值一一对应）：
+/// - `try_wait` 返回 `Ok(Some(_))` → 进程已退出 → `Some(false)`
+/// - `try_wait` 返回 `Ok(None)`    → 仍在运行 → `Some(true)`
+/// - `try_wait` 报错               → 句柄失效，**不敢断言它死了** → `None`
+///
+/// 最后一条的取向很重要：判错方向的代价不对称。误判「还活着」只是
+/// 照常退出、退回原来的行为；误判「死了」会把用户卡在一个明明能装成的
+/// 更新上，还让他去安全软件里翻一遍。
+pub fn installer_exit_state(
+    res: std::io::Result<Option<std::process::ExitStatus>>,
+) -> Option<bool> {
+    match res {
+        Ok(Some(_)) => Some(false),
+        Ok(None) => Some(true),
+        Err(_) => None,
+    }
+}
+
 /// 传给 NSIS 安装器的参数。
 ///
 /// `/UPDATE` —— 声明这是更新而非全新安装，跳过「清空旧数据目录」与
@@ -731,7 +754,12 @@ fn installer_args() -> [&'static str; 2] {
 ///
 /// 注意：调用后本进程必须退出，否则安装器无法覆盖正在运行的 exe
 /// （Tauri 模板里的 `CheckIfAppIsRunning` 会直接结束了它，退出码 0）。
-pub fn install(pending: &PendingUpdate) -> AppResult<()> {
+///
+/// 返回子进程句柄而不是 `()`：前端要能在退出前探一次「安装器还活着吗」。
+/// 安全软件拦截的常见表现是安装器**刚启动就被干掉**，此时应用若照常退出，
+/// 用户会看到「点了更新，程序凭空消失」，而实际什么都没装上。
+/// 见 `commands::installer_alive`。
+pub fn install(pending: &PendingUpdate) -> AppResult<std::process::Child> {
     let exe = Path::new(&pending.installer);
     if !exe.is_file() {
         return Err(AppError::NotFound(format!(
@@ -749,8 +777,7 @@ pub fn install(pending: &PendingUpdate) -> AppResult<()> {
     crate::core::platform::hide_window(&mut cmd);
 
     cmd.spawn()
-        .map_err(|e| AppError::Io(format!("无法启动安装程序：{e}")))?;
-    Ok(())
+        .map_err(|e| AppError::Io(format!("无法启动安装程序：{e}")))
 }
 
 #[cfg(test)]
@@ -1270,10 +1297,40 @@ mod tests {
         assert!(!args.contains(&"/ARGS"), "/ARGS 需要跟值，这里没有");
     }
 
+    // ---------- 安装器存活判定 ----------
+
+    /// 进程还在跑时必须判 true —— 否则正常更新会被误拦，用户卡在旧版本。
+    #[test]
+    fn installer_alive_when_still_running() {
+        assert_eq!(installer_exit_state(Ok(None)), Some(true));
+    }
+
+    /// 已经退出必须判 false —— 这是识别「被安全软件干掉」的唯一依据。
+    #[test]
+    fn installer_dead_when_already_exited() {
+        // 构造一个真的退出码，比手搓 ExitStatus 可靠（后者在 std 里没有公开构造器）。
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "3"])
+            .spawn()
+            .expect("能起一个 cmd");
+        let status = child.wait().expect("能拿到退出码");
+        assert_eq!(installer_exit_state(Ok(Some(status))), Some(false));
+    }
+
+    /// 探不到状态时返回 None，而不是 false。
+    ///
+    /// 方向不能错：误判「活着」只是走回原来的退出逻辑（更新可能失败，
+    /// 但至少没把人卡住）；误判「死了」会让一个本来能装成的更新被拦下，
+    /// 还把用户支去安全软件里翻一遍。
+    #[test]
+    fn installer_unknown_when_try_wait_fails() {
+        let err = std::io::Error::from(std::io::ErrorKind::Other);
+        assert_eq!(installer_exit_state(Err(err)), None);
+    }
+
     /// 安装包不存在时要报可读的错，而不是 panic 或静默成功。
     #[test]
-    fn install_missing_installer_reports_error() {
-        let p = PendingUpdate {
+    fn install_missing_installer_reports_error() {        let p = PendingUpdate {
             version: "0.1.9".into(),
             installer: std::env::temp_dir()
                 .join("nb_no_such_installer_xyz.exe")

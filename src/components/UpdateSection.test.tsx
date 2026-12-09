@@ -21,6 +21,7 @@ const api = vi.hoisted(() => ({
   pendingUpdate: vi.fn(),
   downloadUpdate: vi.fn(),
   installUpdate: vi.fn(),
+  installerAlive: vi.fn(),
   discardUpdate: vi.fn(),
   quitForUpdate: vi.fn(),
 }))
@@ -87,6 +88,9 @@ beforeEach(() => {
   api.pendingUpdate.mockReset().mockResolvedValue(null)
   api.downloadUpdate.mockReset()
   api.installUpdate.mockReset().mockResolvedValue(undefined)
+  // 默认「安装器还活着」。绝大多数用例走的是正常更新路径，
+  // 探到 false 会中止退出，不设默认值会让它们全部失败。
+  api.installerAlive.mockReset().mockResolvedValue(true)
   api.discardUpdate.mockReset().mockResolvedValue(undefined)
   api.quitForUpdate.mockReset().mockResolvedValue(undefined)
   // mockReset 会连实现一起清掉，必须重新给返回值。
@@ -381,6 +385,78 @@ describe('UpdateSection 待安装', () => {
     expect(api.quitForUpdate).not.toHaveBeenCalled()
     // 还能重试
     expect(screen.getByText('立即更新')).toBeTruthy()
+  })
+
+  /* ---------- 被安全软件拦下 ----------
+   *
+   * 背景：360 这类安全软件会把「未签名的安装包去替换程序自身 exe」判为可疑，
+   * 表现是安装器刚被拉起就被终止。
+   *
+   * 原来的处理是照常 exit(0) —— 用户看到「点了更新，程序凭空消失」，
+   * 硬盘上什么都没变，也没法重试，因为窗口已经没了。这几条守的是
+   * 新行为：探到安装器已死就留在原地，并说清原因。
+   */
+  it('安装器刚启动就退出时，不退出应用，停留在可重试状态', async () => {
+    api.pendingUpdate.mockResolvedValue(pending())
+    // 探到安装器已经死了 = 多半被安全软件拦了
+    api.installerAlive.mockResolvedValue(false)
+    renderSection()
+    await waitFor(() => expect(screen.getByText('立即更新')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('立即更新'))
+
+    await waitFor(() => expect(screen.getByText('安装没能开始')).toBeTruthy(), {
+      timeout: QUIT_DELAY_MS + 1500,
+    })
+    // 最关键的一条：进程必须还在。退出就等于把用户扔在空桌面上。
+    expect(api.quitForUpdate).not.toHaveBeenCalled()
+    // 说清原因，并给出可操作的去处
+    expect(screen.getByText(/把「未签名的安装包替换程序文件」当成可疑行为/)).toBeTruthy()
+    expect(screen.getByText('重试安装')).toBeTruthy()
+  })
+
+  it('被拦后点「重试安装」会重新拉起安装器', async () => {
+    api.pendingUpdate.mockResolvedValue(pending())
+    api.installerAlive.mockResolvedValue(false)
+    renderSection()
+    await waitFor(() => expect(screen.getByText('立即更新')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('立即更新'))
+    await waitFor(() => expect(screen.getByText('重试安装')).toBeTruthy(), {
+      timeout: QUIT_DELAY_MS + 1500,
+    })
+    expect(api.installUpdate).toHaveBeenCalledTimes(1)
+
+    // 用户在安全软件里放行后回来重试
+    fireEvent.click(screen.getByText('重试安装'))
+    await waitFor(() => expect(api.installUpdate).toHaveBeenCalledTimes(2))
+  })
+
+  it('探不到安装器状态时按原逻辑退出（不因为探测失败就卡住）', async () => {
+    api.pendingUpdate.mockResolvedValue(pending())
+    // null = 没启动过或句柄失效，无从判断 → 不能因此阻止退出
+    api.installerAlive.mockResolvedValue(null)
+    renderSection()
+    await waitFor(() => expect(screen.getByText('立即更新')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('立即更新'))
+
+    await waitFor(() => expect(api.quitForUpdate).toHaveBeenCalled(), {
+      timeout: QUIT_DELAY_MS + 1500,
+    })
+  })
+
+  it('探测本身抛错也不阻止退出', async () => {
+    api.pendingUpdate.mockResolvedValue(pending())
+    api.installerAlive.mockRejectedValue(new Error('IPC 断了'))
+    renderSection()
+    await waitFor(() => expect(screen.getByText('立即更新')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('立即更新'))
+
+    await waitFor(() => expect(api.quitForUpdate).toHaveBeenCalled(), {
+      timeout: QUIT_DELAY_MS + 1500,
+    })
   })
 
   it('「删除安装包」会真的清掉缓存并退回可下载态', async () => {

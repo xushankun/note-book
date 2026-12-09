@@ -46,10 +46,29 @@ interface Props {
   flushPending: () => Promise<void>
 }
 
-type Phase = 'idle' | 'checking' | 'upToDate' | 'available' | 'downloading' | 'ready' | 'installing'
+type Phase =
+  | 'idle'
+  | 'checking'
+  | 'upToDate'
+  | 'available'
+  | 'downloading'
+  | 'ready'
+  | 'installing'
+  /** 安装器刚启动就退了（通常是被安全软件拦下）。与 error 分开：
+   *  error 是「我们拒绝了这次更新」，blocked 是「外部把安装打断了」，
+   *  后者要引导用户去放行，前者只要看错误原因。 */
+  | 'blocked'
 
-/** 启动安装器后、退出进程前的等待时间。导出是为了让测试对齐，不用猜。 */
-export const QUIT_DELAY_MS = 260
+/** 启动安装器后、退出进程前的等待时间。导出是为了让测试对齐，不用猜。
+ *
+ *  为什么是 1200ms 而不是更短：这段时间里用户看到的是「正在安装」这句话，
+ *  而他真正会碰到的问题是**安全软件弹窗**——360、火绒这类弹窗通常要
+ *  1~2 秒才浮出来。原来 260ms 就退出，结果是应用先消失、弹窗后到，
+ *  用户看到的是「点了更新，程序没了，然后 360 问我允不允许」，无从对应。
+ *
+ *  留到 1.2s：提示读得完、拦截也能在这段时间里被 `installerAlive` 探到。
+ *  代价只是更新慢 1 秒，而更新本来就只在这一刻发生。 */
+export const QUIT_DELAY_MS = 1200
 
 function mb(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`
@@ -228,11 +247,33 @@ export function UpdateSection({ store, currentVersion, flushPending }: Props) {
       // 这里只是让本进程让出 exe 的占用。
       //
       // 延迟值单独导出：测试要断言「先渲染提示、后退出」这个顺序，
-      // 硬编码在组件里会让测试只能靠猜。260ms 够 React 提交一次渲染，
-      // 又不至于让用户觉得点了没反应。
+      // 硬编码在组件里会让测试只能靠猜。
       window.setTimeout(() => {
-        // 退出前先落盘。安装器已经在跑，这里失败也照退（原因见 Props 注释）。
         void (async () => {
+          // 退出前先探一次安装器还活着没。
+          //
+          // 安全软件拦截的典型表现是安装器刚被拉起就被终止。这时如果
+          // 照常 exit(0)，用户看到「程序凭空消失」而硬盘上什么都没变，
+          // 既不知道发生了什么，也没法重试 —— 因为窗口已经没了。
+          // 探到它已经死了就留在原地，把选择权交回用户手里。
+          let installerOk: boolean | null = null
+          try {
+            installerOk = await api.installerAlive()
+          } catch {
+            /* 探不到就是无从判断，按原逻辑退出 */
+          }
+
+          if (installerOk === false) {
+            if (!alive.current) return
+            setPhase('blocked')
+            actions.toast(
+              '更新没能启动',
+              '安装程序刚启动就退出了，通常是安全软件拦截。放行后再点一次「立即更新」',
+            )
+            return
+          }
+
+          // 退出前先落盘。安装器已经在跑，这里失败也照退（原因见 Props 注释）。
           try {
             await flushPending()
           } catch {
@@ -374,6 +415,29 @@ export function UpdateSection({ store, currentVersion, flushPending }: Props) {
           <div className="upd-title">正在安装…</div>
           <div className="upd-sub">
             应用会自动关闭完成安装，然后自己重新启动，稍等一下就好。
+          </div>
+        </div>
+      )}
+
+      {/* ---- 安装被外部打断（多半是安全软件） ---- */}
+      {phase === 'blocked' && pending && (
+        <div className="upd-panel upd-err">
+          <div className="upd-title">安装没能开始</div>
+          <div className="upd-sub">
+            安装程序刚启动就退出了。最常见的原因是安全软件（360、火绒等）
+            把「未签名的安装包替换程序文件」当成可疑行为拦了下来。
+          </div>
+          <div className="upd-hint">
+            处理办法：在安全软件的弹窗里选择「允许」，或先把本程序加入信任区；
+            然后回到这里再点一次「立即更新」。便笺数据不受影响，安装包仍在本地。
+          </div>
+          <div className="upd-actions">
+            <button className="btn" onClick={() => void doInstall()}>
+              重试安装
+            </button>
+            <button className="btn ghost" onClick={() => setPhase('ready')}>
+              稍后再说
+            </button>
           </div>
         </div>
       )}

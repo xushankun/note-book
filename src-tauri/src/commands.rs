@@ -576,16 +576,46 @@ pub async fn download_update(
 }
 
 /// 启动安装器。成功返回后前端应立刻关闭窗口/退出应用。
+///
+/// 句柄存进 `AppState.installer_child` 而不是丢弃：前端在真正退出前还要
+/// 探一次「它是不是已经被安全软件干掉了」，见下面的 `installer_alive`。
 #[tauri::command]
 pub async fn install_update(state: State<'_, AppState>) -> Result<(), String> {
     let dir = data_dir_of(&state)?;
     let pending = update::load_pending(&dir)
         .ok_or_else(|| "没有已下载的更新。请先下载".to_string())?;
 
-    tauri::async_runtime::spawn_blocking(move || update::install(&pending))
+    let child = tauri::async_runtime::spawn_blocking(move || update::install(&pending))
         .await
         .map_err(|e| format!("安装任务失败：{e}"))?
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    if let Ok(mut slot) = state.installer_child.lock() {
+        *slot = Some(child);
+    }
+    Ok(())
+}
+
+/// 安装器进程是否还活着。
+///
+/// 用途：安全软件（360、火绒等）拦截更新时的典型表现是安装器**刚被拉起
+/// 就被终止**。若应用此时照常 `exit(0)`，用户看到的是「点了更新，程序
+/// 忽然消失」，而硬盘上什么都没变 —— 只能去猜发生了什么。留在这里探一次，
+/// 就能如实告诉他「更新被拦下了」并继续留在应用里。
+///
+/// 三种返回值：
+/// - `Some(true)`  还在跑 → 正常，可以退出让位
+/// - `Some(false)` 已经退了 → 大概率被拦或安装失败，**不要退出**
+/// - `None`        没启动过 / 句柄不可用 → 无从判断，按原逻辑退出
+///
+/// 注意：这里只判「进程存在」，不判退出码。安装器被拦时可能是被杀
+/// （退出码非 0），也可能是自己 abort（模板里 `Abort` 走的就是这条），
+/// 两者对用户的含义一样：没装上。
+#[tauri::command]
+pub fn installer_alive(state: State<'_, AppState>) -> Option<bool> {
+    let mut slot = state.installer_child.lock().ok()?;
+    let child = slot.as_mut()?;
+    update::installer_exit_state(child.try_wait())
 }
 
 /// 丢弃已下载的更新（用户主动清理）。

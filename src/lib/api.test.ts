@@ -95,6 +95,7 @@ const cases: Case[] = [
     params: { version: '0.2.0', url: 'https://x/a.exe', size: 1024, sha256: 'ab', notes: '修复' },
   },
   { name: 'installUpdate', args: [], cmd: 'install_update', params: null },
+  { name: 'installerAlive', args: [], cmd: 'installer_alive', params: null },
   { name: 'exitApp', args: [], cmd: 'exit_app', params: null },
   { name: 'discardUpdate', args: [], cmd: 'discard_update', params: null },
   { name: 'quitForUpdate', args: [], cmd: 'quit_for_update', params: null },
