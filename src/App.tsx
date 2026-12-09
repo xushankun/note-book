@@ -356,7 +356,14 @@ export default function App() {
        *   1. 正文里按 ↑↓ 是移动光标 —— 绝不能接管，否则打字时跳条。
        *   2. 搜索框里按 ↓ 应当进入列表 —— 这正是键盘流的入口，
        *      所以 INPUT 只在搜索框里放行。
-       *   3. 弹层开着时（确认框/右键菜单/抽屉/浮层）方向键属于那一层。
+       *   3. 模态弹层开着时（确认框/右键菜单/设置/回收站/历史版本/浮层）
+       *      方向键属于那一层。
+       *
+       * 待办抽屉刻意**不**列进去：它停在右侧（宽 min(400px, 92vw)），
+       * 正文和列表左半边仍然看得见、点得到，性质是侧栏而不是模态层。
+       * 之前照着其他抽屉的写法把它一起挡了，结果一旦打开待办抽屉，
+       * 搜索框按 ↓、回车进正文、方向键换条全部失效 —— 而这个抽屉
+       * 恰恰是「一边看待办一边改正文」时开着的，等于在最需要的场景里失灵。
        */
       if (
         !mod &&
@@ -371,7 +378,8 @@ export default function App() {
         if (ae?.isContentEditable) return
         if (tag === 'TEXTAREA') return
         if (tag === 'INPUT' && !inSearch) return
-        if (capture || confirmDel || ctx || settingsOpen || trashOpen || historyOpen || todosOpen) return
+        // 注意这里没有 todosOpen：待办抽屉是侧栏不是模态层，见上面的说明
+        if (capture || confirmDel || ctx || settingsOpen || trashOpen || historyOpen) return
 
         const items = Array.from(document.querySelectorAll<HTMLElement>('.list .item'))
 
@@ -424,7 +432,14 @@ export default function App() {
         const tag = ae?.tagName
         // 输入类元素里一律不接管
         if (tag === 'TEXTAREA' || tag === 'INPUT' || ae?.isContentEditable) return
-        // 弹层开着时不接管
+        // 弹层开着时不接管。
+        //
+        // todosOpen 在这里**要挡**，和上面方向键的处理刻意不同：
+        // Delete 是删除整条便笺，代价不可逆（虽然有撤销条兜底）。
+        // 待办抽屉开着时按 Delete 的意图最多是删一个待办项，绝不会是想删整条
+        // 便笺；退一步说，就算用户真想删，按了没反应也只是多按一次，
+        // 而误删一条正在写的便笺是实打实的损失。两个方向的代价不对称，
+        // 所以宁可少接管。
         if (capture || confirmDel || ctx || settingsOpen || trashOpen || historyOpen || todosOpen) return
         if (!currentId) return
 

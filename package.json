@@ -13,6 +13,7 @@
     "icons": "node scripts/generate-icons.mjs",
     "verify:bundle": "node scripts/verify-bundle.mjs",
     "e2e:dev": "node scripts/e2e-dev.mjs",
+    "e2e:clean": "node scripts/e2e-clean.mjs",
     "check": "npm run typecheck && npm run test:coverage",
     "regress:fast": "npm run check",
     "regress": "node scripts/regress.mjs",

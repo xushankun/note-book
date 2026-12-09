@@ -14,7 +14,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import http from 'node:http'
 import { fileURLToPath } from 'node:url'
-import { resetTestDataDir, childEnv, TEST_DATA_DIR } from './lib/testenv.mjs'
+import { resetTestDataDir, childEnv, TEST_DATA_DIR, prepareTestApp, killTestApp } from './lib/testenv.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
@@ -112,9 +112,9 @@ const DBQ = null
 const UNZIP = path.join(ROOT, 'scripts', 'unzip.mjs')
 
 async function main() {
-  try {
-    execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
-  } catch {}
+  // 只清理上一轮残留的测试实例。用户装着的正式版可以同时在跑
+  // （e2e 构建换过 identifier，单实例机制不冲突），这里不碰它。
+  prepareTestApp()
   await sleep(1200)
   resetTestDataDir()
   for (const f of fs.readdirSync(TMP)) fs.rmSync(path.join(TMP, f), { recursive: true, force: true })
@@ -281,9 +281,7 @@ async function main() {
 }
 
 function finish() {
-  try {
-    execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
-  } catch {}
+  killTestApp()
   console.log('\n===== 汇总 =====')
   const passed = results.filter((r) => r.ok).length
   console.log(`${passed}/${results.length} 通过`)

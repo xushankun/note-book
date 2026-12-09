@@ -15,7 +15,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import net from 'node:net'
 import { fileURLToPath } from 'node:url'
-import { resetTestDataDir, childEnv, ROOT } from './lib/testenv.mjs'
+import { resetTestDataDir, childEnv, ROOT, prepareTestApp, killTestApp } from './lib/testenv.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
@@ -123,6 +123,10 @@ function check(name, ok, detail = '') {
 }
 
 const main = async () => {
+  // 只清理上一轮残留的测试实例。用户装着的正式版可以同时在跑
+  // （e2e 构建换过 identifier，单实例机制不冲突），这里不碰它。
+  prepareTestApp()
+  await sleep(600)
   resetTestDataDir()
 
   const child = spawn(EXE, [], { env: childEnv(), stdio: 'ignore' })
@@ -130,6 +134,7 @@ const main = async () => {
   if (!page) {
     console.error('连不上前端页面')
     child.kill()
+    killTestApp()
     process.exit(1)
   }
   console.log('页面:', page.title, '|', page.url)
@@ -383,11 +388,14 @@ const main = async () => {
   for (const b of bad) console.log(`  失败: ${b.name} ${b.detail}`)
 
   child.kill()
+  killTestApp()
   await sleep(400)
   process.exit(bad.length === 0 ? 0 : 2)
 }
 
 main().catch((e) => {
   console.error(e)
+  // 异常路径也要收尾，否则残留的测试实例会让下一次运行被单实例机制挡住
+  killTestApp()
   process.exit(1)
 })

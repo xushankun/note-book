@@ -8,12 +8,12 @@
  * 不会碰到 %LOCALAPPDATA%\NotesBook 里的真实便笺。
  */
 
-import { spawn, execSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import http from 'node:http'
 import { fileURLToPath } from 'node:url'
-import { resetTestDataDir, childEnv } from './lib/testenv.mjs'
+import { resetTestDataDir, childEnv, prepareTestApp, killTestApp } from './lib/testenv.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
@@ -202,9 +202,9 @@ async function main() {
   const attach = process.argv.includes('--attach')
 
   if (!attach) {
-    try {
-      execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
-    } catch {}
+    // 只清理上一轮残留的**测试实例**（路径匹配才杀）。用户装着的正式版
+    // 可以同时在跑：e2e 构建换过 identifier，单实例机制不会互相干扰。
+    prepareTestApp()
     await sleep(1200)
     // 只清测试自己的目录，真实便笺不受影响 —— 见 .shots/lib/testenv.mjs
     resetTestDataDir()
@@ -264,21 +264,45 @@ async function main() {
 
   await cdp.shot('01-首屏')
 
-  /* ---------- 2. 待办条 ---------- */
+  /* ---------- 2. 待办 ---------- */
   await cdp.clickExpr(`(() => {
     const b=[...document.querySelectorAll('.list > button')].find(x=>(x.textContent||'').includes('PPT'));
     if(!b) return false; b.click(); return true;
   })()`)
   await sleep(900)
 
-  const todoRows = await cdp.eval("document.querySelectorAll('.todo-row').length")
-  log(todoRows === 3, '待办底部条解析出 3 项', `实际 ${todoRows}`)
+  // 待办从底部条改成了右侧抽屉（v0.3.2）：底部条是 flex:0 0 auto，
+  // 十条待办直接吃掉十行高度，正文被压到两三行 —— 越需要待办越没法写正文。
+  // 所以这里先点工具条上的待办按钮把抽屉打开，再看条目。
+  await cdp.eval(`(() => {
+    const b=[...document.querySelectorAll('.ed-tools .icon-btn')].find(x=>(x.title||'').startsWith('待办'));
+    if(b) b.click();
+    return !!b;
+  })()`)
+  await sleep(700)
 
-  const doneBefore = await cdp.eval("document.querySelectorAll('.todo-box.done').length")
-  await cdp.eval("document.querySelectorAll('.todo-box')[0]?.click()")
+  const todoRows = await cdp.eval("document.querySelectorAll('.todo-item').length")
+  log(todoRows === 3, '待办抽屉解析出 3 项', `实际 ${todoRows}`)
+
+  // 勾选后的状态变化读 .todo-item.done（外层容器）。勾选框仍是 .todo-box，
+  // 但它在抽屉里、和底部条时代同名 —— 断言挂在容器上更能反映「状态变了」。
+  const doneBefore = await cdp.eval("document.querySelectorAll('.todo-item.done').length")
+  await cdp.eval(`(() => {
+    const b=[...document.querySelectorAll('.todo-box')].find(x=>!x.classList.contains('done'));
+    if(b) b.click();
+    return !!b;
+  })()`)
   await sleep(1200)
-  const doneAfter = await cdp.eval("document.querySelectorAll('.todo-box.done').length")
-  log(doneBefore !== doneAfter, '勾选待办改变状态', `${doneBefore} -> ${doneAfter}`)
+  const doneAfter = await cdp.eval("document.querySelectorAll('.todo-item.done').length")
+  log(doneAfter === doneBefore + 1, '勾选待办改变状态', `${doneBefore} -> ${doneAfter}`)
+
+  // 抽屉是侧栏，不遮挡正文，关掉继续后面的编辑流程
+  await cdp.eval(`(() => {
+    const b=document.querySelector('.drawer-head button, .drawer .icon-btn');
+    if(b) b.click();
+    return !!b;
+  })()`)
+  await sleep(400)
   await cdp.shot('02-待办便笺')
 
   /* ---------- 3. 自动保存 ---------- */
@@ -466,7 +490,12 @@ async function main() {
   log(/rgb\(/.test(dotColor || ''), '设置颜色标签后列表出现色点', dotColor)
 
   /* ---------- 9. 置顶 ---------- */
-  await cdp.eval("document.querySelectorAll('.ed-tools .icon-btn')[0]?.click()")
+  // 同样按 title 找，不用序号 —— 序号会随工具条增删按钮漂移
+  await cdp.eval(`(() => {
+    const b=[...document.querySelectorAll('.ed-tools .icon-btn')].find(x=>/置顶/.test(x.title||''));
+    if(b) b.click();
+    return !!b;
+  })()`)
   await sleep(1100)
   const pinnedFirst = await cdp.eval(`(()=>{
     const f=document.querySelector('.list > button');
@@ -476,7 +505,18 @@ async function main() {
 
   /* ---------- 10. 删除 + 撤销 ---------- */
   const cnt0 = await cdp.eval("document.querySelectorAll('.list > button').length")
-  await cdp.eval("document.querySelectorAll('.ed-tools .icon-btn')[3]?.click()")
+  // 按 title 找删除按钮，不用序号。原来写的是 `icon-btn[3]`，
+  // 而 v0.3.2 在工具条里插入了「待办」按钮，序号整体后移一位 ——
+  // 那次改动之后这里实际点到了「历史版本」，测试报的是「删除弹二次确认 失败」，
+  // 看起来像删除功能坏了，其实是断言自己指错了目标。
+  // 按 title 定位对「工具条加按钮」这类改动免疫。
+  const deleteClicked = await cdp.eval(`(() => {
+    const b=[...document.querySelectorAll('.ed-tools .icon-btn')].find(x=>(x.title||'').startsWith('删除'));
+    if(!b) return false;
+    b.click();
+    return true;
+  })()`)
+  log(deleteClicked, '找到删除按钮')
   await sleep(800)
   const hasConfirm = await cdp.eval("!!document.querySelector('.confirm')")
   log(hasConfirm, '删除弹二次确认')
@@ -535,7 +575,23 @@ async function main() {
 
     const vers = await ipc(cdp, 'list_versions', { id: target.id })
     const vlist = Array.isArray(vers?.v) ? vers.v : []
-    log(vlist.length >= 2, '改三次后历史里至少有 2 版', `${vlist.length} 版`)
+    // 三次保存都落在 3 分钟窗口内，按设计**合并**，不会各留一版。
+    // 原来断言「至少 2 版」，那是窗口合并之前的行为 —— 那时每存一次留一版，
+    // 打一分钟能留几十版、翻五页全是同一句子的中间态。
+    // 见 db.rs 的 VERSION_MIN_GAP_MS 与 push_version。
+    //
+    // 只断言「没有各留一版」（<= 2）而不是「恰好 1 版」：这条便笺在前面
+    // 的编辑步骤里可能已经留下过窗口外的旧版，硬写 1 会因为无关的
+    // 上下文变化而假失败。
+    log(vlist.length <= 2, '窗口内连续保存被合并', `${vlist.length} 版（三次保存，不是三版）`)
+    // 合并时用最新内容覆盖同一行，所以留的是「这段时间最后的样子」——
+    // save() 推的是旧内容，v3 落盘时推的是 v2，故最后一版应是 B 版。
+    const mergedContent = vlist[0]?.content || ''
+    log(
+      mergedContent.includes('B 版'),
+      '合并后保留的是窗口内最后的样子',
+      JSON.stringify(mergedContent.slice(0, 40)),
+    )
 
     // 历史里必须能找到 B 版，且不能是当前版
     const hasB = vlist.some((v) => (v.content || '').includes(v2))
@@ -976,11 +1032,7 @@ async function main() {
 function finish(code, opts = {}) {
   // attach 模式不要杀进程 —— 那个实例是别人（dev 编排脚本）启动的，
   // 由它自己回收。这里杀了会让编排脚本以为应用崩溃。
-  if (!opts.attach) {
-    try {
-      execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
-    } catch {}
-  }
+  if (!opts.attach) killTestApp()
   console.log('\n===== 汇总 =====')
   const passed = results.filter((r) => r.ok).length
   console.log(`${passed}/${results.length} 通过`)

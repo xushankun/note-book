@@ -36,7 +36,7 @@ import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { resetTestDataDir, childEnv, ROOT } from '../.shots/lib/testenv.mjs'
+import { resetTestDataDir, childEnv, ROOT, prepareTestApp, killTestApp } from '../.shots/lib/testenv.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const E2E = path.join(ROOT, '.shots', 'e2e.mjs')
@@ -134,9 +134,9 @@ async function killApp(proc) {
       execSync(`taskkill /F /PID ${proc.pid} /T`, { stdio: 'ignore' })
     } catch {}
   }
-  try {
-    execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
-  } catch {}
+  // 只杀仓库里的测试实例（按可执行文件路径），不按进程名 ——
+  // 按名杀会把用户正在用的正式版一起带走，未保存的正文会丢。
+  killTestApp()
 
   // 等 9222 释放。不等的话下一次启动会撞端口，表现为「连不上 CDP」。
   await until(async () => {
@@ -223,6 +223,12 @@ async function main() {
   log('=== 端到端 ===')
   ensureRcInPath()
 
+  // 0. 清掉上一轮残留的测试实例。必须早于 resetTestDataDir ——
+  //    进程还活着时删数据库会撞文件锁。只按可执行文件路径杀，
+  //    用户装着的正式版不受影响（e2e 构建换过 identifier，不冲突）。
+  const stale = prepareTestApp()
+  if (stale) log(`  清掉 ${stale} 个残留的测试实例`)
+
   // 1. 清隔离数据目录（应用还没起来，删了不会撞文件锁）
   const dataDir = resetTestDataDir()
   log(`  数据目录：${path.relative(ROOT, dataDir)}（真实便笺不受影响）`)
@@ -239,7 +245,7 @@ async function main() {
       if (await portOpen(CDP_PORT, 400)) {
         throw new Error(
           `端口 ${CDP_PORT} 已被占用 —— 可能上一次的应用没退干净。\n` +
-            '先执行：taskkill /F /IM notes-book.exe',
+            '先执行：npm run e2e:clean（只清测试实例）',
         )
       }
       process.stdout.write(`  构建（${decision.why}）… `)
@@ -322,8 +328,6 @@ async function main() {
 
 main().catch(async (e) => {
   console.error('\n编排失败：', e.message)
-  try {
-    execSync('taskkill /F /IM notes-book.exe', { stdio: 'ignore' })
-  } catch {}
+  killTestApp()
   process.exit(1)
 })

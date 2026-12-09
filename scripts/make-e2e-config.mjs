@@ -55,6 +55,21 @@ win.additionalBrowserArgs = baseArgs
 // 正式配置里关着（减小攻击面），这里只为 e2e 临时打开。
 conf.app.withGlobalTauri = true
 
+/* 换一个应用标识，让 e2e 版和用户装着的正式版**互不干扰**。
+ *
+ * 为什么必须换：tauri-plugin-single-instance 是按 identifier 判定的。
+ * 正式版跑着的时候再启动 e2e 版，插件会认为「已经有一个实例」，
+ * e2e 版直接 exit 并把用户的窗口唤到前面 —— 于是测试连不上调试端口，
+ * 报的是「连不上前端页面」，看不出真正原因。
+ *
+ * 换掉之后还有第二个好处：WebView2 的用户数据目录也按 identifier 分，
+ * 测试不会写到正式版的缓存里（localStorage、缓存、进程锁全都隔离）。
+ *
+ * 注意：应用自己的数据目录不依赖 identifier，走的是 LOCALAPPDATA\NotesBook
+ * 加 NOTESBOOK_DATA_DIR 覆盖（见 src-tauri/src/core/db.rs 的 data_dir()），
+ * 所以改标识不会让测试读到真实便笺，也不会让正式版找不到自己的数据。 */
+conf.identifier = 'com.shankun.notesbook.e2e'
+
 fs.mkdirSync(OUT_DIR, { recursive: true })
 fs.writeFileSync(OUT, JSON.stringify(conf, null, 2), 'utf8')
 
@@ -79,8 +94,17 @@ if (!outArgs.has(`--remote-debugging-port=${port}`)) {
   process.exit(1)
 }
 
+/* 自检：identifier 必须真的改了，否则单实例冲突会回来。
+ * 这条检查比看起来重要 —— 冲突时的表现是「连不上调试端口」，
+ * 和构建失败、端口被占、WebView2 崩溃都长得一样，很容易查错方向。 */
+if (conf.identifier === JSON.parse(fs.readFileSync(SRC, 'utf8')).identifier) {
+  console.error('\n生成失败：e2e 配置的 identifier 与正式配置相同，会与已安装的正式版撞单实例')
+  process.exit(1)
+}
+
 console.log(`已生成 e2e 配置：${path.relative(ROOT, OUT)}`)
 console.log(`  调试端口：${port}`)
+console.log(`  应用标识：${conf.identifier}（与正式版隔离）`)
 console.log(`  继承参数：${srcArgs.join(' ') || '（无）'}`)
 console.log(`  窗口：${win.label} ${win.width}x${win.height}`)
 console.log(`  withGlobalTauri：${conf.app.withGlobalTauri}`)

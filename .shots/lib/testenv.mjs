@@ -12,6 +12,7 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
+import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -68,6 +69,92 @@ export function childEnv(extra = {}) {
     ...process.env,
     NOTESBOOK_DATA_DIR: assertSafeDataDir(),
     ...extra,
+  }
+}
+
+/* ---------- 进程隔离：只碰测试实例，绝不碰用户正在用的应用 ---------- */
+
+/** 仓库里构建出来的测试用可执行文件 */
+export const TEST_EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
+
+/**
+ * 列出所有 notes-book 进程，附带可执行文件路径。
+ *
+ * 为什么不能再用 `taskkill /F /IM notes-book.exe`：那是**按进程名**杀，
+ * 会把用户正在使用的正式版（`%LOCALAPPDATA%\便笺\notes-book.exe`）一起杀掉 ——
+ * 如果用户当时正在正文里写东西，未保存的内容就直接丢了。
+ *
+ * 测试脚本是开发者天天跑的东西，不能带这种风险。改成按**可执行文件路径**
+ * 判定：只有路径等于仓库里那个 debug 产物的，才认为是自己的测试实例。
+ */
+export function listAppProcesses() {
+  // [Console]::OutputEncoding 必须显式设成 UTF-8：PowerShell 在中文 Windows 上
+  // 默认按 GBK 输出，而 Node 按 UTF-8 解码，安装路径里的中文（`便笺`）会变成乱码。
+  // 乱码只影响报错文案的可读性，但路径本身也要参与比对，不能出错。
+  const ps =
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ' +
+    'Get-Process -Name notes-book -ErrorAction SilentlyContinue | ' +
+    'ForEach-Object { "$($_.Id)|$($_.Path)" }'
+  let out = ''
+  try {
+    out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      encoding: 'utf8',
+      timeout: 20000,
+    })
+  } catch {
+    return []
+  }
+  return out
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => {
+      const i = l.indexOf('|')
+      return { pid: Number(l.slice(0, i)), exe: l.slice(i + 1) }
+    })
+    .filter((p) => Number.isFinite(p.pid) && p.pid > 0)
+}
+
+/** 两个路径是否指向同一个文件（大小写与 8.3 短名在 Windows 上都会漂） */
+function samePath(a, b) {
+  const norm = (s) => path.resolve(s).replace(/\//g, '\\').toLowerCase()
+  return norm(a) === norm(b)
+}
+
+/**
+ * 启动前清理上一轮残留的**测试实例**。
+ *
+ * 只按可执行文件路径判定（== 仓库里的 debug 产物），绝不按进程名 ——
+ * 按进程名杀（`taskkill /F /IM notes-book.exe`）会把用户正在用的正式版
+ * 一起带走，未保存的正文直接丢。测试脚本是天天跑的东西，不能带这种风险。
+ *
+ * 用户装着的正式版可以同时在跑：e2e 构建换过 identifier
+ * （见 scripts/make-e2e-config.mjs），单实例插件不会互相干扰。
+ * 这里不因正式版存在而拒绝运行，也不去动它。
+ *
+ * 返回被清理的测试实例数量。
+ */
+export function prepareTestApp() {
+  const mine = listAppProcesses().filter((p) => samePath(p.exe || '', TEST_EXE))
+  for (const p of mine) {
+    try {
+      execFileSync('taskkill', ['/F', '/PID', String(p.pid)], { stdio: 'ignore' })
+    } catch {
+      /* 已经自己退了 */
+    }
+  }
+  return mine.length
+}
+
+/** 只清理测试实例，用于脚本收尾。调用前请先 prepareTestApp 过判。 */
+export function killTestApp() {
+  for (const p of listAppProcesses()) {
+    if (!samePath(p.exe || '', TEST_EXE)) continue
+    try {
+      execFileSync('taskkill', ['/F', '/PID', String(p.pid)], { stdio: 'ignore' })
+    } catch {
+      /* 忽略 */
+    }
   }
 }
 

@@ -476,6 +476,83 @@ describe('App 列表键盘导航', () => {
   })
 })
 
+describe('App 待办抽屉与键盘流', () => {
+  /* 这几条守的是 v0.3.2 引入的一个真实缺陷：
+     待办抽屉刚做出来时，照着设置/回收站/历史这几个抽屉的写法，
+     把它也加进了「弹层开着就不接管方向键」的挡板。但待办抽屉是**侧栏**
+     （宽 min(400px, 92vw)，只盖右边），正文和列表左半边仍然可见可点，
+     性质完全不同。结果是：一旦打开待办抽屉，搜索框按 ↓ 没反应、
+     回车不进正文、方向键换不了条 —— 而它恰恰是「一边看待办一边改正文」
+     时开着的，等于在最需要的场景里失灵。
+     端到端测试先发现了它（e2e 报「搜索框按 ↓ 进入列表」失败），
+     但那是集成层、跑得慢，所以在这里补单元级断言。 */
+
+  const withTodos = () =>
+    setStore({
+      current: note('n1', { content: '- [ ] 甲\n- [x] 乙' }),
+      notes: [summary('n1'), summary('n2')],
+    })
+
+  it('待办抽屉打开时，搜索框按 ↓ 仍能进入列表', async () => {
+    withTodos()
+    const { container } = render(<App />)
+
+    // 点工具条上的待办按钮打开抽屉
+    const btn = Array.from(container.querySelectorAll('.ed-tools .icon-btn')).find((b) =>
+      (b.getAttribute('title') || '').startsWith('待办'),
+    )!
+    fireEvent.click(btn)
+    await waitFor(() => expect(document.querySelector('.todo-item')).toBeTruthy())
+
+    const input = screen.getByPlaceholderText('搜索标题和正文')
+    input.focus()
+    fireEvent.keyDown(window, { key: 'ArrowDown' })
+
+    // 焦点必须真的进到列表行上
+    await waitFor(() =>
+      expect(document.activeElement?.classList.contains('item')).toBe(true),
+    )
+  })
+
+  it('待办抽屉打开时，搜索框回车仍把焦点交给正文', async () => {
+    withTodos()
+    const { container } = render(<App />)
+
+    const btn = Array.from(container.querySelectorAll('.ed-tools .icon-btn')).find((b) =>
+      (b.getAttribute('title') || '').startsWith('待办'),
+    )!
+    fireEvent.click(btn)
+    await waitFor(() => expect(document.querySelector('.todo-item')).toBeTruthy())
+
+    const input = screen.getByPlaceholderText('搜索标题和正文')
+    input.focus()
+    fireEvent.keyDown(window, { key: 'Enter' })
+
+    await waitFor(() => expect(document.activeElement?.id).toBe('edBody'))
+  })
+
+  it('待办抽屉打开时，Del 键仍不删整条便笺', async () => {
+    // 这里刻意和上面的方向键**不对称**：方向键要放行，Delete 要挡住。
+    // 理由是两个方向代价不对等 —— 放行方向键最坏是多按一次；
+    // 放行 Delete 会删掉一条正在写的便笺。删一个待办项也不该用 Del。
+    withTodos()
+    const { container } = render(<App />)
+
+    const btn = Array.from(container.querySelectorAll('.ed-tools .icon-btn')).find((b) =>
+      (b.getAttribute('title') || '').startsWith('待办'),
+    )!
+    fireEvent.click(btn)
+    await waitFor(() => expect(document.querySelector('.todo-item')).toBeTruthy())
+
+    // 焦点不在输入框里（比如刚点过抽屉），此时 Del 最容易被误接管
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    fireEvent.keyDown(window, { key: 'Delete' })
+
+    expect(document.body.textContent).not.toContain('删除「')
+    expect(api.deleteNote).not.toHaveBeenCalled()
+  })
+})
+
 describe('App Del 键删除', () => {
   /* Del 键的难点全在"什么情况下不该删"。这些边界一旦漏掉，
      用户删一个字就把整条便笺弄没了 —— 属于数据丢失级事故。 */
