@@ -1,6 +1,6 @@
 /** 右侧编辑区。PRD FR-02/FR-03/FR-07/FR-08：
  *  - 无保存按钮，正文变化即触发自动保存
- *  - 待办底部条与正文双向联动
+ *  - 待办面板与正文双向联动（面板走右侧抽屉，见 TodoDrawer）
  *  - 颜色、置顶、提醒、历史、删除都在顶部工具条
  */
 
@@ -10,11 +10,10 @@ import { COLORS, COLOR_LABEL } from '../types'
 import {
   autoFormatTodo,
   continueTodoOnEnter,
-  insertTodoAfter,
+  makeLineTodo,
   parseTodos,
   relTime,
   stampNow,
-  toggleTodo,
   toggleTodoAtCaret,
   type EditResult,
 } from '../lib/text'
@@ -24,6 +23,7 @@ import {
   IconHistory,
   IconPin,
   IconPinOff,
+  IconTodoList,
   IconTrash,
   ICON,
 } from './icons'
@@ -38,10 +38,15 @@ interface Props {
   onRemind: (anchor: DOMRect) => void
   onHistory: () => void
   onDelete: () => void
+  onToggleTodos: () => void
+  /** 待办抽屉是否展开。用来给按钮上「on」态。 */
+  todosOpen: boolean
   draft: string
   setDraft: (s: string) => void
   /** 当前搜索词。从搜索结果打开便笺时，用它把正文滚到第一处命中。 */
   highlightQuery?: string
+  /** 待办抽屉点某一行后要跳到那里。新对象即新请求。 */
+  jump: { line: number } | null
 }
 
 /** 量出「某段前缀文字」在给定 textarea 里占的高度。
@@ -78,6 +83,36 @@ function measurePrefixHeight(el: HTMLTextAreaElement, prefix: string): number {
   return height
 }
 
+/** 把光标所在行滚进可视区。
+ *
+ *  `setSelectionRange` 只移动光标，**不触发滚动** —— 这是浏览器的既定行为
+ *  （它只保证选区在 DOM 里正确，不保证可见）。于是当内容正好写到可视区
+ *  最下方时，程序化插入的换行会把光标行推到框外，用户得自己滚一下才看得到。
+ *
+ *  为什么不用 `el.scrollTop = el.scrollHeight`：那会无条件跳到最底部。
+ *  光标在文档中间时这么干，等于把用户的视野抢走。只在「光标超出可视范围」
+ *  时才动滚动条，这是最小干预。
+ *
+ *  行高取 `lineHeight` 计算值：纯数字（如 `1.7`）时浏览器按字号换算，
+ *  `getComputedStyle` 在 Chrome/WebView2 上已返回像素值，无需自己乘。
+ */
+function revealCaret(el: HTMLTextAreaElement, content: string, caret: number): void {
+  // 用镜像量出光标之前那一截文字有多高，就是光标的纵向位置
+  const y = measurePrefixHeight(el, content.slice(0, caret))
+
+  const lineHeight = parseFloat(getComputedStyle(el).lineHeight) || 22
+  const top = el.scrollTop
+  const bottom = top + el.clientHeight
+  // 光标行底边留一点余量，否则最后一行刚好压着边框，看不出已经滚到位
+  const caretBottom = y + lineHeight
+
+  if (caretBottom > bottom) {
+    el.scrollTop = caretBottom - el.clientHeight + lineHeight * 0.5
+  } else if (y < top) {
+    el.scrollTop = Math.max(0, y - lineHeight * 0.5)
+  }
+}
+
 export function Editor({
   store,
   autosave,
@@ -86,14 +121,19 @@ export function Editor({
   onRemind,
   onHistory,
   onDelete,
+  onToggleTodos,
+  todosOpen,
   draft,
   setDraft,
   highlightQuery,
+  jump,
 }: Props) {
   const { state, actions } = store
   const note = state.current
   const bodyRef = useRef<HTMLTextAreaElement>(null)
   const remindBtnRef = useRef<HTMLButtonElement>(null)
+  /** 输入法是否正在组字。见 onInput 里的说明。 */
+  const composingRef = useRef(false)
 
   const todos = useMemo(() => parseTodos(draft), [draft])
 
@@ -140,6 +180,30 @@ export function Editor({
     }
   }, [note?.id, highlightQuery])
 
+  // 待办抽屉点了某一条 → 正文滚到那一行并选中它。
+  //
+  // 复用 measurePrefixHeight 算纵向位置，和搜索命中用的是同一套办法：
+  // textarea 没有「滚到第 N 行」的能力，只能量出前 N 行有多高。
+  //
+  // 选中而不只是移动光标：用户从抽屉跳过来，是为了「看到并改这句话」，
+  // 只有光标的话在密集文字里根本找不着。
+  useEffect(() => {
+    if (!jump || !bodyRef.current) return
+    const el = bodyRef.current
+    const lines = el.value.split('\n')
+    const line = jump.line
+    if (line >= lines.length) return
+
+    const start = lines.slice(0, line).reduce((n, l) => n + l.length + 1, 0)
+    const end = start + lines[line]!.length
+    const y = measurePrefixHeight(el, el.value.slice(0, start))
+
+    el.focus()
+    // 留出三分之一屏的上下文，比把目标行顶在框最上面好读
+    el.scrollTop = Math.max(0, y - el.clientHeight / 3)
+    el.setSelectionRange(start, end)
+  }, [jump])
+
   // 正文为空且已有便笺时，退出编辑就视为删除（PRD：空内容不保留）
   useEffect(() => {
     const el = bodyRef.current
@@ -151,18 +215,44 @@ export function Editor({
     return () => el.removeEventListener('blur', onBlur)
   }, [autosave])
 
+  // 输入法组字状态。用原生事件而不是 React 的 onCompositionStart，
+  // 是因为这里只需要一个布尔量，原生监听少一层合成事件的开销，
+  // 也不会因为重渲染漏掉事件。
+  useEffect(() => {
+    const el = bodyRef.current
+    if (!el) return
+    const onStart = () => {
+      composingRef.current = true
+    }
+    const onEnd = () => {
+      composingRef.current = false
+    }
+    el.addEventListener('compositionstart', onStart)
+    el.addEventListener('compositionend', onEnd)
+    return () => {
+      el.removeEventListener('compositionstart', onStart)
+      el.removeEventListener('compositionend', onEnd)
+    }
+  }, [note?.id])
+
   const onInput = (v: string, caret: number) => {
     setDraft(v)
     autosave.onChange(v)
     actions.patchCurrent({ content: v })
-    maybeAutoFormat(v, caret)
-  }
 
-  const checkTodo = (line: number, done: boolean) => {
-    const next = toggleTodo(draft, line, done)
-    setDraft(next)
-    autosave.onChange(next)
-    actions.patchCurrent({ content: next })
+    // 中文输入法组字期间不做自动格式化。
+    //
+    // 组字时 DOM 的 value 里已经有拼音字母（或候选字预览），而 `caret`
+    // 落在组字串内部。此时若 autoFormatTodo 命中并 applyEdit，就会
+    // setDraft → React 重设 textarea.value → **打断组字**，表现为
+    // 「打了一半突然跳走，得重新选词」。用户反馈的偶发跳光标就是这条。
+    //
+    // 用 composing ref 而不是 e.nativeEvent.isComposing：React 的 onChange
+    // 在部分输入法下拿不到 isComposing=true 的时刻，ref 由 compositionstart
+    // / compositionend 维护，比事件属性可靠。
+    if (composingRef.current) return
+
+    maybeAutoFormat(v, caret)
   }
 
   /** 应用一次编辑结果，并把光标放到指定位置。
@@ -181,6 +271,7 @@ export function Editor({
       const el = bodyRef.current
       if (!el) return
       el.setSelectionRange(r.caret, r.caret)
+      revealCaret(el, r.content, r.caret)
     })
   }
 
@@ -221,11 +312,15 @@ export function Editor({
       }
     }
 
-    // Ctrl+Enter 在下方插入一条新待办
+    // Ctrl+Enter 把光标所在行改造成待办。
+    // 已经是待办行就返回 null —— 这时放行让浏览器处理，不吞掉用户的按键。
     if (mod && e.key === 'Enter') {
-      e.preventDefault()
-      applyEdit(insertTodoAfter(draft, caret))
-      return
+      const r = makeLineTodo(draft, caret)
+      if (r) {
+        e.preventDefault()
+        applyEdit(r)
+        return
+      }
     }
 
     // Enter 在待办行末尾自动续写。不是待办行就放行走默认换行
@@ -270,6 +365,17 @@ export function Editor({
         : `提醒 ${relTime(note.remindAt)}`
     : ''
 
+  const leftCount = todos.length - todos.filter((t) => t.done).length
+  // 标题与徽标必须说同一件事。
+  // 原来标题写「待办 已完成/总数」（1/3），徽标写未完成数（2），
+  // 同一个按钮上出现两个不同的数字，看着像两个功能的计数。
+  // 现在徽标 = 未完成数，标题就把未完成数说全：「还剩 2 项 / 共 3 项」。
+  const todoTitle = todos.length
+    ? leftCount === 0
+      ? `待办全部完成（共 ${todos.length} 项）`
+      : `待办还剩 ${leftCount} 项（共 ${todos.length} 项）`
+    : '待办（Ctrl+Enter 把当前行变待办）'
+
   return (
     <div className="editor">
       <div className="ed-head">
@@ -306,6 +412,21 @@ export function Editor({
           >
             <IconBell />
           </button>
+          {/* 待办入口。没有任何待办时也显示按钮（带计数 0），
+              否则用户不知道这个功能存在 —— 底部条时代它是靠「有内容才出现」的，
+              但那也意味着第一次想用的人找不到入口。 */}
+          <button
+            className={`icon-btn${todosOpen ? ' on' : ''}`}
+            title={todoTitle}
+            onClick={onToggleTodos}
+          >
+            <IconTodoList />
+            {todos.length > 0 && (
+              <span className={`ed-badge${todos.every((t) => t.done) ? ' done' : ''}`}>
+                {todos.filter((t) => !t.done).length || '✓'}
+              </span>
+            )}
+          </button>
           <button className="icon-btn" title="历史版本" onClick={onHistory}>
             <IconHistory />
           </button>
@@ -329,36 +450,6 @@ export function Editor({
           />
         </div>
       </div>
-
-      {todos.length > 0 && (
-        <div className="todo-strip">
-          <div className="todo-inner">
-            <div className="todo-head">
-              <span>
-                待办 {todos.filter((t) => t.done).length}/{todos.length}
-              </span>
-              <span className="bar" />
-            </div>
-            {todos.slice(0, 8).map((t) => (
-              <div className="todo-row" key={t.line}>
-                <button
-                  className={`todo-box${t.done ? ' done' : ''}`}
-                  onClick={() => checkTodo(t.line, !t.done)}
-                  title={t.done ? '标记为未完成' : '标记为完成'}
-                >
-                  <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="#1A1408" strokeWidth="3.4" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M4.5 12.5L9.5 17.5L19.5 6.5" />
-                  </svg>
-                </button>
-                <span className={`todo-text${t.done ? ' done' : ''}`}>{t.text || '（空）'}</span>
-              </div>
-            ))}
-            {todos.length > 8 && (
-              <div className="todo-more">还有 {todos.length - 8} 项，在正文里查看</div>
-            )}
-          </div>
-        </div>
-      )}
 
       <div className="ed-foot">
         <SaveIndicator state={state.saveState} at={state.lastSavedAt} error={state.saveError} />

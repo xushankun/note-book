@@ -21,6 +21,21 @@ use crate::model::{
 /// 2 = 增加 `notes.sort_order`（手动拖动排序）。
 const SCHEMA_VERSION: i64 = 2;
 const MAX_VERSIONS: i64 = 5;
+
+/// 两次版本快照之间的最小间隔。
+///
+/// 为什么要这个：原来每次 `save()` 都往 `versions` 里塞一条，只按条数保留 5 版。
+/// 于是「一边打字一边想」的时候，5 个版本可能只差几个字 —— 每条都是
+/// 上一次敲键盘的中间态，历史面板里看不出任何一次有意义的改动，
+/// 想找回「十分钟前那段完整的话」反而找不着。
+///
+/// 取 3 分钟的依据：自动保存是停手 600ms 落盘，正常连续输入一分钟能存几十次；
+/// 而人写一段话通常以「分钟」为单位停顿。3 分钟把「同一次思考」内的碎片
+/// 合成一版，又不至于让「上午写的」和「刚才改的」中间断档。
+///
+/// 这条只对**普通保存**生效；`restore_version` 另有自己的处理（见其注释），
+/// 用户主动恢复是明确意图，不该被时间窗口吞掉。
+const VERSION_MIN_GAP_MS: i64 = 3 * 60 * 1000;
 pub(crate) const MAX_CONTENT_CHARS: usize = 200_000;
 
 pub struct Db {
@@ -301,8 +316,9 @@ impl Db {
         }
 
         let tx = self.conn.transaction()?;
-        // 落盘前把上一版存为历史版本
-        Self::push_version(&tx, id, &old.content, now)?;
+        // 落盘前把上一版存为历史版本。走时间窗口合并 ——
+        // 自动保存 600ms 一次，不合并的话一屏历史全是几个字的差别。
+        Self::push_version(&tx, id, &old.content, now, true)?;
 
         tx.execute(
             "UPDATE notes SET content = ?1, updated_at = ?2 WHERE id = ?3",
@@ -655,10 +671,55 @@ impl Db {
     /// 界面上完全看不出来）。两处共用这一份，就不会再各写各的。
     ///
     /// 空白内容直接跳过：历史面板里堆一串空白条目没有意义。
-    fn push_version(conn: &Connection, note_id: &str, content: &str, now: i64) -> AppResult<()> {
+    ///
+    /// `respect_gap` 决定是否套用 `VERSION_MIN_GAP_MS` 时间窗口：
+    /// - `save()` 传 true —— 连续敲键盘产生的碎片合并成一版
+    /// - `restore_version()` 传 false —— 恢复是用户的明确动作，每次都要留痕，
+    ///   否则「恢复 A → 恢复 B → 想回 A」就找不到 A 了
+    fn push_version(
+        conn: &Connection,
+        note_id: &str,
+        content: &str,
+        now: i64,
+        respect_gap: bool,
+    ) -> AppResult<()> {
         if content.trim().is_empty() {
             return Ok(());
         }
+
+        // 时间窗口：距上一版太近就不新增，但**把上一版的内容更新掉**。
+        //
+        // 更新而不是跳过，是为了让这一版代表「这段时间里最后的样子」。
+        // 若只是跳过，快照会永远停在窗口开始时的样子，用户找回的是
+        // 一个他从未真正停留过的中间态。
+        //
+        // 定位用 `id` 而不是 `created_at`：`restore_version` 不套窗口，
+        // 同一毫秒内连续恢复会插入两条时间戳相同的版本，按时间戳 UPDATE
+        // 会一次改掉两条。
+        if respect_gap {
+            let last: Option<(i64, i64, String)> = conn
+                .query_row(
+                    "SELECT id, created_at, content FROM versions
+                     WHERE note_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+                    params![note_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok();
+
+            if let Some((last_id, last_at, last_content)) = last {
+                if now - last_at < VERSION_MIN_GAP_MS {
+                    // 内容没变就不动，避免无意义的写盘
+                    if last_content != content {
+                        conn.execute(
+                            "UPDATE versions SET content = ?1 WHERE id = ?2",
+                            params![content, last_id],
+                        )?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
         conn.execute(
             "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
             params![note_id, content, now],
@@ -699,8 +760,9 @@ impl Db {
         let cur = cur.ok_or_else(|| AppError::NotFound(format!("便笺 {note_id}")))?;
 
         let tx = self.conn.transaction()?;
-        // 先把当前内容存成一条版本，恢复才可反悔
-        Self::push_version(&tx, note_id, &cur.content, now)?;
+        // 先把当前内容存成一条版本，恢复才可反悔。
+        // 不套时间窗口：恢复是明确动作，每次都要留痕。
+        Self::push_version(&tx, note_id, &cur.content, now, false)?;
         tx.execute(
             "UPDATE notes SET content = ?1, updated_at = ?2 WHERE id = ?3",
             params![content, now, note_id],
@@ -1195,15 +1257,81 @@ mod tests {
         assert!(db.create("   \n\t ", None, true).is_ok());
     }
 
+    /// 把版本表里所有记录的时间往前挪，模拟「过了一段时间」。
+    ///
+    /// 版本时间戳是 `Utc::now()` 直接取的，测试没法注入时钟；
+    /// 而 `VERSION_MIN_GAP_MS` 是 3 分钟，连续调 `save()` 必然落在
+    /// 同一个窗口里被合并。想测「窗口外会新增」，只能手动把时间改旧。
+    fn age_versions(db: &Db, note_id: &str, delta_ms: i64) {
+        db.conn
+            .execute(
+                "UPDATE versions SET created_at = created_at - ?1 WHERE note_id = ?2",
+                params![delta_ms, note_id],
+            )
+            .unwrap();
+    }
+
+    /// 连续保存（间隔小于 `VERSION_MIN_GAP_MS`）只留一条版本，
+    /// 且那条版本的内容是**最后**的样子。
+    ///
+    /// 这是「一边打字一边想，5 个版本只差几个字」的直接对症：
+    /// 自动保存 600ms 一次，一分钟能存几十条。若每条都留，
+    /// 历史面板里翻五页全是同一个句子的中间态，等于没有历史。
+    ///
+    /// 关键是**更新而不是跳过** —— 跳过的话窗口内那一条会永远
+    /// 停在窗口开始时的样子，用户找回的是他从未停留过的中间态。
     #[test]
-    fn save_keeps_versions() {
+    fn save_merges_within_gap_window() {
         let mut db = tmp_db();
         let n = db.create("v1", None, false).unwrap();
         for i in 2..=7 {
             db.save(&n.id, &format!("v{i}")).unwrap();
         }
         let vs = db.versions(&n.id).unwrap();
-        assert_eq!(vs.len(), MAX_VERSIONS as usize);
+        assert_eq!(vs.len(), 1, "窗口内应合并成一条，实际 {}", vs.len());
+        assert_eq!(vs[0].content, "v6", "合并后的版本应是最后一次保存前的样子");
+    }
+
+    /// 跨越时间窗口后，每次保存各自成版，且上限仍是 5 条。
+    ///
+    /// `save_merges_within_gap_window` 测的是合并，
+    /// 这个测的是「合并之后 5 版上限这条防线还在」——
+    /// 两者是独立的约束，当初各自都单独出过问题，不能只测一个。
+    #[test]
+    fn save_keeps_versions() {
+        let mut db = tmp_db();
+        let n = db.create("v1", None, false).unwrap();
+        for i in 2..=7 {
+            // 每存一版就把已有的版本时间往前推，让下一次 save 落在窗口外
+            db.save(&n.id, &format!("v{i}")).unwrap();
+            age_versions(&db, &n.id, VERSION_MIN_GAP_MS + 1000);
+        }
+        let vs = db.versions(&n.id).unwrap();
+        assert_eq!(
+            vs.len(),
+            MAX_VERSIONS as usize,
+            "版本表应裁到 {MAX_VERSIONS} 条，实际 {}",
+            vs.len()
+        );
+    }
+
+    /// 恢复不受时间窗口约束：每次恢复都要留痕。
+    ///
+    /// 否则「恢复 A → 恢复 B → 想回 A」里 A 会被合并掉，
+    /// 用户点两下就把退路走没了。
+    #[test]
+    fn restore_bypasses_gap_window() {
+        let mut db = tmp_db();
+        let n = db.create("原始", None, false).unwrap();
+        // 先造一条版本，再在同一毫秒量级内反复恢复
+        db.save(&n.id, "改了一版").unwrap();
+        let before = db.versions(&n.id).unwrap().len();
+        db.restore_version(&n.id, "原始").unwrap();
+        let after = db.versions(&n.id).unwrap().len();
+        assert!(
+            after > before,
+            "连续恢复应新增版本，实际 {before} → {after}（被窗口合并了）"
+        );
     }
 
     /// 恢复到历史版本之后，版本表也必须守住 5 版上限。

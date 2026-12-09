@@ -458,6 +458,42 @@ pub fn reveal_data_dir(state: State<'_, AppState>) -> Result<(), String> {
     crate::core::platform::reveal_in_explorer(&p).map_err(|e| e.to_string())
 }
 
+// ---------- 自导入字体 ----------
+
+/// 列出已导入的字体。
+#[tauri::command]
+pub fn list_fonts(state: State<'_, AppState>) -> Result<Vec<crate::core::fonts::FontEntry>, String> {
+    with_db(&state, |db| Ok(crate::core::fonts::list(db.data_dir())))
+}
+
+/// 导入一个字体文件。返回登记后的条目。
+///
+/// 只收路径不收字节：字体动辄十几 MB，让前端先读进来再传过去
+/// 等于在 IPC 上搬两遍，还多一份内存副本。
+#[tauri::command]
+pub fn import_font(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<crate::core::fonts::FontEntry, String> {
+    with_db(&state, |db| {
+        crate::core::fonts::import(db.data_dir(), std::path::Path::new(&path))
+    })
+}
+
+/// 读字体字节。前端拿去 `new FontFace()` 注册。
+///
+/// 返回 `Vec<u8>` 走的是 Tauri 的二进制通道（不是 JSON 数组），
+/// 十几 MB 也能一次过。
+#[tauri::command]
+pub fn read_font(state: State<'_, AppState>, id: String) -> Result<Vec<u8>, String> {
+    with_db(&state, |db| crate::core::fonts::read(db.data_dir(), &id))
+}
+
+#[tauri::command]
+pub fn remove_font(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    with_db(&state, |db| crate::core::fonts::remove(db.data_dir(), &id))
+}
+
 // ---------- 应用信息 ----------
 
 #[tauri::command]

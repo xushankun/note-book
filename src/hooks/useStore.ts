@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef } from 'react'
 import type {
   AppInfo,
   ColorKey,
+  FontEntry,
   FontSize,
   Note,
   NoteSummary,
@@ -11,7 +12,8 @@ import type {
   ThemeMode,
 } from '../types'
 import { api } from '../lib/api'
-import { FONT_STACKS } from '../lib/fonts'
+import { fontStackFor } from '../lib/fonts'
+import { useFontLoader } from '../lib/fontLoader'
 
 export type FilterColor = ColorKey | 'none' | null
 
@@ -22,6 +24,8 @@ export interface State {
   settings: Settings
   info: AppInfo | null
   trash: NoteSummary[]
+  /** 用户自导入的字体（不含内置预设）。首启装载，导入/删除后同步。 */
+  fonts: FontEntry[]
 
   /* 查询与筛选 */
   query: string
@@ -51,6 +55,7 @@ type Action =
   | { type: 'settings'; settings: Settings }
   | { type: 'info'; info: AppInfo }
   | { type: 'trash'; items: NoteSummary[] }
+  | { type: 'fonts'; items: FontEntry[] }
   | { type: 'toast'; title: string; body?: string }
   | { type: 'closeToast' }
   | { type: 'undo'; note: { id: string; title: string } | null }
@@ -73,6 +78,7 @@ export const INITIAL: State = {
   },
   info: null,
   trash: [],
+  fonts: [],
   query: '',
   filterColor: null,
   loading: true,
@@ -119,6 +125,8 @@ export function storeReducer(s: State, a: Action): State {
       return { ...s, info: a.info }
     case 'trash':
       return { ...s, trash: a.items }
+    case 'fonts':
+      return { ...s, fonts: a.items }
     case 'toast':
       return { ...s, toast: { id: ++toastSeq, title: a.title, body: a.body } }
     case 'closeToast':
@@ -133,14 +141,40 @@ export function storeReducer(s: State, a: Action): State {
 export function useStore() {
   const [state, dispatch] = useReducer(storeReducer, INITIAL)
 
+  /* ---------- 自导入字体 ----------
+   *
+   * 这里是「注册字体」的唯一入口：列表从后端拉来，交给加载器注册成
+   * FontFace。返回的 ready 是 Set，它的**引用**变化才代表"有新字体就绪"，
+   * 下面的字体 effect 靠这个引用变化重新应用一次栈。
+   */
+  const fontLoader = useFontLoader(state.fonts)
+  const { ready: fontsReady, register: registerFont, forget: forgetFont } = fontLoader
+
+  /** 拉一次字体列表。首启、导入、删除后都走这里，避免三处各写一份。 */
+  const reloadFonts = useCallback(async () => {
+    try {
+      dispatch({ type: 'fonts', items: await api.listFonts() })
+    } catch {
+      // 字体列表读不到不该阻塞主流程：退化成"只有内置预设"仍可正常记事。
+      // 这里刻意不 toast —— 用户打开应用是为了记事，不是来排查字体目录。
+    }
+  }, [])
+
   /* ---------- 首启 ---------- */
   useEffect(() => {
     let alive = true
     ;(async () => {
       try {
-        const [settings, info] = await Promise.all([api.getSettings(), api.appInfo()])
+        // 字体列表和便笺数据并行拉：字体注册是异步的（要等文件解码），
+        // 串行会让首屏多等一个来回。
+        const [settings, info, fonts] = await Promise.all([
+          api.getSettings(),
+          api.appInfo(),
+          api.listFonts().catch(() => [] as FontEntry[]),
+        ])
         const notes = await api.listNotes('', null, false)
         if (!alive) return
+        dispatch({ type: 'fonts', items: fonts })
         dispatch({ type: 'boot', notes, settings, info })
         // 首屏选中第一条，避免右侧空白
         if (notes.length > 0 && notes[0]) {
@@ -216,14 +250,21 @@ export function useStore() {
    * 而不是变成方框或默认宋体。这比"检测不到就弹提示"更省事：
    * 一个便笺工具不该因为字体没装就打断用户。
    *
+   * 自导入字体走 `custom:<id>`，映射成注册时用的 family 名
+   * （见 lib/fonts.ts 的 fontStackFor）。这里必须用 fontStackFor
+   * 而不是直接查 FONT_STACKS：后者对自定义字体返回 undefined，
+   * 会静默退回系统字体 —— 那正是「导入成功但看起来没变」的成因。
+   *
    * 只在根节点设 --font-ui 和 --font-body，body 与 .ed-body 各自引用，
    * 这样「界面字体」和「正文字体」将来要分开也很容易。
    */
   useEffect(() => {
-    const stack = FONT_STACKS[state.settings.fontFamily] ?? FONT_STACKS['system']!
+    const stack = fontStackFor(state.settings.fontFamily)
     document.documentElement.style.setProperty('--font-ui', stack)
     document.documentElement.style.setProperty('--font-body', stack)
-  }, [state.settings.fontFamily])
+    // ready 进依赖：字体异步加载完的那一刻要重新应用一次，
+    // 否则用户选中的自定义字体永远停在「还没就绪」时的回退栈上。
+  }, [state.settings.fontFamily, fontsReady])
 
   /* ---------- 侧栏宽 ---------- */
   useEffect(() => {
@@ -261,12 +302,35 @@ export function useStore() {
       setSettings: (settings: Settings) => dispatch({ type: 'settings', settings }),
       setInfo: (info: AppInfo) => dispatch({ type: 'info', info }),
       setTrash: (items: NoteSummary[]) => dispatch({ type: 'trash', items }),
+      setFonts: (items: FontEntry[]) => dispatch({ type: 'fonts', items }),
+      /**
+       * 导入字体：后端落盘 → 刷新列表 → **立刻注册**。
+       *
+       * 注册必须在这里做而不是等列表 effect：用户点完「导入」就要看到
+       * 这个字体出现在下拉框里并且能选中生效，等下一轮 effect 才注册
+       * 会让「选中了但没变化」这件事出现一个可感知的窗口。
+       */
+      importFont: async (path: string) => {
+        const entry = await api.importFont(path)
+        await reloadFonts()
+        await registerFont(entry.id, entry.ext)
+        return entry
+      },
+      removeFont: async (id: string) => {
+        await api.removeFont(id)
+        forgetFont(id)
+        await reloadFonts()
+      },
+      /** 首启之外的补拉（比如备份恢复后字体目录被换掉）。 */
+      reloadFonts,
       setFatal: (error: string) => dispatch({ type: 'fatal', error }),
     }),
-    [reload],
+    // registerFont/forgetFont/reloadFonts 都是稳定引用（useCallback 或纯闭包），
+    // 放进来是为了满足 lint 的完整性检查，不会造成额外重渲染。
+    [reload, reloadFonts, registerFont, forgetFont],
   )
 
-  return { state, actions, dispatch }
+  return { state, actions, dispatch, fontsReady }
 }
 
 export type Store = ReturnType<typeof useStore>

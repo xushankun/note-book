@@ -4,8 +4,16 @@ export type RemindState = 'none' | 'pending' | 'fired' | 'missed'
 export type ColorKey = 'yellow' | 'blue' | 'green' | 'pink' | 'orange' | 'purple'
 export type FontSize = 'sm' | 'md' | 'lg'
 export type ThemeMode = 'system' | 'light' | 'dark'
-/** 正文字体。存的是字体族标识而不是完整 CSS 栈，具体栈由前端映射。 */
-export type FontFamily = 'system' | 'yahei' | 'source' | 'kaiti' | 'dengxian'
+/** 正文字体标识。
+ *
+ *  内置预设是固定几个字符串；用户自导入的字体用 `custom:<id>` 前缀，
+ *  `<id>` 对应 `fonts/index.json` 里的条目。这样「预设」和「自导入」
+ *  共用一个字段，settings 结构不用分叉。
+ *
+ *  写成模板字面量类型而不是裸 `string`：让 `'system'` 这类常量仍有
+ *  字面量补全，同时允许任意 `custom:` 开头的值。
+ */
+export type FontFamily = 'system' | 'yahei' | 'source' | 'kaiti' | 'dengxian' | (string & {})
 
 export interface Note {
   id: string
@@ -65,6 +73,17 @@ export interface BackupResult {
   noteCount: number
   sizeBytes: number
   integrityOk: boolean
+}
+
+/** 自导入字体。与 Rust 的 `FontEntry` 一一对应。 */
+export interface FontEntry {
+  id: string
+  /** 展示名，默认取文件名 */
+  name: string
+  /** 小写扩展名，不带点。决定 FontFace 的 format 参数 */
+  ext: string
+  size: number
+  addedAt: number
 }
 
 /** 自动备份现状。与 Rust 的 `BackupStatus` 一一对应。 */

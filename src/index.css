@@ -20,6 +20,14 @@
   --text-3: #9b9da6;
   --accent: #c07300;
   --accent-soft: rgba(192, 115, 0, 0.1);
+  /* 强调色**背景**上的前景色。
+   *
+   * 不是一个能随手写成 #fff 的地方：--accent 是暗橙 #c07300，
+   * 白字压上去只有 3.7:1，勾选图标这种小图形会发糊；
+   * 深色前景 5.7:1 才够。深色主题的 --accent 是浅橘 #e8a33d，
+   * 白字更差（2.2:1），同样是深色前景更好 —— 所以两套主题共用这个值。
+   */
+  --accent-fg: #1a1408;
   --hover: rgba(0, 0, 0, 0.042);
   /* 当前项必须明显重于 hover：双栏布局里它是「右侧正文属于哪条」的唯一线索，
      两者太接近时用户会分不清哪条正在编辑 */
@@ -366,6 +374,10 @@ summary:focus-visible {
   color: var(--text-2);
   transition: background var(--dur-1) var(--ease-std), color var(--dur-1) var(--ease-std);
   flex: 0 0 auto;
+  /* 待办徽标（.ed-badge）要相对按钮定位。
+     没有这一行它就会一直往上找到 .ed-tools 或更外层，
+     结果是徽标跑到工具条右侧而不是图标角上。 */
+  position: relative;
 }
 
 .icon-btn:hover { background: var(--hover); color: var(--text); }
@@ -607,7 +619,22 @@ body.reordering .item { cursor: grabbing; }
   text-align: center;
   color: var(--text-3);
   font-size: 12.5px;
-  line-height: 1.9;
+  /* 行高原是 1.9，单行时显得松散、折成两行时又拉得太开。
+   * 1.6 是 12.5px 字号在窄栏里能保住可读性的下限。 */
+  line-height: 1.6;
+}
+
+/* `.list-empty` 里的图标要跟文字一起居中。
+ *
+ * 根因是全局的 `svg { display: block }`（第 153 行，为了让图标不撑出行高）
+ * 把 svg 变成了块级元素，而 `text-align: center` 只作用于行内内容 ——
+ * 于是文字居中、图标独自靠左，看起来像「图标没对齐」。
+ *
+ * 用 `margin-inline: auto` 把块级元素居中，比改 display 更稳：
+ * 改成 inline-block 会重新引入基线对齐带来的行高偏移，那是当初设 block 的原因。
+ */
+.list-empty > svg {
+  margin-inline: auto;
 }
 
 .side-foot {
@@ -769,29 +796,20 @@ body.reordering .item { cursor: grabbing; }
 
 .ed-body::placeholder { color: var(--text-2); }
 
-.todo-strip {
-  flex: 0 0 auto;
-  border-top: 1px solid var(--border);
-  /* 左右对齐正文的 22px；右侧补 11px 滚动条宽度，
-     待办行和上方正文才是同一条竖线起头 */
-  padding: 9px 22px 11px;
-  background: var(--bg);
-}
-
-.todo-inner { max-width: none; }
-
-.todo-head {
+/* 待办抽屉里的条目。
+ *
+ * 底部条时代这里叫 `.todo-row`，现在结构变了（文字是按钮、可点击跳转），
+ * 旧类名连同 `.todo-strip` / `.todo-inner` / `.todo-head` 一起删掉 ——
+ * 留着不用的选择器，下次改样式时会被误认成「这里还有东西在用」。
+ */
+.todo-item {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--text-3);
-  margin-bottom: 5px;
-  letter-spacing: 0.03em;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 4px;
+  border-bottom: 1px solid var(--border);
 }
-
-.todo-head .bar { flex: 1 1 0; height: 1px; background: var(--border); }
-.todo-row { display: flex; align-items: flex-start; gap: 8px; padding: 3px 0; }
+.todo-item:last-child { border-bottom: none; }
 
 .todo-box {
   flex: 0 0 15px;
@@ -802,6 +820,7 @@ body.reordering .item { cursor: grabbing; }
   border: 1.5px solid var(--border-2);
   display: grid;
   place-items: center;
+  color: var(--accent-fg);
   transition: border-color var(--dur-1) var(--ease-std), background var(--dur-1) var(--ease-std);
 }
 
@@ -810,9 +829,68 @@ body.reordering .item { cursor: grabbing; }
 .todo-box svg { opacity: 0; }
 .todo-box.done svg { opacity: 1; }
 
-.todo-text { font-size: 13.5px; color: var(--text); line-height: 1.6; }
-.todo-text.done { color: var(--text-2); text-decoration: line-through; text-decoration-thickness: 1px; opacity: 0.8; }
-.todo-more { font-size: 11.5px; color: var(--text-3); padding-left: 23px; }
+/* 文字是可点击按钮（跳回正文），所以要显式去掉按钮的默认外观，
+ * 让它看起来就是一行文字，只是 hover 时给个可点的暗示。 */
+.todo-label {
+  flex: 1 1 auto;
+  text-align: left;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text);
+  padding: 0;
+  border-radius: var(--r-1);
+  cursor: pointer;
+}
+.todo-label:hover { color: var(--accent); }
+.todo-item.done .todo-label {
+  color: var(--text-2);
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+  opacity: 0.8;
+}
+
+.todo-empty-hint { margin-top: 8px; font-size: 11.5px; color: var(--text-3); }
+
+/* 抽屉底部进度条 */
+.todo-foot { display: flex; align-items: center; gap: 10px; }
+.todo-bar {
+  flex: 1 1 auto;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+.todo-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width var(--dur-2) var(--ease-out);
+}
+.todo-foot-n { flex: 0 0 auto; font-size: 11.5px; color: var(--text-3); }
+
+/* 工具条上的待办徽标：未完成条数。
+ *
+ * 用绝对定位挂在图标右上角，不做成「图标 + 数字」的并排 ——
+ * 并排会让这个按钮比其他 icon-btn 宽，整排图标的右边缘就参差不齐。
+ */
+.ed-badge {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 13px;
+  text-align: center;
+}
+/* 全部完成时显示 ✓，用 --success 而不是 --accent：
+ * 这时它表达的是「做完了」，不是「有新东西」。 */
+.ed-badge.done { background: var(--success); color: #fff; }
 
 .ed-foot {
   flex: 0 0 auto;
@@ -1175,6 +1253,76 @@ body.reordering .item { cursor: grabbing; }
 
 .sel:hover { border-color: var(--text-3); }
 .sel:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* ---------- 自导入字体列表 ---------- */
+
+/* 列表紧跟在「导入字体」那一行下面，左侧缩进对齐 Row 控件的起始位置，
+ * 让它读起来像是那一行的展开内容，而不是一组新的顶层设置。 */
+.font-list {
+  margin: 2px 0 4px;
+  padding: 0 0 0 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.font-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 7px;
+  border-radius: var(--r-2);
+  min-width: 0;
+}
+
+.font-row:hover { background: var(--hover); }
+
+/* 当前正在用的那一档：左侧一条强调色竖条。
+ * 不用整块背景色 —— 列表里多行都有底色时，哪一行是"选中"反而看不清。 */
+.font-row.on {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.font-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text);
+  padding: 0;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+/* 字体名本身要用被预览的字形渲染，所以这里不能再指定 font-family；
+ * 但要挡住 name 过长把「删除」挤出可见区的情况。 */
+.font-name > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.font-tag {
+  flex: 0 0 auto;
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 3px;
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.font-meta {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
 
 /* 图标 + 文字：图标尺寸跟着字号走。
  *

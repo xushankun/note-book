@@ -8,7 +8,7 @@ import { save as saveDialog, open as openDialog } from '@tauri-apps/plugin-dialo
 import { api } from '../lib/api'
 import { fmtAge, stampName } from '../lib/text'
 import type { BackupStatus, FontFamily, FontSize, ThemeMode } from '../types'
-import { FONT_OPTIONS } from '../lib/fonts'
+import { FONT_OPTIONS, customFamilyName, customFontValue } from '../lib/fonts'
 import type { Store } from '../hooks/useStore'
 import { Drawer, Row, Seg } from './Overlays'
 import { IconDownload, IconFolder, ICON } from './icons'
@@ -33,8 +33,12 @@ interface Props {
 }
 
 export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Props) {
-  const { state, actions } = store
+  const { state, actions, fontsReady } = store
   const { settings, info } = state
+  // 兜底：字体相关字段都是后加的，测试里的假 store 老快照没有它们。
+  // 缺了就退化成「只有内置预设」，不该整页白屏。
+  const fonts = state.fonts ?? []
+  const readyFonts = fontsReady ?? new Set<string>()
   const [busy, setBusy] = useState<string | null>(null)
   /** 自动备份现状。挂载时读一次，备份/恢复后再刷新。 */
   const [bk, setBk] = useState<BackupStatus | null>(null)
@@ -93,6 +97,47 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
       setShortcutDraft(settings.globalShortcut)
     } finally {
       setBusy(null)
+    }
+  }
+
+  /* ---------- 自导入字体 ---------- */
+
+  /** 选文件 → 导入 → 切换过去。
+   *
+   *  导入完直接切到它：用户费劲导一个字体进来，目的就是用它。
+   *  让他再回下拉框里找一次是多余的步骤。
+   */
+  const importFont = async () => {
+    setBusy('font')
+    try {
+      const path = await openDialog({
+        title: '选择字体文件',
+        multiple: false,
+        filters: [{ name: '字体文件', extensions: ['ttf', 'otf', 'woff', 'woff2', 'ttc'] }],
+      })
+      if (!path || typeof path !== 'string') return
+
+      const entry = await actions.importFont(path)
+      await patch({ fontFamily: customFontValue(entry.id) })
+      actions.toast(`已导入「${entry.name}」`, '已切换到这个字体')
+    } catch (e) {
+      actions.toast('字体导入失败', String(e))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const removeFont = async (f: { id: string; name: string }) => {
+    try {
+      await actions.removeFont(f.id)
+      // 删掉的正是当前在用的那一档 → 退回系统默认，
+      // 否则设置里会留一个指向已删除字体的值（界面静默回退，看起来像坏了）
+      if (settings.fontFamily === customFontValue(f.id)) {
+        await patch({ fontFamily: 'system' })
+      }
+      actions.toast(`已删除「${f.name}」`)
+    } catch (e) {
+      actions.toast('删除失败', String(e))
     }
   }
 
@@ -274,22 +319,77 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
           />
         </Row>
         <Row label="字体" desc="同时作用于界面与正文">
-          {/* 用下拉而不是 Seg：5 个选项横排放不下，且字体名长度差异大。
-              选项里带「需自行安装」的标注 —— 那两种没装时会静默回退到
-              系统字体，不提前说一句用户会当成设置失效。 */}
+          {/* 用下拉而不是 Seg：选项横排放不下，且字体名长度差异大。
+              选项里带「需自行安装」的标注 —— 那几种没装时会静默回退到
+              系统字体，不提前说一句用户会当成设置失效。
+              自导入的字体用 optgroup 单独分组：和预设混在一起的话，
+              用户分不清哪个要自己装、哪个是已经能用的。 */}
           <select
             className="sel"
             value={settings.fontFamily}
             onChange={(e) => void patch({ fontFamily: e.target.value as FontFamily })}
           >
-            {FONT_OPTIONS.map((o) => (
-              <option key={o.v} value={o.v}>
-                {o.label}
-                {o.hint ? ` · ${o.hint}` : ''}
-              </option>
-            ))}
+            <optgroup label="内置">
+              {FONT_OPTIONS.map((o) => (
+                <option key={o.v} value={o.v}>
+                  {o.label}
+                  {o.hint ? ` · ${o.hint}` : ''}
+                </option>
+              ))}
+            </optgroup>
+            {fonts.length > 0 && (
+              <optgroup label="已导入">
+                {fonts.map((f) => (
+                  <option key={f.id} value={customFontValue(f.id)}>
+                    {f.name}
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </select>
         </Row>
+
+        {/* 字体文件导入。放在字体行下面单独一行：
+            它是一个"动作"，不是"设置项"，混在同一行会让 Row 的
+            「标签 + 控件」结构变得别扭。 */}
+        <Row label="导入字体" desc="支持 .ttf / .otf / .woff / .woff2，单个不超过 50 MB">
+          <button className="btn ghost" disabled={busy === 'font'} onClick={() => void importFont()}>
+            {busy === 'font' ? '导入中…' : '选择文件'}
+          </button>
+        </Row>
+
+        {fonts.length > 0 && (
+          <div className="font-list">
+            {fonts.map((f) => {
+              const active = settings.fontFamily === customFontValue(f.id)
+              const ok = readyFonts.has(f.id)
+              return (
+                <div className={`font-row${active ? ' on' : ''}`} key={f.id}>
+                  <button
+                    className="font-name"
+                    onClick={() => void patch({ fontFamily: customFontValue(f.id) })}
+                    title="切换到这个字体"
+                  >
+                    {/* 名字用它自己的字形渲染 —— 选字体时最想知道的就是
+                        「它长什么样」，比另开一个预览面板直接得多。
+                        未就绪时这个内联样式自然落到回退字体上，
+                        看得出来"还没好"。 */}
+                    <span style={{ fontFamily: customFamilyName(f.id) }}>{f.name}</span>
+                    {!ok && <span className="font-tag">未加载</span>}
+                  </button>
+                  <span className="font-meta">{fmtSize(f.size)}</span>
+                  <button
+                    className="a danger"
+                    onClick={() => void removeFont(f)}
+                    title="删除这个字体"
+                  >
+                    删除
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        )}
       </div>
 
       <div className="sec">
@@ -452,4 +552,14 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
       </div>
     </Drawer>
   )
+}
+
+/** 字体体积。字体动不动十几 MB，只写 KB 会得到一个五位数字，不好读。
+ *
+ *  1024 进制（不是 1000）：文件管理器显示的就是这个口径，
+ *  用户对照着看不会觉得"这里比资源管理器小一点"。
+ */
+function fmtSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`
 }

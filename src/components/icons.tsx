@@ -156,6 +156,18 @@ export const IconChevronDown = ({ size = ICON.sm, sw = 2 }: P) => (
   </svg>
 )
 
+/** 待办清单。三行方框 + 横线，和正文里的 `- [ ]` 是同一个隐喻。 */
+export const IconTodoList = ({ size = ICON.md, sw = 1.8 }: P) => (
+  <svg {...base(size)} strokeWidth={sw}>
+    <path d="M4 6.5l1.4 1.4L8 5.4" />
+    <path d="M11 7h9" />
+    <path d="M4 12.5l1.4 1.4L8 11.4" />
+    <path d="M11 13h9" />
+    <path d="M4.6 18h1.6" />
+    <path d="M11 18.6h9" />
+  </svg>
+)
+
 /* 窗口控制：Win11 原生约 10~11px，但描边比 1.3 更实，
  * 否则在深色标题栏上会显得虚。 */
 export const IconMinimize = ({ size = ICON.win, sw = 1.25 }: P) => (

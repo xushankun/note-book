@@ -20,6 +20,7 @@ const api = vi.hoisted(() => ({
   appInfo: vi.fn(),
   listNotes: vi.fn(),
   getNote: vi.fn(),
+  listFonts: vi.fn(),
 }))
 vi.mock('../lib/api', () => ({ api }))
 
@@ -76,6 +77,8 @@ beforeEach(() => {
   api.appInfo.mockReset().mockResolvedValue(info())
   api.listNotes.mockReset().mockResolvedValue([])
   api.getNote.mockReset().mockImplementation((id: string) => Promise.resolve(note(id)))
+  // 默认没有自导入字体。测字体相关的用例自己 set 返回值。
+  api.listFonts.mockReset().mockResolvedValue([])
 
   // matchMedia：默认浅色，允许测试改
   window.matchMedia = ((q: string) => ({

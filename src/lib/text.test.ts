@@ -7,7 +7,7 @@ import {
   fmtAge,
   fmtDateTime,
   fmtTime,
-  insertTodoAfter,
+  makeLineTodo,
   parseTodos,
   relTime,
   stampNow,
@@ -251,43 +251,47 @@ describe('stampName', () => {
   })
 })
 
-describe('insertTodoAfter（Ctrl+Enter）', () => {
-  it('在当前行下方插入一条空待办', () => {
+describe('makeLineTodo（Ctrl+Enter）', () => {
+  it('把光标所在行的文字变成待办正文', () => {
     const c = '第一行'
-    const r = insertTodoAfter(c, c.length)
-    expect(r.content).toBe('第一行\n- [ ] ')
-    expect(r.caret).toBe(r.content.length)
+    const r = makeLineTodo(c, c.length)
+    expect(r?.content).toBe('- [ ] 第一行')
+    // 插了 6 个字符，光标跟着右移，仍停在原文末尾
+    expect(r?.caret).toBe(r!.content.length)
   })
 
-  it('光标在行中间也插到该行行尾之后', () => {
+  it('光标在行中间也不影响正文，光标停在原字符之后', () => {
     const c = 'abcdef'
-    const r = insertTodoAfter(c, 2)
-    expect(r.content).toBe('abcdef\n- [ ] ')
+    const r = makeLineTodo(c, 2)
+    expect(r?.content).toBe('- [ ] abcdef')
+    expect(r?.caret).toBe(8)
   })
 
-  it('当前行是待办时沿用缩进与列表符号', () => {
-    const c = '  * [ ] 已有事项'
-    const r = insertTodoAfter(c, c.length)
-    expect(r.content).toBe('  * [ ] 已有事项\n  * [ ] ')
-    expect(r.caret).toBe(r.content.length)
+  it('保留原有缩进', () => {
+    const c = '  待办一'
+    const r = makeLineTodo(c, c.length)
+    expect(r?.content).toBe('  - [ ] 待办一')
+    expect(r?.caret).toBe(r!.content.length)
   })
 
-  it('无缩进待办沿用 - 号', () => {
-    const c = '- [x] 做完了'
-    const r = insertTodoAfter(c, c.length)
-    expect(r.content).toBe('- [x] 做完了\n- [ ] ')
+  it('空行也能直接变出待办，光标落在前缀之后', () => {
+    const r = makeLineTodo('', 0)
+    expect(r?.content).toBe('- [ ] ')
+    expect(r?.caret).toBe(6)
   })
 
-  it('空正文不产生前导空行', () => {
-    const r = insertTodoAfter('', 0)
-    expect(r.content).toBe('- [ ] ')
-    expect(r.caret).toBe(6)
-  })
-
-  it('多行时只影响光标所在那一行', () => {
+  it('多行时只改光标所在那一行', () => {
     const c = 'a\nb\nc'
-    expect(insertTodoAfter(c, 3).content).toBe('a\nb\n- [ ] \nc')
-    expect(insertTodoAfter(c, 0).content).toBe('a\n- [ ] \nb\nc')
+    // caret=3 落在第二行（'b'）行尾
+    expect(makeLineTodo(c, 3)?.content).toBe('a\n- [ ] b\nc')
+    expect(makeLineTodo(c, 0)?.content).toBe('- [ ] a\nb\nc')
+  })
+
+  it('已经是待办的行返回 null（不重复加前缀）', () => {
+    // null = 「这里不需要我动手」，调用方放行，不吞掉按键
+    expect(makeLineTodo('- [ ] 已有事项', 10)).toBeNull()
+    expect(makeLineTodo('- [x] 做完了', 8)).toBeNull()
+    expect(makeLineTodo('  * [ ] 缩进待办', 12)).toBeNull()
   })
 })
 

@@ -27,6 +27,11 @@ const api = vi.hoisted(() => ({
   appInfo: vi.fn(),
   revealDataDir: vi.fn(),
   checkpointWal: vi.fn(),
+  // 自导入字体
+  listFonts: vi.fn(),
+  importFont: vi.fn(),
+  readFont: vi.fn(),
+  removeFont: vi.fn(),
   // 更新相关：设置页里的 UpdateSection 一挂载就会调 pendingUpdate，
   // 缺了会直接抛 "not a function" 把整个抽屉的测试都带崩。
   pendingUpdate: vi.fn(),
@@ -75,24 +80,47 @@ const info = (over: Partial<AppInfo> = {}): AppInfo => ({
   ...over,
 })
 
-function fakeStore(s: Settings = settings()) {
+interface FontOpts {
+  fonts?: Array<{ id: string; name: string; ext: string; size: number; addedAt: number }>
+  ready?: string[]
+}
+
+function fakeStore(s: Settings = settings(), fontOpts: FontOpts = {}) {
   const toasts: unknown[][] = []
   const setSettings = vi.fn()
   const setInfo = vi.fn()
+  const importFont = api.importFont
+  const removeFontFn = api.removeFont
   const store = {
-    state: { settings: s, info: info() },
+    state: {
+      settings: s,
+      info: info(),
+      fonts: fontOpts.fonts ?? [],
+    },
     actions: {
       setSettings,
       setInfo,
       toast: (...a: unknown[]) => toasts.push(a),
+      importFont: async (path: string) => {
+        const e = await importFont(path)
+        return e
+      },
+      removeFont: async (id: string) => {
+        await removeFontFn(id)
+      },
     },
+    fontsReady: new Set(fontOpts.ready ?? []),
     dispatch: vi.fn(),
   } as unknown as Store
   return { store, toasts, setSettings, setInfo }
 }
 
-function renderSettings(s: Settings = settings(), flushPending: () => Promise<void> = vi.fn().mockResolvedValue(undefined)) {
-  const { store, toasts, setSettings, setInfo } = fakeStore(s)
+function renderSettings(
+  s: Settings = settings(),
+  flushPending: () => Promise<void> = vi.fn().mockResolvedValue(undefined),
+  fontOpts: FontOpts = {},
+) {
+  const { store, toasts, setSettings, setInfo } = fakeStore(s, fontOpts)
   const onClose = vi.fn()
   const onRestored = vi.fn()
   const utils = render(
@@ -132,6 +160,10 @@ beforeEach(() => {
   api.installerAlive.mockReset().mockResolvedValue(true)
   api.discardUpdate.mockReset().mockResolvedValue(undefined)
   api.quitForUpdate.mockReset().mockResolvedValue(undefined)
+  api.listFonts.mockReset().mockResolvedValue([])
+  api.importFont.mockReset()
+  api.readFont.mockReset()
+  api.removeFont.mockReset().mockResolvedValue(undefined)
   dlg.save.mockReset().mockResolvedValue('D:/b.nbbackup')
   dlg.open.mockReset().mockResolvedValue('D:/dir')
   vi.spyOn(window, 'confirm').mockReset()
@@ -652,5 +684,147 @@ describe('SettingsDrawer 关于与更新', () => {
     // fakeStore 里的 info().version 是 0.1.1
     const hits = text.match(/0\.1\.1/g) ?? []
     expect(hits.length).toBe(1)
+  })
+})
+
+/* ---------- 自导入字体 ----------
+ *
+ *  重点是三条：导入后要**立刻切过去**（用户导进来就是为了用）、
+ *  删掉正在用的那个要**退回系统默认**（否则设置里留一个指向已删字体的值，
+ *  界面静默回退、看起来像坏了）、未加载的字体要**标出来**
+ *  （不然用户以为导入失败）。
+ */
+
+const fontEntry = (over: Partial<{ id: string; name: string; ext: string; size: number; addedAt: number }> = {}) => ({
+  id: 'f1',
+  name: '思源黑体',
+  ext: 'otf',
+  size: 12 * 1024 * 1024,
+  addedAt: 1,
+  ...over,
+})
+
+describe('SettingsDrawer 自导入字体', () => {
+  it('没有导入任何字体时不显示字体列表，但导入按钮在', () => {
+    const { container } = renderSettings()
+    expect(container.querySelector('.font-list')).toBeNull()
+    expect(screen.getByText('选择文件')).toBeTruthy()
+  })
+
+  it('已导入的字体出现在下拉分组与列表里', () => {
+    const { container } = renderSettings(settings(), undefined, {
+      fonts: [fontEntry()],
+      ready: ['f1'],
+    })
+    // 下拉里的选项
+    const opt = screen.getByRole('option', { name: '思源黑体' })
+    expect((opt as HTMLOptionElement).value).toBe('custom:f1')
+    // 列表里的行（option 里也有同名文字，所以要限定在 .font-name 内）
+    expect(container.querySelector('.font-name')?.textContent).toContain('思源黑体')
+    // 体积要显示，字体动辄十几 MB，用户需要知道占了多少
+    expect(screen.getByText('12.0 MB')).toBeTruthy()
+  })
+
+  it('未加载成功的字体打上「未加载」标记', () => {
+    renderSettings(settings(), undefined, { fonts: [fontEntry()], ready: [] })
+    expect(screen.getByText('未加载')).toBeTruthy()
+  })
+
+  it('已加载成功的不出现「未加载」', () => {
+    renderSettings(settings(), undefined, { fonts: [fontEntry()], ready: ['f1'] })
+    expect(screen.queryByText('未加载')).toBeNull()
+  })
+
+  it('点字体名切换到该字体', () => {
+    const { container, setSettings } = renderSettings(settings(), undefined, {
+      fonts: [fontEntry()],
+      ready: ['f1'],
+    })
+    // 用 .font-name 定位，避开下拉里同名的 option
+    fireEvent.click(container.querySelector('.font-name')!)
+    // 必须是 custom: 前缀，否则 fontStackFor 会当成未知预设退回系统字体
+    expect(setSettings).toHaveBeenCalled()
+    const merged = setSettings.mock.calls[0]![0] as Settings
+    expect(merged.fontFamily).toBe('custom:f1')
+  })
+
+  it('用户取消选文件时什么都不做', () => {
+    dlg.open.mockResolvedValue(null)
+    renderSettings()
+    fireEvent.click(screen.getByText('选择文件'))
+    return waitFor(() => {
+      expect(api.importFont).not.toHaveBeenCalled()
+    })
+  })
+
+  it('导入成功后立刻切换到新字体（不用再回下拉里找一次）', async () => {
+    dlg.open.mockResolvedValue('D:/dl/思源黑体.otf')
+    api.importFont.mockResolvedValue(fontEntry({ id: 'fNEW', name: '思源黑体' }))
+    const { setSettings, toasts } = renderSettings()
+
+    fireEvent.click(screen.getByText('选择文件'))
+
+    await waitFor(() => expect(api.importFont).toHaveBeenCalledWith('D:/dl/思源黑体.otf'))
+    await waitFor(() => {
+      const merged = setSettings.mock.calls.at(-1)?.[0] as Settings
+      expect(merged.fontFamily).toBe('custom:fNEW')
+    })
+    expect(toasts[0]?.[0]).toContain('已导入')
+  })
+
+  it('导入失败要报错，且不切换字体', async () => {
+    dlg.open.mockResolvedValue('D:/dl/x.exe')
+    api.importFont.mockRejectedValue(new Error('不支持的字体格式'))
+    const { toasts } = renderSettings()
+
+    fireEvent.click(screen.getByText('选择文件'))
+    await waitFor(() => expect(toasts.length).toBeGreaterThan(0))
+    expect(toasts[0]?.[0]).toContain('导入失败')
+  })
+
+  it('删除正在使用的字体时退回系统默认', async () => {
+    const { setSettings } = renderSettings(
+      settings({ fontFamily: 'custom:f1' }),
+      undefined,
+      { fonts: [fontEntry()], ready: ['f1'] },
+    )
+
+    fireEvent.click(screen.getByText('删除'))
+
+    await waitFor(() => expect(api.removeFont).toHaveBeenCalledWith('f1'))
+    await waitFor(() => {
+      const merged = setSettings.mock.calls.at(-1)?.[0] as Settings
+      // 不退回的话，设置里会留一个指向已删字体的值 —— 界面静默回退成系统字体，
+      // 用户看到的是"字体设置坏了"
+      expect(merged.fontFamily).toBe('system')
+    })
+  })
+
+  it('删除不是在用的字体时不动当前字体设置', async () => {
+    const { setSettings } = renderSettings(
+      settings({ fontFamily: 'yahei' }),
+      undefined,
+      { fonts: [fontEntry()], ready: ['f1'] },
+    )
+
+    fireEvent.click(screen.getByText('删除'))
+    await waitFor(() => expect(api.removeFont).toHaveBeenCalled())
+    // 不该有任何 patch 把 fontFamily 改掉
+    const touched = setSettings.mock.calls.some(
+      (c) => (c[0] as Partial<Settings>).fontFamily !== undefined,
+    )
+    expect(touched).toBe(false)
+  })
+
+  it('删除失败要报错', async () => {
+    api.removeFont.mockRejectedValue(new Error('文件被占用'))
+    const { toasts } = renderSettings(settings(), undefined, {
+      fonts: [fontEntry()],
+      ready: ['f1'],
+    })
+
+    fireEvent.click(screen.getByText('删除'))
+    await waitFor(() => expect(toasts.length).toBeGreaterThan(0))
+    expect(toasts[0]?.[0]).toContain('删除失败')
   })
 })

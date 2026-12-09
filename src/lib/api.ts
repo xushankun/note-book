@@ -6,6 +6,7 @@ import type {
   BackupResult,
   BackupStatus,
   ColorKey,
+  FontEntry,
   ImportReport,
   Note,
   NoteSummary,
@@ -120,6 +121,22 @@ export const api = {
   checkpointWal: () => invoke<void>('checkpoint_wal'),
 
   revealDataDir: () => invoke<void>('reveal_data_dir'),
+
+  // ---------- 自导入字体 ----------
+
+  listFonts: () => invoke<FontEntry[]>('list_fonts'),
+
+  importFont: (path: string) => invoke<FontEntry>('import_font', { path }),
+
+  /**
+   * 读字体字节，供 `new FontFace()` 注册。
+   *
+   * Tauri 的二进制通道会把 `Vec<u8>` 还原成 `ArrayBuffer`（不是 number[]），
+   * 所以这里直接标成 ArrayBuffer —— 交给 FontFace 正好不用转换。
+   */
+  readFont: (id: string) => invoke<ArrayBuffer>('read_font', { id }),
+
+  removeFont: (id: string) => invoke<void>('remove_font', { id }),
 
   appInfo: () => invoke<AppInfo>('app_info'),
 

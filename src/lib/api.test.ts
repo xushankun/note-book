@@ -83,6 +83,17 @@ const cases: Case[] = [
   { name: 'appInfo', args: [], cmd: 'app_info', params: null },
   { name: 'frontendReady', args: [], cmd: 'frontend_ready', params: null },
 
+  // ---------- 自导入字体 ----------
+  { name: 'listFonts', args: [], cmd: 'list_fonts', params: null },
+  {
+    name: 'importFont',
+    args: ['D:/dl/思源黑体.otf'],
+    cmd: 'import_font',
+    params: { path: 'D:/dl/思源黑体.otf' },
+  },
+  { name: 'readFont', args: ['f1700000000000'], cmd: 'read_font', params: { id: 'f1700000000000' } },
+  { name: 'removeFont', args: ['f1700000000000'], cmd: 'remove_font', params: { id: 'f1700000000000' } },
+
   // ---------- 应用更新 ----------
   { name: 'checkUpdate', args: [], cmd: 'check_update', params: null },
   { name: 'pendingUpdate', args: [], cmd: 'pending_update', params: null },

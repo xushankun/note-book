@@ -66,22 +66,32 @@ function lineBounds(content: string, caret: number): { start: number; end: numbe
   return { start, end, text: content.slice(start, end) }
 }
 
-/** 在光标处另起一行，插入一条空待办。用于 Ctrl+Enter。
+/** Ctrl+Enter：把光标所在行改造成一条待办。
  *
- *  语义是「在当前行下面加一条」：
- *   - 当前行本来就是待办 → 跟着同样的缩进
- *   - 当前行不是待办 → 也插一条待办（用户按这个键就是要加待办）
+ *  语义是「把这一行变成待办」，不是「在下面加一条」。
+ *  这个区别是用户实测后定的：原来实现在当前行**下面**插一条空待办，
+ *  结果光标跳到了新行，而用户想标记的是眼前这一行内容 —— 还得再删一次。
+ *
+ *  三种情况：
+ *   - 已经是待办行 → 原样返回 null（不重复加前缀，交给调用方放行）
+ *   - 普通行有不含空白的正文 → 行首补 `- [ ] `，原文字成为待办正文
+ *   - 普通行是空的 → 也补前缀，用户接着写就行
+ *
+ *  返回值里 `caret` 会平移到新位置：插了 6 个字符，光标跟着右移 6，
+ *  否则光标会停在原字符位置，看起来像「跳到前面去了」。
  */
-export function insertTodoAfter(content: string, caret: number): EditResult {
-  const { end, text } = lineBounds(content, caret)
-  const m = text.match(TODO_LINE)
-  const indent = m ? m[1]! : ''
-  const bullet = m ? m[2]! : '-'
-  const line = `${indent}${bullet} [ ] `
-  // 空正文不预置换行，否则第一条待办上面会挂着一条空行
-  if (content === '') return { content: line, caret: line.length }
-  const next = `${content.slice(0, end)}\n${line}${content.slice(end)}`
-  return { content: next, caret: end + 1 + line.length }
+export function makeLineTodo(content: string, caret: number): EditResult | null {
+  const { start, text } = lineBounds(content, caret)
+  if (TODO_LINE.test(text)) return null
+
+  // 保留原有缩进：`  foo` → `  - [ ] foo`
+  const indent = text.match(/^(\s*)/)?.[1] ?? ''
+  const prefix = `${indent}- [ ] `
+  const next = content.slice(0, start) + prefix + content.slice(start + indent.length)
+
+  // 光标原本落在行内哪些字符之后就跟着平移，落在前缀区就停在正文起点
+  const offset = Math.max(0, caret - start - indent.length)
+  return { content: next, caret: start + prefix.length + offset }
 }
 
 /** 待办行末尾按 Enter：自动续写一条新待办。

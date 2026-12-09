@@ -49,6 +49,7 @@ export default defineConfig({
         'src/lib/sublabel.ts',
         'src/lib/version.ts',
         'src/lib/fonts.ts',
+        'src/lib/fontLoader.ts',
         'src/lib/api.ts',
         'src/hooks/**/*.ts',
         'src/components/**/*.tsx',
@@ -69,6 +70,10 @@ export default defineConfig({
         'src/lib/sublabel.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/version.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/fonts.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
+        /* 字体加载器。分支多（空数据 / 解码失败 / 重入 / 已注册），
+         * 正是那种"看起来都跑过了、其实关键分支没测"的地方。
+         * 尤其重入那条：没有它测着，重复读文件的问题会一直潜伏。 */
+        'src/lib/fontLoader.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/api.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
       },
     },

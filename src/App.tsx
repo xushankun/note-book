@@ -20,6 +20,7 @@ import { CaptureOverlay } from './components/CaptureOverlay'
 import { SettingsDrawer } from './components/SettingsDrawer'
 import { TrashDrawer } from './components/TrashDrawer'
 import { HistoryDrawer } from './components/HistoryDrawer'
+import { TodoDrawer } from './components/TodoDrawer'
 import { IconImport } from './components/icons'
 import {
   Confirm,
@@ -38,6 +39,12 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [trashOpen, setTrashOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
+  const [todosOpen, setTodosOpen] = useState(false)
+  /** 待办抽屉点了某一行 → 正文滚过去。
+   *
+   *  存对象而不是行号：连点同一条时行号没变，effect 不会重跑，
+   *  但用户是「又想看一次」，应该再滚一次。新对象 = 新引用 = 必触发。 */
+  const [jump, setJump] = useState<{ line: number } | null>(null)
   const [ctx, setCtx] = useState<{ id: string; x: number; y: number } | null>(null)
   const [remindAnchor, setRemindAnchor] = useState<{ x: number; y: number; w: number } | null>(null)
   const [confirmDel, setConfirmDel] = useState<{ id: string; title: string } | null>(null)
@@ -364,7 +371,7 @@ export default function App() {
         if (ae?.isContentEditable) return
         if (tag === 'TEXTAREA') return
         if (tag === 'INPUT' && !inSearch) return
-        if (capture || confirmDel || ctx || settingsOpen || trashOpen || historyOpen) return
+        if (capture || confirmDel || ctx || settingsOpen || trashOpen || historyOpen || todosOpen) return
 
         const items = Array.from(document.querySelectorAll<HTMLElement>('.list .item'))
 
@@ -418,7 +425,7 @@ export default function App() {
         // 输入类元素里一律不接管
         if (tag === 'TEXTAREA' || tag === 'INPUT' || ae?.isContentEditable) return
         // 弹层开着时不接管
-        if (capture || confirmDel || ctx || settingsOpen || trashOpen || historyOpen) return
+        if (capture || confirmDel || ctx || settingsOpen || trashOpen || historyOpen || todosOpen) return
         if (!currentId) return
 
         e.preventDefault()
@@ -442,6 +449,7 @@ export default function App() {
     settingsOpen,
     state.notes,
     state.undo,
+    todosOpen,
     trashOpen,
     undoDelete,
   ])
@@ -674,6 +682,9 @@ export default function App() {
         onPickColor={(c) => void pickColor(c)}
         onRemind={(r) => setRemindAnchor({ x: r.x, y: r.bottom, w: r.width })}
         onHistory={() => setHistoryOpen(true)}
+        onToggleTodos={() => setTodosOpen((v) => !v)}
+        todosOpen={todosOpen}
+        jump={jump}
         onDelete={() => {
           if (!currentId) return
           const t = state.notes.find((n) => n.id === currentId)
@@ -707,6 +718,23 @@ export default function App() {
             void actions.reload()
             void api.appInfo().then((i) => actions.setInfo(i)).catch(() => {})
           }}
+        />
+      )}
+
+      {todosOpen && currentId && (
+        <TodoDrawer
+          draft={draft}
+          onChange={(next) => {
+            setDraft(next)
+            autosave.onChange(next)
+            actions.patchCurrent({ content: next })
+          }}
+          onJumpToLine={(line) => {
+            // 先关抽屉：跳过去就是要看正文，抽屉还压着右边没意义
+            setTodosOpen(false)
+            setJump({ line })
+          }}
+          onClose={() => setTodosOpen(false)}
         />
       )}
 
@@ -775,7 +803,7 @@ export default function App() {
 
       <ToastWrap
         toast={state.toast}
-        shiftLeft={settingsOpen || trashOpen || historyOpen}
+        shiftLeft={settingsOpen || trashOpen || historyOpen || todosOpen}
       />
 
       {state.undo && !state.toast && (

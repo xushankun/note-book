@@ -76,6 +76,9 @@ function renderEditor(opts: Opts = {}) {
       onRemind={noop}
       onHistory={noop}
       onDelete={noop}
+      onToggleTodos={noop}
+      todosOpen={false}
+      jump={null}
       draft={opts.draft ?? current?.content ?? ''}
       setDraft={setDraft}
     />,
@@ -111,51 +114,80 @@ describe('Editor 输入与保存', () => {
   })
 })
 
-describe('Editor 待办条', () => {
-  it('正文里有 - [ ] 时底部出现待办条，并显示完成进度', () => {
+describe('Editor 待办入口', () => {
+  it('工具条上有待办按钮，标题带完成进度', () => {
     renderEditor({ draft: '- [ ] 第一件\n- [x] 第二件\n普通段落' })
-    expect(screen.getByText(/待办 1\/2/)).toBeTruthy()
-    expect(screen.getByText('第一件')).toBeTruthy()
-    expect(screen.getByText('第二件')).toBeTruthy()
+    // 底部条已改成抽屉，入口只剩这一个按钮 —— 它必须在，否则功能不可达
+    expect(screen.getByTitle('待办还剩 1 项（共 2 项）')).toBeTruthy()
   })
 
-  it('没有待办时不渲染待办条（不占地方）', () => {
-    const { container } = renderEditor({ draft: '就是一段普通文字' })
+  it('没有任何待办时按钮仍在，并提示怎么加（不能靠「有内容才出现」）', () => {
+    renderEditor({ draft: '就是一段普通文字' })
+    const btn = screen.getByTitle(/待办（Ctrl\+Enter/)
+    expect(btn).toBeTruthy()
+    // 没有待办就不该有徽标
+    expect(btn.querySelector('.ed-badge')).toBeNull()
+  })
+
+  it('徽标显示未完成条数，全部完成时显示对勾', () => {
+    const { container, unmount } = renderEditor({ draft: '- [ ] a\n- [ ] b\n- [x] c' })
+    expect(container.querySelector('.ed-badge')?.textContent).toBe('2')
+    unmount()
+
+    const r2 = renderEditor({ draft: '- [x] a\n- [x] b' })
+    const badge = r2.container.querySelector('.ed-badge')
+    expect(badge?.textContent).toBe('✓')
+    expect(badge?.classList.contains('done')).toBe(true)
+  })
+
+  it('点按钮回调，不自己开抽屉（开关状态归 App）', () => {
+    const onToggleTodos = vi.fn()
+    const store = fakeStore(note())
+    render(
+      <Editor
+        store={store}
+        autosave={fakeAutosave()}
+        onTogglePin={noop}
+        onPickColor={noop}
+        onRemind={noop}
+        onHistory={noop}
+        onDelete={noop}
+        onToggleTodos={onToggleTodos}
+        todosOpen={false}
+        jump={null}
+        draft="- [ ] a"
+        setDraft={vi.fn()}
+      />,
+    )
+    fireEvent.click(screen.getByTitle('待办还剩 1 项（共 1 项）'))
+    expect(onToggleTodos).toHaveBeenCalledTimes(1)
+  })
+
+  it('抽屉展开时按钮处于 on 态', () => {
+    const store = fakeStore(note())
+    render(
+      <Editor
+        store={store}
+        autosave={fakeAutosave()}
+        onTogglePin={noop}
+        onPickColor={noop}
+        onRemind={noop}
+        onHistory={noop}
+        onDelete={noop}
+        onToggleTodos={noop}
+        todosOpen
+        jump={null}
+        draft="- [ ] a"
+        setDraft={vi.fn()}
+      />,
+    )
+    const btn = screen.getByTitle('待办还剩 1 项（共 1 项）')
+    expect(btn.className).toContain('on')
+  })
+
+  it('底部不再有 todo-strip（正文区不该被待办挤占）', () => {
+    const { container } = renderEditor({ draft: '- [ ] a\n- [ ] b\n- [ ] c' })
     expect(container.querySelector('.todo-strip')).toBeNull()
-  })
-
-  it('勾选待办要把正文改了，而不是只改 UI', () => {
-    const { setDraft, autosave, store } = renderEditor({ draft: '- [ ] 买菜' })
-
-    // 待办条里的复选框
-    fireEvent.click(screen.getByTitle('标记为完成'))
-
-    const written = (setDraft.mock.calls[0]?.[0] ?? '') as string
-    // 正文里必须真的写入 [x]，否则重开这条便笺又变回未完成
-    expect(written).toContain('[x]')
-    expect(written).toContain('买菜')
-    expect(autosave.onChange).toHaveBeenCalledWith(written)
-    expect(store.actions.patchCurrent).toHaveBeenCalledWith({ content: written })
-  })
-
-  it('已完成的待办可以取消勾选', () => {
-    const { setDraft } = renderEditor({ draft: '- [x] 已完成的事' })
-    fireEvent.click(screen.getByTitle('标记为未完成'))
-    const written = (setDraft.mock.calls[0]?.[0] ?? '') as string
-    expect(written).toContain('[ ]')
-  })
-
-  it('超过 8 项时只列前 8 项，并提示剩余数量', () => {
-    const draft = Array.from({ length: 11 }, (_, i) => `- [ ] 第 ${i + 1} 项`).join('\n')
-    renderEditor({ draft })
-    expect(screen.getByText('第 8 项')).toBeTruthy()
-    expect(screen.queryByText('第 9 项')).toBeNull()
-    expect(screen.getByText(/还有 3 项/)).toBeTruthy()
-  })
-
-  it('待办内容为空时显示占位符，不是空白一行', () => {
-    renderEditor({ draft: '- [ ] ' })
-    expect(screen.getByText('（空）')).toBeTruthy()
   })
 })
 
@@ -208,6 +240,9 @@ describe('Editor 顶部工具条', () => {
         onRemind={noop}
         onHistory={noop}
         onDelete={noop}
+        onToggleTodos={noop}
+        todosOpen={false}
+        jump={null}
         draft=""
         setDraft={vi.fn()}
       />,
@@ -234,6 +269,9 @@ describe('Editor 顶部工具条', () => {
         onRemind={noop}
         onHistory={noop}
         onDelete={noop}
+        onToggleTodos={noop}
+        todosOpen={false}
+        jump={null}
         draft=""
         setDraft={vi.fn()}
       />,
@@ -254,6 +292,9 @@ describe('Editor 顶部工具条', () => {
         onRemind={noop}
         onHistory={noop}
         onDelete={onDelete}
+        onToggleTodos={noop}
+        todosOpen={false}
+        jump={null}
         draft=""
         setDraft={vi.fn()}
       />,
@@ -282,6 +323,9 @@ describe('Editor 保存状态指示', () => {
         onRemind={noop}
         onHistory={noop}
         onDelete={noop}
+        onToggleTodos={noop}
+        todosOpen={false}
+        jump={null}
         draft=""
         setDraft={vi.fn()}
       />,
@@ -304,6 +348,9 @@ describe('Editor 保存状态指示', () => {
         onRemind={noop}
         onHistory={noop}
         onDelete={noop}
+        onToggleTodos={noop}
+        todosOpen={false}
+        jump={null}
         draft=""
         setDraft={vi.fn()}
       />,
@@ -341,6 +388,9 @@ describe('Editor 待办键盘增强', () => {
           onRemind={noop}
           onHistory={noop}
           onDelete={noop}
+          onToggleTodos={noop}
+          todosOpen={false}
+          jump={null}
           draft={v}
           setDraft={(s: string) => {
             setDraft(s)
@@ -354,11 +404,20 @@ describe('Editor 待办键盘增强', () => {
     return { ta, setDraft, autosave, store }
   }
 
-  it('Ctrl+Enter 在光标行下方插一条待办', () => {
+  it('Ctrl+Enter 把光标所在行变成待办（不是往下插一行）', () => {
     const { ta, setDraft } = renderControlled('第一行')
     ta.setSelectionRange(3, 3)
     fireEvent.keyDown(ta, { key: 'Enter', ctrlKey: true })
-    expect(setDraft).toHaveBeenCalledWith('第一行\n- [ ] ')
+    // 原文字成为待办正文，光标行不动 —— 用户想标记的就是眼前这一行
+    expect(setDraft).toHaveBeenCalledWith('- [ ] 第一行')
+  })
+
+  it('Ctrl+Enter 在已选中的多行上不接管（那是用户想整体缩进/复制）', () => {
+    const { ta, setDraft } = renderControlled('- [ ] 已经是待办')
+    ta.setSelectionRange(10, 10)
+    fireEvent.keyDown(ta, { key: 'Enter', ctrlKey: true })
+    // 已经是待办行 → makeLineTodo 返回 null → 放行，不改正文
+    expect(setDraft).not.toHaveBeenCalled()
   })
 
   it('待办行尾按 Enter 续写，且不产生普通换行', () => {
