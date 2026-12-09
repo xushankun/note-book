@@ -1112,22 +1112,6 @@ body.reordering .item { cursor: grabbing; }
   line-height: 1.65;
 }
 
-/* 一段简短提示（不是 .note-box 那种整块说明）。
- * 只放一句结论，细节交给下面的 <details>。 */
-.note-box-hint {
-  margin-top: 10px;
-  padding: 8px 10px;
-  border-radius: var(--r-2);
-  background: var(--panel-2);
-  font-size: 11.5px;
-  color: var(--text-2);
-  line-height: 1.6;
-}
-
-.note-box-hint b { font-weight: 500; color: var(--text); }
-.note-box-hint .li { display: flex; gap: 6px; margin-top: 3px; }
-.note-box-hint .li::before { content: '·'; color: var(--text-3); flex: 0 0 auto; }
-
 /* 全局快捷键的输入行：输入框 + 「应用」按钮。
  * 高度对齐 .btn（6px padding + 12px 字 = 约 30px），
  * 两者并排时不至于一高一低。 */
@@ -1191,25 +1175,6 @@ body.reordering .item { cursor: grabbing; }
 
 .sel:hover { border-color: var(--text-3); }
 .sel:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-
-/* 字体预览块。虚线框表示「这是一段样例」，不会被误认为正文。 */
-.font-preview {
-  margin-top: 9px;
-  padding: 9px 11px;
-  border: 1px dashed var(--border-2);
-  border-radius: var(--r-2);
-  font-size: var(--fs-body);
-  line-height: 1.6;
-  color: var(--text);
-}
-
-.font-preview .fp-sub {
-  display: block;
-  margin-top: 3px;
-  font-size: 11.5px;
-  color: var(--text-3);
-  letter-spacing: 0.02em;
-}
 
 /* 图标 + 文字：图标尺寸跟着字号走。
  *

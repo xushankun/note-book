@@ -502,24 +502,6 @@ describe('SettingsDrawer 数据目录与 WAL', () => {
     await waitFor(() => expect(String(toasts.at(-1)?.[0])).toContain('无法打开目录'))
   })
 
-  it('合并 WAL 后自动打开目录（省一步操作）', async () => {
-    renderSettings()
-    fireEvent.click(screen.getByText('合并后打开数据目录'))
-
-    await waitFor(() => expect(api.checkpointWal).toHaveBeenCalled())
-    // 合并完立刻打开目录，用户下一步就是拷文件
-    await waitFor(() => expect(api.revealDataDir).toHaveBeenCalled())
-  })
-
-  it('合并失败要报错，且不打开目录（数据不完整，别让用户去拷）', async () => {
-    api.checkpointWal.mockRejectedValue(new Error('忙'))
-    const { toasts } = renderSettings()
-    fireEvent.click(screen.getByText('合并后打开数据目录'))
-
-    await waitFor(() => expect(String(toasts.at(-1)?.[0])).toContain('合并失败'))
-    expect(api.revealDataDir).not.toHaveBeenCalled()
-  })
-
   it('展示便笺条数与数据库路径', () => {
     renderSettings()
     expect(screen.getByText('12 条')).toBeTruthy()
@@ -553,11 +535,15 @@ describe('SettingsDrawer 关闭', () => {
   })
 
   /* 长说明折叠起来：设置页曾因为两段 100 多字的说明撑到 1400px 高，
-   * 把「导出/备份」这类常用操作埋在中间。折成 <details> 后默认收起。 */
+   * 把「导出/备份」这类常用操作埋在中间。折成 <details> 后默认收起。
+   *
+   * 精简后只剩「快捷键一览」一个折叠块（原来还有「为什么还有个合并目录」
+   * 与「数据存在哪」两条，都随对应控件一起删了），所以判据从「至少 2 个」
+   * 改成「存在的都必须收起」—— 数量会随功能增减变，收起是一贯要求。 */
   it('长说明默认折叠，不占满屏', () => {
     const { container } = renderSettings()
     const details = Array.from(container.querySelectorAll('details.sec-note'))
-    expect(details.length).toBeGreaterThanOrEqual(2)
+    expect(details.length).toBeGreaterThanOrEqual(1)
     for (const d of details) {
       expect((d as HTMLDetailsElement).open).toBe(false)
     }
@@ -664,11 +650,5 @@ describe('SettingsDrawer 关于与更新', () => {
     // fakeStore 里的 info().version 是 0.1.1
     const hits = text.match(/0\.1\.1/g) ?? []
     expect(hits.length).toBe(1)
-  })
-
-  it('仍然保留「数据不上传」这条说明（合并不能把隐私说明弄丢）', () => {
-    const { container } = renderSettings()
-    expect(container.textContent).toMatch(/数据不离开这台电脑/)
-    expect(screen.getByText(/数据存在哪、会不会上传/)).toBeTruthy()
   })
 })

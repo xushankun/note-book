@@ -8,7 +8,7 @@ import { save as saveDialog, open as openDialog } from '@tauri-apps/plugin-dialo
 import { api } from '../lib/api'
 import { fmtAge, stampName } from '../lib/text'
 import type { BackupStatus, FontFamily, FontSize, ThemeMode } from '../types'
-import { FONT_OPTIONS, FONT_STACKS } from '../lib/fonts'
+import { FONT_OPTIONS } from '../lib/fonts'
 import type { Store } from '../hooks/useStore'
 import { Drawer, Row, Seg } from './Overlays'
 import { IconDownload, IconFolder, ICON } from './icons'
@@ -225,20 +225,6 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
     }
   }
 
-  /** 手动复制 db 前必须先合并 WAL，否则会丢最后几分钟的数据（PRD FR-12） */
-  const checkpoint = async () => {
-    setBusy('ckpt')
-    try {
-      await api.checkpointWal()
-      actions.toast('已合并写入日志', '现在可以安全复制 notes.db')
-      await reveal()
-    } catch (e) {
-      actions.toast('合并失败', String(e))
-    } finally {
-      setBusy(null)
-    }
-  }
-
   useEffect(() => {
     // 打开抽屉时刷新一次数据统计
     void api
@@ -304,12 +290,6 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
             ))}
           </select>
         </Row>
-        {/* 字体预览：选完当场能看出差别，不用先关掉设置面板再回来看正文。
-            用当前设置的字号，和正文观感一致。 */}
-        <div className="font-preview" style={{ fontFamily: FONT_STACKS[settings.fontFamily] }}>
-          便笺 · 随手记，随时找
-          <span className="fp-sub">The quick brown fox 0123456789</span>
-        </div>
       </div>
 
       <div className="sec">
@@ -321,9 +301,6 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
           >
             {settings.autostart ? '已开启' : '已关闭'}
           </button>
-        </Row>
-        <Row label="关闭窗口时" desc="点右上角 × 收进托盘，不退出程序">
-          <span className="val">最小化到托盘</span>
         </Row>
         <Row
           label="丢弃空白草稿"
@@ -427,32 +404,6 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
             打开数据目录
           </button>
         </div>
-        <div className="note-box-hint">
-          <b>日常备份用「整库备份」就够了</b>
-          <div className="li">生成独立文件，可拿到另一台电脑恢复</div>
-        </div>
-        {/* 「合并后打开数据目录」说明排在这个按钮之后，不排在按钮之前。
-            之前把 <details> 放在按钮上方，用户先看到一句「为什么还有个
-            「合并后打开数据目录」」，而它解释的那个按钮还在下面没出现 ——
-            指代对象悬空。说明要紧跟被说明的东西。 */}
-        <div style={{ marginTop: 10 }}>
-          <button className="btn ghost" disabled={busy !== null} onClick={() => void checkpoint()}>
-            {busy === 'ckpt' ? '合并中…' : '合并后打开数据目录'}
-          </button>
-        </div>
-        {/* 原来这里是一整段 100 多字的说明，把「数据」组撑到 300px 高。
-            折叠起来：想了解细节的人点开看，不想看的人不被打断。 */}
-        <details className="sec-note">
-          <summary>为什么还有个「合并后打开数据目录」</summary>
-          <div className="sec-note-body">
-            <div>
-              应用为了写入更快，会把最近几秒的改动暂存在数据库旁边的日志文件里。
-              直接拷 notes.db 可能丢掉最后几分钟的内容 —— 那个按钮负责先把日志合并进主文件。
-            </div>
-            <div className="li">只是想备份：用上面的「整库备份」，不用管这些</div>
-            <div className="li">想自己拷 notes.db：先点「合并后打开数据目录」再复制</div>
-          </div>
-        </details>
       </div>
 
       <div className="sec">
@@ -497,23 +448,6 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
             怎么更新。拆成两组时，设置页末尾会有两条紧挨着的分隔线和两个标题
             （「关于」「更新」），信息密度低、还多占 60~80px 垂直空间。 */}
         <div className="sec-t">关于与更新</div>
-        {/* 版本号只在下面的 UpdateSection 里出现一次。
-            合并前这里是「便笺 0.1.3」，UpdateSection 里还有个「当前版本 v0.1.3」——
-            两个分区各自独立时看不出来，合并成一组后就是紧挨着两行同一个数字。
-            这行只讲「是什么、存在哪」，版本交给真正需要它的更新区。 */}
-        <Row label="便笺" desc="本地存储，数据不离开这台电脑">
-          <span className="val">Tauri + SQLite</span>
-        </Row>
-        {/* 同样折起来：这段是"装完读一次"的信息，不需要每次打开设置都占屏 */}
-        <details className="sec-note">
-          <summary>数据存在哪、会不会上传</summary>
-          <div className="sec-note-body">
-            <div className="li">便笺内容不上传；只有你点「检查更新」时才会访问 GitHub</div>
-            <div className="li">卸载前请先做一次整库备份</div>
-            <div className="li">备份文件是 zip 封装，内含数据库和清单</div>
-          </div>
-        </details>
-
         <UpdateSection store={store} currentVersion={info?.version ?? null} flushPending={flushPending} />
       </div>
     </Drawer>

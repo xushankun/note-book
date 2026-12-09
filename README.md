@@ -201,7 +201,7 @@ scripts/                  图标生成、产物校验、e2e 配置生成、回�
 
 WAL 模式。**不要直接复制 `notes.db`** —— 最近写入可能还在 `notes.db-wal` 里，单拷主文件会丢最后几条。
 
-正确做法：用设置页的「整库备份」，或先点「合并写入日志并打开目录」。
+正确做法：用设置页的「整库备份」（`VACUUM INTO` 一致快照，不依赖 WAL 合并）。
 
 ## 关键设计决定
 
@@ -311,7 +311,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `src/components/TitleBar.test.tsx` | 7 | 关闭是 hide 到托盘而非 close |
 | `src/components/Overlays.test.tsx` | 40 | **Confirm 的 Esc/遮罩/Enter**、Drawer、右键菜单贴边与外部关闭、提醒浮层、Toast、撤销条、**Row 的 row-main 结构** |
 | `src/components/TrashDrawer.test.tsx` | 17 | 加载态不显示「空」、**彻底删除与清空都要二次确认**、取消不执行、失败可重试 |
-| `src/components/SettingsDrawer.test.tsx` | 46 | **恢复必二次确认且提示自动备份**、自启失败如实回填、备份校验失败额外警告、WAL 合并后才开目录、**「关于与更新」只有一个标题且版本号不重复** |
+| `src/components/SettingsDrawer.test.tsx` | 43 | **恢复必二次确认且提示自动备份**、自启失败如实回填、备份校验失败额外警告、**「关于与更新」只有一个标题且版本号不重复** |
 | `src/components/UpdateSection.test.tsx` | 28 | **「暂不更新」绝不删缓存**、重启后仍能装已下载的包、最新时清理旧包、下载失败可重试、安装失败不假装成功、下载进度与不确定进度 |
 | `src/components/CaptureOverlay.test.tsx` | 14 | **中文输入法选词时 Enter 不提交**、Shift+Enter 换行、**空内容不产生空便笺**、长内容截到 40 字 |
 | `src/components/HistoryDrawer.test.tsx` | 14 | 回滚必确认且写明「当前内容会保留」、回滚的是选中那版而非第一条、失败不关闭 |
