@@ -60,38 +60,103 @@ const TODO_LINE = /^(\s*)([-*])\s*\[([ xX])\]\s?/
 
 /** 光标所在的行号与行首/行尾字符下标。 */
 function lineBounds(content: string, caret: number): { start: number; end: number; text: string } {
-  const start = content.lastIndexOf('\n', Math.max(0, caret - 1)) + 1
+  // 从 caret **前一个**字符往回找换行。
+  //
+  // 不能写成 `lastIndexOf('\n', Math.max(0, caret - 1))`：
+  // caret=0 且 content[0] 本身就是 '\n'（首行是空行）时，
+  // `lastIndexOf('\n', 0)` 会匹配到那个换行符，start 变成 1 ——
+  // 于是「在空的第 1 行按 Ctrl+Enter」会去改第 2 行。
+  //
+  // 也不能指望传 -1：`lastIndexOf` 会把负的 fromIndex 夹到 0，
+  // 结果和上面一模一样。caret=0 只能单独处理。
+  const start = caret <= 0 ? 0 : content.lastIndexOf('\n', caret - 1) + 1
   const nl = content.indexOf('\n', caret)
   const end = nl === -1 ? content.length : nl
   return { start, end, text: content.slice(start, end) }
 }
 
-/** Ctrl+Enter：把光标所在行改造成一条待办。
+/** Ctrl+Enter：把光标所在行（或选区内每一行）改造成待办。
  *
- *  语义是「把这一行变成待办」，不是「在下面加一条」。
+ *  语义是「把这些行变成待办」，不是「在下面加一条」。
  *  这个区别是用户实测后定的：原来实现在当前行**下面**插一条空待办，
  *  结果光标跳到了新行，而用户想标记的是眼前这一行内容 —— 还得再删一次。
  *
- *  三种情况：
- *   - 已经是待办行 → 原样返回 null（不重复加前缀，交给调用方放行）
- *   - 普通行有不含空白的正文 → 行首补 `- [ ] `，原文字成为待办正文
- *   - 普通行是空的 → 也补前缀，用户接着写就行
+ *  两种情况：
+ *   - 没有选区 → 只管光标那一行
+ *   - 有选区   → 选区覆盖到的**每一行**都改造（用户选中三行，
+ *                意思就是这三行都要变待办，只改第一行是漏改）
  *
- *  返回值里 `caret` 会平移到新位置：插了 6 个字符，光标跟着右移 6，
- *  否则光标会停在原字符位置，看起来像「跳到前面去了」。
+ *  每一行的处理：
+ *   - 已经是待办行 → 跳过（不重复加前缀，也不清掉原有的勾选状态）
+ *   - 普通行 → 行首补 `- [ ] `，保留原有缩进
+ *   - 空行 → 补前缀还是留着？**跳过**。选中一段文字时经常连带选到
+ *     行尾的空行，给空行补 `- [ ] ` 会凭空多出一条空待办。
+ *
+ *  全部行都已是待办时返回 null，交给调用方放行（不吞按键）。
+ *
+ *  返回的 `caret` 是「选区原本的终点在新文本里的位置」，这样改造完
+ *  选区范围仍然框住同一段内容，用户能立刻看到改了什么。
  */
-export function makeLineTodo(content: string, caret: number): EditResult | null {
-  const { start, text } = lineBounds(content, caret)
-  if (TODO_LINE.test(text)) return null
+export function makeLineTodo(
+  content: string,
+  caret: number,
+  selectionEnd = caret,
+): EditResult | null {
+  // 选区可能是反向拖出来的（从下往上选），先归一化
+  const from = Math.min(caret, selectionEnd)
+  const to = Math.max(caret, selectionEnd)
+  const hasSelection = to > from
 
-  // 保留原有缩进：`  foo` → `  - [ ] foo`
-  const indent = text.match(/^(\s*)/)?.[1] ?? ''
-  const prefix = `${indent}- [ ] `
-  const next = content.slice(0, start) + prefix + content.slice(start + indent.length)
+  // 选出要处理的行：无选区就是一行；有选区按 \n 切开，
+  // 但只处理**选区实际覆盖到**的部分。
+  const firstStart = lineBounds(content, from).start
+  // 选区终点落在行首时，那一行其实没被选中（用户从上一行末尾往下拖），
+  // 不该把它算进来。`to - 1` 取的是"最后一个真正被选中的字符"。
+  const lastEnd = hasSelection ? lineBounds(content, to - 1).end : lineBounds(content, to).end
 
-  // 光标原本落在行内哪些字符之后就跟着平移，落在前缀区就停在正文起点
-  const offset = Math.max(0, caret - start - indent.length)
-  return { content: next, caret: start + prefix.length + offset }
+  const block = content.slice(firstStart, lastEnd)
+  const lines = block.split('\n')
+
+  let changed = false
+  const rebuilt: string[] = []
+  for (const text of lines) {
+    // 已经是待办：原样保留
+    if (TODO_LINE.test(text)) {
+      rebuilt.push(text)
+      continue
+    }
+    // 空行的处理按场景分开，两种需求是冲突的：
+    //   - 单行（没选区）：用户在一个空行上按 Ctrl+Enter，就是要
+    //     「给我开一条空待办」，得补前缀
+    //   - 多行（有选区）：选中一段文字时常常连带选到行尾的换行，
+    //     那一行是空行 —— 给它补前缀会凭空多出一条空待办
+    if (text.trim() === '' && hasSelection) {
+      rebuilt.push(text)
+      continue
+    }
+    const indent = text.match(/^(\s*)/)?.[1] ?? ''
+    rebuilt.push(`${indent}- [ ] ${text.slice(indent.length)}`)
+    changed = true
+  }
+
+  if (!changed) return null
+
+  const nextBlock = rebuilt.join('\n')
+  const next = content.slice(0, firstStart) + nextBlock + content.slice(lastEnd)
+
+  // 光标位置：
+  //   - 无选区：按"光标前插了多少字符"平移到新位置
+  //   - 有选区：落在改造后这段的**末尾**，于是选区仍框住同一段内容，
+  //     用户能立刻看到哪几行被改成了待办
+  if (hasSelection) {
+    return { content: next, caret: firstStart + nextBlock.length }
+  }
+
+  const { start: lineStart, text } = lineBounds(content, caret)
+  const indentLen = (text.match(/^(\s*)/)?.[1] ?? '').length
+  // 前缀插在缩进之后，所以光标在缩进区内时不动，在正文里时右移 6
+  const offset = Math.max(0, caret - lineStart - indentLen)
+  return { content: next, caret: lineStart + indentLen + 6 + offset }
 }
 
 /** 待办行末尾按 Enter：自动续写一条新待办。

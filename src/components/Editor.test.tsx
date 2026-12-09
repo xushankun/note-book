@@ -412,12 +412,35 @@ describe('Editor 待办键盘增强', () => {
     expect(setDraft).toHaveBeenCalledWith('- [ ] 第一行')
   })
 
-  it('Ctrl+Enter 在已选中的多行上不接管（那是用户想整体缩进/复制）', () => {
+  it('Ctrl+Enter 在已是待办的行上不接管', () => {
+    // 这条原来叫「在已选中的多行上不接管」，但实际测的是 (10,10)
+    // 一个单行光标 —— 名字和内容对不上，而且名字里那句「多行不接管」
+    // 正是被用户推翻的旧设计（用户原话：选中文本时加待办应该算一个 item）。
+    // 现在多行要接管，这条退回它真正在测的东西：已是待办则不动。
     const { ta, setDraft } = renderControlled('- [ ] 已经是待办')
     ta.setSelectionRange(10, 10)
     fireEvent.keyDown(ta, { key: 'Enter', ctrlKey: true })
-    // 已经是待办行 → makeLineTodo 返回 null → 放行，不改正文
     expect(setDraft).not.toHaveBeenCalled()
+  })
+
+  it('Ctrl+Enter 选中多行时每一行都变成待办', () => {
+    const { ta, setDraft } = renderControlled('aaa\nbbb\nccc')
+    ta.setSelectionRange(0, 11)
+    fireEvent.keyDown(ta, { key: 'Enter', ctrlKey: true })
+    expect(setDraft).toHaveBeenCalledWith('- [ ] aaa\n- [ ] bbb\n- [ ] ccc')
+  })
+
+  it('Ctrl+Enter 选中多行后选区仍框住改造结果', async () => {
+    // rAF 里的断言如果直接写在回调里，测试函数早就返回了，失败也抓不到。
+    // 这里用 vi.waitFor 真正等一帧。
+    const { ta } = renderControlled('aaa\nbbb')
+    ta.setSelectionRange(0, 7)
+    fireEvent.keyDown(ta, { key: 'Enter', ctrlKey: true })
+    await vi.waitFor(() => {
+      // 选区没被折叠成光标：用户能立刻看到哪几行被改了
+      expect(ta.selectionStart).toBe(0)
+      expect(ta.selectionEnd).toBeGreaterThan(0)
+    })
   })
 
   it('待办行尾按 Enter 续写，且不产生普通换行', () => {

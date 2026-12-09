@@ -3,12 +3,13 @@
  *  - 明确写出「与网页原型的差异」，不隐藏降级
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { save as saveDialog, open as openDialog } from '@tauri-apps/plugin-dialog'
 import { api } from '../lib/api'
 import { fmtAge, stampName } from '../lib/text'
 import type { BackupStatus, FontFamily, FontSize, ThemeMode } from '../types'
 import { FONT_OPTIONS, customFamilyName, customFontValue } from '../lib/fonts'
+import { PRESET_HELP, detectablePresets, presetAvailable } from '../lib/fontDetect'
 import type { Store } from '../hooks/useStore'
 import { Drawer, Row, Seg } from './Overlays'
 import { IconDownload, IconFolder, ICON } from './icons'
@@ -45,6 +46,19 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
   /** 全局快捷键输入框的草稿。单独存是为了「没点应用就不生效」：
    *  直接绑 settings 会在每次按键都触发一次注册请求。 */
   const [shortcutDraft, setShortcutDraft] = useState(settings.globalShortcut)
+
+  /* 预设字体的本机可用性。
+   *
+   * 只在挂载时探一次：字体安装状态在一次会话里不会变（用户装完字体
+   * 得重开应用才可能被 WebView 看见），每次渲染都测纯属浪费。
+   * 用 useMemo 而不是 useState + effect：探测是同步的，没有"过程中的空值"
+   * 这一说，放 state 只会多一轮渲染、多一次闪烁。
+   */
+  const presetOk = useMemo(() => {
+    const out: Record<string, boolean | null> = {}
+    for (const k of detectablePresets()) out[k] = presetAvailable(k)
+    return out
+  }, [])
 
   // 设置从后端回填后（比如打开抽屉时刷新），把输入框同步成真实值。
   // 只跟 settings 走，不跟 draft 走，否则用户输入会被自己覆盖。
@@ -323,19 +337,28 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
               选项里带「需自行安装」的标注 —— 那几种没装时会静默回退到
               系统字体，不提前说一句用户会当成设置失效。
               自导入的字体用 optgroup 单独分组：和预设混在一起的话，
-              用户分不清哪个要自己装、哪个是已经能用的。 */}
+              用户分不清哪个要自己装、哪个是已经能用的。
+              v0.3.3 起「未安装」是根据实测结果写的，不再是固定文案：
+              用户装了思源黑体之后这里就不该还挂着「需自行安装」。 */}
           <select
             className="sel"
             value={settings.fontFamily}
             onChange={(e) => void patch({ fontFamily: e.target.value as FontFamily })}
           >
             <optgroup label="内置">
-              {FONT_OPTIONS.map((o) => (
-                <option key={o.v} value={o.v}>
-                  {o.label}
-                  {o.hint ? ` · ${o.hint}` : ''}
-                </option>
-              ))}
+              {FONT_OPTIONS.map((o) => {
+                const ok = presetOk[o.v]
+                // 只在「测过、确实没装」时追加这句。
+                // ok === true（装了）或 null（不用探/探不了）都只显示字体特征，
+                // 于是文案自带状态，不用维护一份会过期的固定说法。
+                const tail = ok === false ? `${o.hint} · 需自行安装` : o.hint
+                return (
+                  <option key={o.v} value={o.v}>
+                    {o.label}
+                    {tail ? ` · ${tail}` : ''}
+                  </option>
+                )
+              })}
             </optgroup>
             {fonts.length > 0 && (
               <optgroup label="已导入">
@@ -348,6 +371,15 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
             )}
           </select>
         </Row>
+
+        {/* 选中的预设本机没有 → 当场说明「你看到的不是这个字体」。
+            只在下拉里标「需自行安装」不够：用户选了之后界面没变化，
+            他不知道是没装、还是应用坏了。这条提示是给「已经选了」的人看的。 */}
+        <FontFallbackNotice
+          family={settings.fontFamily}
+          presetOk={presetOk}
+          onImport={() => void importFont()}
+        />
 
         {/* 字体文件导入。放在字体行下面单独一行：
             它是一个"动作"，不是"设置项"，混在同一行会让 Row 的
@@ -562,4 +594,42 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
 function fmtSize(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
   return `${Math.max(1, Math.round(bytes / 1024))} KB`
+}
+
+/** 选中的预设本机没装 → 说清楚「现在看到的是回退字体」。 */
+function FontFallbackNotice({
+  family,
+  presetOk,
+  onImport,
+}: {
+  family: string
+  presetOk: Record<string, boolean | null>
+  onImport: () => void
+}) {
+  // 只在「测过、确实没装」时出现。null（探测不可用）不报警 ——
+  // 宁可不说，也不要把一个正常可用的字体污蔑成没装。
+  if (presetOk[family] !== false) return null
+
+  const help = PRESET_HELP[family]
+  if (!help) return null
+
+  return (
+    <div className="font-warn">
+      <div className="font-warn-t">
+        <span className="font-warn-dot" aria-hidden="true" />
+        本机没有「{help.font}」，正文现在用的是系统字体
+      </div>
+      <div className="font-warn-d">
+        {help.tip}；也可以装到系统里，重启应用后生效。
+      </div>
+      <div className="font-warn-a">
+        <button className="btn ghost" onClick={onImport}>
+          导入字体文件
+        </button>
+        <span className="font-warn-url" title={help.url}>
+          {help.url}
+        </span>
+      </div>
+    </div>
+  )
 }

@@ -287,11 +287,95 @@ describe('makeLineTodo（Ctrl+Enter）', () => {
     expect(makeLineTodo(c, 0)?.content).toBe('- [ ] a\nb\nc')
   })
 
+  it('首行是空行时，caret=0 改的是首行而不是第二行', () => {
+    // lineBounds 里 lastIndexOf 容易被写成 Math.max(0, caret-1)，
+    // 那样 caret=0 会在 content[0] 这个 '\n' 上命中，start 变 1，
+    // 于是「在空的第 1 行按 Ctrl+Enter」改到了第 2 行
+    expect(makeLineTodo('\nx', 0)?.content).toBe('- [ ] \nx')
+  })
+
   it('已经是待办的行返回 null（不重复加前缀）', () => {
     // null = 「这里不需要我动手」，调用方放行，不吞掉按键
     expect(makeLineTodo('- [ ] 已有事项', 10)).toBeNull()
     expect(makeLineTodo('- [x] 做完了', 8)).toBeNull()
     expect(makeLineTodo('  * [ ] 缩进待办', 12)).toBeNull()
+  })
+
+  /* ---------- 选区 / 多行 ----------
+   *
+   * 用户的原始诉求：「选中文本时加待办应该算一个 item」。
+   * 第一版只读 selectionStart，选了五行只改第一行 —— 漏改。
+   * 下面这组守住「选区内每一行都改造」。 */
+
+  it('选中多行时每一行都变成待办', () => {
+    const c = 'aaa\nbbb\nccc'
+    const r = makeLineTodo(c, 0, c.length)
+    expect(r?.content).toBe('- [ ] aaa\n- [ ] bbb\n- [ ] ccc')
+  })
+
+  it('选区的起止落在行中间时，仍然整行改造', () => {
+    // 从 aaa 的第 2 个字符选到 ccc 的第 2 个字符，三行都在选区内
+    const c = 'aaa\nbbb\nccc'
+    const r = makeLineTodo(c, 1, 10)
+    expect(r?.content).toBe('- [ ] aaa\n- [ ] bbb\n- [ ] ccc')
+  })
+
+  it('已经是待办的行跳过，不重复加前缀也不清勾选状态', () => {
+    const c = 'aaa\n- [x] 已完成\nccc'
+    const r = makeLineTodo(c, 0, c.length)
+    expect(r?.content).toBe('- [ ] aaa\n- [x] 已完成\n- [ ] ccc')
+  })
+
+  it('反向选区（从下往上选）结果一样', () => {
+    const c = 'aaa\nbbb\nccc'
+    // selectionStart 在后、selectionEnd 在前
+    expect(makeLineTodo(c, c.length, 0)?.content).toBe('- [ ] aaa\n- [ ] bbb\n- [ ] ccc')
+  })
+
+  it('选到行尾的空行不新增空待办', () => {
+    // 用户常把最后一行的换行也一起选中
+    const c = 'aaa\n'
+    const r = makeLineTodo(c, 0, c.length)
+    expect(r?.content).toBe('- [ ] aaa\n')
+  })
+
+  it('选区中间的空行也跳过，不凭空多出一条空待办', () => {
+    // 段落之间留空行是很常见的写法。给中间空行补前缀的话，
+    // 选中三段文字会得到四条待办 —— 其中一条是空壳
+    const c = 'aaa\n\nccc'
+    const r = makeLineTodo(c, 0, c.length)
+    expect(r?.content).toBe('- [ ] aaa\n\n- [ ] ccc')
+  })
+
+  it('只有空白字符的行同样跳过（不是只有严格空行才跳过）', () => {
+    // 有人习惯给空行留两个空格保持缩进，视觉上跟空行一样
+    const c = 'aaa\n  \nccc'
+    const r = makeLineTodo(c, 0, c.length)
+    expect(r?.content).toBe('- [ ] aaa\n  \n- [ ] ccc')
+  })
+
+  it('单行是空行时仍要造出空待办（与多行选区相反的需求）', () => {
+    // 这条和上两条是刻意相反的行为，放在一起是为了让后来改动的人
+    // 看见「为什么这里要按 hasSelection 分叉」
+    expect(makeLineTodo('\n\nx', 0)?.content).toBe('- [ ] \n\nx')
+  })
+
+  it('选区里全是待办时返回 null', () => {
+    const c = '- [ ] a\n- [x] b'
+    expect(makeLineTodo(c, 0, c.length)).toBeNull()
+  })
+
+  it('多行改造后光标落在整段末尾，选区能框住改造结果', () => {
+    const c = 'aaa\nbbb'
+    const r = makeLineTodo(c, 0, c.length)
+    expect(r?.caret).toBe(r!.content.length)
+  })
+
+  it('选区只覆盖一行时等同于单行改造', () => {
+    const c = 'aaa\nbbb\nccc'
+    // 只选中第二行的 bbb（4..7）
+    const r = makeLineTodo(c, 4, 7)
+    expect(r?.content).toBe('aaa\n- [ ] bbb\nccc')
   })
 })
 

@@ -1323,6 +1323,68 @@ body.reordering .item { cursor: grabbing; }
   font-variant-numeric: tabular-nums;
 }
 
+/* 预设字体未安装的提示。
+ *
+ * 刻意用 danger 而不是 accent：这是一条「你的设置没生效」的坏消息。
+ * 用强调色会被读成"又一个功能介绍"，用户扫过去就当没看见 ——
+ * 而这正是要避免的。左色条 + 浅底，与更新失败的提示保持同一套视觉语言。 */
+.font-warn {
+  margin: 2px 0 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--danger-soft);
+  border-left: 3px solid var(--danger);
+  border-radius: var(--r-2);
+  background: var(--panel-2);
+}
+
+.font-warn-t {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text);
+  line-height: 1.5;
+}
+
+/* 小圆点替代感叹号图标：这行文字已经说了「没有」，再配一个大图标
+ * 会把注意力从"怎么办"抢到"出事了"上。 */
+.font-warn-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--danger);
+  transform: translateY(-2px);
+}
+
+.font-warn-d {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.6;
+}
+
+.font-warn-a {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* 下载地址是给人看/手抄的，不点开（外链要在系统浏览器里开，
+ * 为此多加一次命令调用不值得）。等宽 + 省略，完整值走 title。 */
+.font-warn-url {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 
 /* 图标 + 文字：图标尺寸跟着字号走。
  *
@@ -1660,6 +1722,19 @@ body.reordering .item { cursor: grabbing; }
 .hist-m { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--text-3); }
 .hist-m .a { margin-left: auto; color: var(--accent); font-size: 11.5px; padding: 1px 5px; border-radius: var(--r-1); }
 .hist-m .a:hover { background: var(--accent-soft); }
+
+/* 相对年龄。比绝对时间淡一档：它是辅助信息，扫读时眼睛该先落在
+ * 时间戳上，再决定"这是不是我要找的那一版"。
+ * 用 pill 而不是纯文字，是因为它夹在两个时间戳之间时，
+ * 不加边界会读成 "2026-12-09 13:15 2 小时前" 这样一整串。 */
+.hist-age {
+  font-size: 10.5px;
+  color: var(--text-3);
+  padding: 1px 5px;
+  border-radius: var(--r-pill);
+  background: var(--hover);
+  white-space: nowrap;
+}
 
 .hist-p {
   margin-top: 6px;

@@ -8,10 +8,12 @@
 import { describe, expect, it } from 'vitest'
 import {
   CUSTOM_PREFIX,
+  FONT_OPTIONS,
   FONT_STACKS,
   customFamilyName,
   customFontId,
   customFontValue,
+  familiesOf,
   fontStackFor,
   formatHint,
   isCustomFont,
@@ -92,5 +94,80 @@ describe('formatHint', () => {
   it('未知扩展名兜底成 truetype，而不是空串', () => {
     // 空串会拼出 format('') 这种非法语法，整个 src 描述失效
     expect(formatHint('xyz')).toBe('truetype')
+  })
+})
+
+/* ---------- familiesOf ----------
+ *
+ *  它是「探测本机有没有这个字体」的前半步：探测要逐个族名去测，
+ *  而栈是带引号、逗号、通用族的 CSS 字符串。
+ *  这里最容易错的是**没丢掉通用族** —— 留着 sans-serif 的话，
+ *  「从前往后找第一个可用字体」永远在最后命中，测不出回退。
+ */
+
+describe('familiesOf：把 CSS 字体栈拆成族名', () => {
+  it('拆开带引号的字体名', () => {
+    expect(familiesOf("'Source Han Sans SC', 'Noto Sans SC', 'Microsoft YaHei'")).toEqual([
+      'Source Han Sans SC',
+      'Noto Sans SC',
+      'Microsoft YaHei',
+    ])
+  })
+
+  it('双引号与单引号一视同仁', () => {
+    expect(familiesOf('"LXGW WenKai", KaiTi')).toEqual(['LXGW WenKai', 'KaiTi'])
+  })
+
+  it('丢掉通用族：它们是兜底项，不代表某一款具体字体', () => {
+    const out = familiesOf("'Microsoft YaHei', system-ui, sans-serif")
+    expect(out).toEqual(['Microsoft YaHei'])
+    expect(out).not.toContain('sans-serif')
+    expect(out).not.toContain('system-ui')
+  })
+
+  it('-apple-system 也当通用族丢掉', () => {
+    // Windows 上它不解析成任何具体字体，若当一个「族」去测，
+    // 会得到「本机已装」的错误结论
+    expect(familiesOf('system-ui, -apple-system, sans-serif')).toEqual([])
+  })
+
+  it('容忍多余空格与空项', () => {
+    expect(familiesOf("  'A' ,, 'B'  ,")).toEqual(['A', 'B'])
+  })
+
+  it('能拆开真实预设的每一个栈，且不残留引号逗号', () => {
+    for (const [k, stack] of Object.entries(FONT_STACKS)) {
+      const list = familiesOf(stack)
+      expect(list.length, `${k} 至少拆出一项`).toBeGreaterThan(0)
+      for (const n of list) {
+        expect(n, `${k} 拆出了脏名字 ${n}`).not.toMatch(/['",]/)
+      }
+    }
+  })
+
+  it('空串与纯通用族返回空数组，而不是 [""]', () => {
+    // 返回 [""] 的话，探测会拿空名字去测量，结果必然"未安装"——
+    // 于是每一档预设都被报成没装
+    expect(familiesOf('')).toEqual([])
+    expect(familiesOf('sans-serif')).toEqual([])
+  })
+})
+
+describe('FONT_OPTIONS 的 optional 标记', () => {
+  it('只有 Windows 不预装的那几档带 optional', () => {
+    const optional = FONT_OPTIONS.filter((o) => o.optional).map((o) => o.v)
+    // 这三档是 Windows 自带的，标了就是多余探测
+    expect(optional).not.toContain('system')
+    expect(optional).not.toContain('yahei')
+    expect(optional).not.toContain('dengxian')
+    expect(optional.sort()).toEqual(['kaiti', 'source'])
+  })
+
+  it('带 optional 的档位在 FONT_STACKS 里都有对应栈', () => {
+    // 少了栈，presetAvailable 会拿不到 families，静默返回 null ——
+    // 提示永远不出现，等于这个功能没做
+    for (const o of FONT_OPTIONS.filter((x) => x.optional)) {
+      expect(FONT_STACKS[o.v], `${o.v} 缺少字体栈`).toBeTruthy()
+    }
   })
 })

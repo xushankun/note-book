@@ -1,4 +1,9 @@
-/** 历史版本抽屉。PRD FR-15：保留最近 5 版，可预览、可回滚（回滚本身会产生一个新版本）。 */
+/** 历史版本抽屉。PRD FR-15：可预览、可回滚（回滚本身也会产生一个新版本）。
+ *
+ *  v0.3.3 起保留策略从「固定 5 版」改为**分层保留**（见 db.rs 的
+ *  VERSION_TIERS）：近的密、远的疏，覆盖约一个月。原来 5 版 × 3 分钟窗口
+ *  只够 15 分钟，用户想找回「一小时前那段话」时早已被挤光。
+ */
 
 import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
@@ -40,7 +45,8 @@ export function HistoryDrawer({ noteId, store, onClose, onRestored }: Props) {
       <Drawer title="历史版本" onClose={onClose}>
         <div className="sec" style={{ borderBottom: 'none', paddingBottom: 4 }}>
           <div className="desc" style={{ fontSize: 11.5, color: 'var(--text-3)', lineHeight: 1.7 }}>
-            自动保留最近 5 个版本，每次停止输入后若有改动就记一版。回滚会先把你当前的版本也存下来，所以回滚本身也能撤销。
+            越近的版本留得越密：刚改完的每次停顿都记一版，一小时内每 5 分钟、半天内每 30
+            分钟、一周内每 4 小时、更早的每天一版，可回溯约一个月。回滚会先把你当前的版本也存下来，所以回滚本身也能撤销。
           </div>
         </div>
 
@@ -58,6 +64,9 @@ export function HistoryDrawer({ noteId, store, onClose, onRestored }: Props) {
               <div className="hist-m">
                 <span>{fmtDateTime(v.createdAt)}</span>
                 {i === 0 && <span style={{ color: 'var(--accent)' }}>最近</span>}
+                {/* 第一个之外的都是「更早」，用相对时间标一下比一串绝对
+                    时间好扫读 —— 用户找的通常是"一小时前的那个" */}
+                {i > 0 && <RelAge at={v.createdAt} now={items[0]!.createdAt} />}
                 <button className="a" onClick={() => setPending(v)}>
                   回滚到此版
                 </button>
@@ -89,4 +98,18 @@ export function HistoryDrawer({ noteId, store, onClose, onRestored }: Props) {
       )}
     </>
   )
+}
+
+/** 相对最近一版的年龄。层数少，不用引库。
+ *
+ *  以「最近一版」而不是 `Date.now()` 为基准：两者基本一致，
+ *  但前者不会因为用户开着抽屉跨越整点而让整列数字一起跳动。
+ */
+function RelAge({ at, now }: { at: number; now: number }) {
+  const min = Math.max(0, Math.round((now - at) / 60000))
+  if (min < 60) return <span className="hist-age">{min} 分钟前</span>
+  const h = Math.round(min / 60)
+  if (h < 24) return <span className="hist-age">{h} 小时前</span>
+  const d = Math.round(h / 24)
+  return <span className="hist-age">{d} 天前</span>
 }

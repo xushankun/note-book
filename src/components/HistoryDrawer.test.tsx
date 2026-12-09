@@ -103,12 +103,55 @@ describe('HistoryDrawer 三种状态', () => {
     expect(String(toasts[0]?.[0])).toContain('历史读取失败')
   })
 
-  it('界面说明里写清「自动保留 5 版」与「回滚可撤销」', async () => {
+  it('界面说明写清了保留策略与「回滚可撤销」', async () => {
     renderHistory()
     const text = document.body.textContent ?? ''
-    expect(text).toContain('最近 5 个版本')
+    // 只说"保留历史"不够：用户要知道能往回找多久，才不会以为
+    // 一小时前那版早就没了（旧实现 5 版 × 3 分钟窗口其实只有 15 分钟）
+    expect(text).toContain('分钟')
+    expect(text).toContain('一个月')
     // 用户不敢回滚，往往就是怕把当前内容弄丢。这句必须写出来
     expect(text).toContain('回滚本身也能撤销')
+  })
+
+  /* ---------- 相对年龄 ----------
+   *
+   * 分层保留后一屏可能有几十版，全是「2026-12-09 13:15:22」这样的绝对时间，
+   * 用户得自己拿当前时间做减法才能找到"一小时前那个"。
+   * 这一列就是替他做这个减法。
+   */
+  it('除最近一版外，每版都标出相对年龄', async () => {
+    const now = T2
+    api.listVersions.mockResolvedValue([
+      version(now, '最新的'),
+      version(now - 5 * 60 * 1000, '五分钟前'),
+      version(now - 3 * 60 * 60 * 1000, '三小时前'),
+      version(now - 2 * 24 * 60 * 60 * 1000, '两天前'),
+    ])
+    renderHistory()
+    await waitFor(() => expect(screen.getByText('最新的')).toBeTruthy())
+
+    expect(screen.getByText('5 分钟前')).toBeTruthy()
+    expect(screen.getByText('3 小时前')).toBeTruthy()
+    expect(screen.getByText('2 天前')).toBeTruthy()
+  })
+
+  it('最近一版只标「最近」，不叠加相对年龄（自己跟自己比是 0 分钟前）', async () => {
+    api.listVersions.mockResolvedValue([version(T2, '只有这一版')])
+    const { container } = renderHistory()
+    await waitFor(() => expect(screen.getByText('只有这一版')).toBeTruthy())
+
+    expect(screen.getByText('最近')).toBeTruthy()
+    // "0 分钟前" 是噪音：这一版就是基准，说它多久以前没有意义
+    expect(container.querySelector('.hist-age')).toBeNull()
+  })
+
+  it('不到一分钟也显示「0 分钟前」而不是负数', async () => {
+    // 时间戳未来（时钟回拨、或测试造数据）不该出现 "-3 分钟前"
+    api.listVersions.mockResolvedValue([version(T2, '最近'), version(T2 + 60_000, '未来')])
+    renderHistory()
+    await waitFor(() => expect(screen.getByText('未来')).toBeTruthy())
+    expect(screen.getByText('0 分钟前')).toBeTruthy()
   })
 })
 

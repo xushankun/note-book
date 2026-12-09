@@ -7,10 +7,13 @@
  *  用户把自己的字体文件交进来，注册成真正的 `FontFace`，
  *  这时"选的字体确实在用"才有保证。
  *
+ *  从 v0.3.3 起再加一层：预设里那些 Windows 不预装的（思源黑体、霞鹜文楷），
+ *  设置页会真的探测本机有没有，没有就当场说「已回退到系统字体」并给出装法，
+ *  而不是只在下拉里写一句「需自行安装」等用户自己去发现没生效。
+ *
  *  **每个栈都留了兜底**：
  *  用户没装前面那个，浏览器往后找，最终落到系统 UI 字体。
- *  所以在没装「霞鹜文楷」的机器上选它，结果就是系统字体 —— 可读，
- *  只是没变化。比弹一个"字体未安装"的提示更省事。
+ *  兜底本身照旧保留 —— 提提示是为了让用户知情，不是为了让他没法记事。
  */
 
 export const FONT_STACKS: Record<string, string> = {
@@ -35,14 +38,81 @@ export const FONT_STACKS: Record<string, string> = {
     "'DengXian', 'Microsoft YaHei', system-ui, sans-serif",
 }
 
-/** 设置面板里展示的名字与说明。顺序即展示顺序。 */
-export const FONT_OPTIONS: Array<{ v: string; label: string; hint: string }> = [
+/** 设置面板里展示的名字与说明。顺序即展示顺序。
+ *
+ *  `optional` 标记「不保证本机有」的那几档：Windows 不预装思源黑体与霞鹜文楷，
+ *  选中它们时浏览器会静默回退。有这个标记，设置页才能去探测安装状态、
+ *  并在真的回退时把话说清楚（见 lib/fontDetect.ts）。
+ *  雅黑/等线/系统默认是 Windows 自带的，不需要探测 —— 探了也只是白花时间，
+ *  而且万一探错（画布测量在极老环境下拿不到上下文）会误报一个不存在的问题。
+ *
+ *  `hint` 只写**字体本身的特征**，不写安装状态。状态由探测结果追加
+ *  （见 SettingsDrawer 里的 tail 计算）：写死成「需自行安装」的话，
+ *  用户装完之后这句话就成了假消息。
+ *  这也顺带避免了一个显示问题：hint 为空时内置的「思源黑体」与
+ *  已导入同名字体在下拉里完全无法区分。
+ */
+export const FONT_OPTIONS: Array<{
+  v: string
+  label: string
+  hint: string
+  optional?: boolean
+}> = [
   { v: 'system', label: '系统默认', hint: '与 Windows 界面一致' },
   { v: 'yahei', label: '微软雅黑', hint: '自带 · 字形饱满' },
   { v: 'dengxian', label: '等线', hint: '自带 · 笔画偏细' },
-  { v: 'source', label: '思源黑体', hint: '需自行安装' },
-  { v: 'kaiti', label: '霞鹜文楷', hint: '需自行安装 · 手写感' },
+  { v: 'source', label: '思源黑体', hint: '开源 · 字形均匀', optional: true },
+  { v: 'kaiti', label: '霞鹜文楷', hint: '开源 · 手写感', optional: true },
 ]
+
+/** CSS 的通用族名。它们永远「可用」，不算某一款具体字体。 */
+const GENERIC_FAMILIES = new Set([
+  'sans-serif',
+  'serif',
+  'monospace',
+  'cursive',
+  'fantasy',
+  'system-ui',
+  'ui-monospace',
+  // -apple-system 是 macOS 的别名，在 Windows 上不解析成任何具体字体。
+  // 当成通用族处理，免得探测时把它报成"本机已装"。
+  '-apple-system',
+])
+
+/** 把 CSS font-family 栈拆成族名列表：去引号、去空项、**丢掉通用族**。
+ *
+ *  为什么必须丢通用族：判断「本机实际用哪一款渲染」是从头找第一个能用的。
+ *  栈尾的 `sans-serif` 永远能用，留着它只会让查找永远在最后一项命中，
+ *  测不出前面几款是否真的回退了。
+ */
+export function familiesOf(stack: string): string[] {
+  const out: string[] = []
+  let buf = ''
+  let quote = ''
+
+  const flush = () => {
+    const name = buf.trim()
+    buf = ''
+    if (!name) return
+    if (GENERIC_FAMILIES.has(name.toLowerCase())) return
+    out.push(name)
+  }
+
+  for (const ch of stack) {
+    if (quote) {
+      if (ch === quote) quote = ''
+      else buf += ch
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+    } else if (ch === ',') {
+      flush()
+    } else {
+      buf += ch
+    }
+  }
+  flush()
+  return out
+}
 
 /** 等宽字体栈。快捷键标签、路径、代码用，不跟用户设置走。 */
 export const FONT_MONO =

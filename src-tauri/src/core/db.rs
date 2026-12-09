@@ -20,7 +20,43 @@ use crate::model::{
 
 /// 2 = 增加 `notes.sort_order`（手动拖动排序）。
 const SCHEMA_VERSION: i64 = 2;
-const MAX_VERSIONS: i64 = 5;
+
+/// 历史版本的分层保留档位（由近及远）。**顺序即优先级**。
+///
+/// 原来是「只留最近 5 版」，配合 3 分钟合并窗口，最多覆盖约 15 分钟 ——
+/// 用户想找回「一小时前那段完整的话」时，5 版早已被后续编辑挤光。
+/// 单纯把上限调大不行：那样一晚上能堆几百版，磁盘和查询都跟着涨，
+/// 而且最近的粒度反而不如分层设计。
+///
+/// 现在的策略是**越近越密、越远越疏**：
+///   10 分钟内 全留（刚改完想立刻反悔）
+///   1 小时内  每 5 分钟一版（找回"刚才那段"）
+///   12 小时内 每 30 分钟一版（找回"上午/下午写的"）
+///   7 天内    每 4 小时一版（找回"前天那版"）
+///   30 天内   每天一版（找回"上周那版"）
+///   更久远的删掉（再往前的属于归档需求，不该由便笺承担）
+///
+/// 每档只保留**该桶里最新的一条**，所以总条数有上界：
+/// 10 分钟档受合并窗口约束（十几条）+ 50 + 22 + 42 + 30 ≈ 150 条，
+/// 实际远小于此（不会一整天每 30 分钟都在编辑同一条便笺），
+/// 且 MAX_VERSIONS 再兜一道硬顶。
+const VERSION_TIERS: &[(i64, i64)] = &[
+    // (窗口毫秒, 该窗口内的时间桶宽度)
+    //
+    // 桶宽要 >= 3 分钟的合并窗口（VERSION_MIN_GAP_MS）：否则一次编辑
+    // 产生的两个相邻版本（间隔恰好 3 分钟多）会落进不同桶，留着冗余；
+    // 桶宽 < 合并窗口时还会出现「同一段思考被拆成两条」。
+    (10 * 60 * 1000, 0),              // 10 分钟内：全留（刚改完想立刻反悔）
+    (60 * 60 * 1000, 5 * 60 * 1000),  // 1 小时内：每 5 分钟一版
+    (12 * 60 * 60 * 1000, 30 * 60 * 1000), // 12 小时内：每 30 分钟一版
+    (7 * 24 * 60 * 60 * 1000, 4 * 60 * 60 * 1000), // 7 天内：每 4 小时一版
+    (30 * 24 * 60 * 60 * 1000, 24 * 60 * 60 * 1000), // 30 天内：每天一版
+];
+
+/// 版本表的总条数上限。分层窗口已经让条数有界，这里再加一道硬顶：
+/// 极端的"一直在编辑同一条便笺"场景下，10 分钟全留档也会累积；
+/// 硬顶保证任何情况下查询与磁盘都不会失控。
+const MAX_VERSIONS: i64 = 150;
 
 /// 两次版本快照之间的最小间隔。
 ///
@@ -724,18 +760,117 @@ impl Db {
             "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
             params![note_id, content, now],
         )?;
-        // 只保留最近 5 版
-        conn.execute(
-            "DELETE FROM versions WHERE note_id = ?1 AND id NOT IN (
-                SELECT id FROM versions WHERE note_id = ?1
-                ORDER BY created_at DESC, id DESC LIMIT ?2
-             )",
-            params![note_id, MAX_VERSIONS],
+        Self::prune_versions(conn, note_id)?;
+        Ok(())
+    }
+
+    /// 按分层档位裁剪版本。
+    ///
+    /// 时间基准取**最新那一版**而不是"现在"：如果用户半小时没编辑，
+    /// "现在"会比所有版本都新很多，按它算窗口会把每一条都划进很老的档位，
+    /// 于是刚留下的一版也会被当成年纪很大的旧版删掉。
+    /// 以最新版为锚点，窗口的含义才是「相对最近一次编辑」——
+    /// 这也正是用户说「一小时前那版」时脑子里的距离。
+    fn prune_versions(conn: &Connection, note_id: &str) -> AppResult<()> {
+        // 把这条便笺的所有版本按时间倒序取出来（只取 id 与时间，不取正文：
+        // 正文可能几十 KB，裁剪用不上，白读一遍是浪费）。
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at FROM versions
+             WHERE note_id = ?1 ORDER BY created_at DESC, id DESC",
         )?;
+        let all: Vec<(i64, i64)> = stmt
+            .query_map(params![note_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        if all.is_empty() {
+            return Ok(());
+        }
+
+        // 逐条判定「留还是删」。
+        //
+        // 判定方式：对每一条，找出它落在哪个档位（按**相对最新版的年龄**），
+        // 再看它是不是该档位、该时间桶里**最新**的那一条。是则留，否则删。
+        //
+        // 两个关键设计：
+        //
+        // 1. **桶按绝对时间算，不按年龄算**。若用 `age / interval`，
+        //    每插入一版锚点就往前移，所有桶号跟着漂 —— 上一次判定为
+        //    "桶里最新"的那条，这一次可能落到别的桶里，而它原本所在的桶
+        //    又冒出一个"最新"。反复裁几次，保留集会被切得七零八落，
+        //    时间跨度比固定 5 版还短（实测 6 分钟间隔存 40 次只剩 60 分钟）。
+        //    改用 `created_at / interval`，桶边界钉死在挂钟上，
+        //    同一版每次判定的桶号都一样，裁剪才是稳定的。
+        //
+        // 2. **遍历按时间倒序，第一次遇到的即该桶最新**，所以只需记住
+        //    桶号、不需要比较年龄，更不需要回过头删掉先前放进来的那条。
+        //    早期版本用 `age / interval` 又要比较、又要回删，
+        //    复杂度上去了反而错得更隐蔽。
+        //
+        // 档位窗口仍按「相对最新版」的年龄算：用户说"一小时前那版"时，
+        // 指的就是相对最近一次编辑的距离，不是某个绝对时刻。
+        let anchor = all[0].1;
+        let mut keep: Vec<(i64, i64)> = Vec::new();
+        let mut seen_bucket: std::collections::HashSet<(usize, i64)> =
+            std::collections::HashSet::new();
+
+        for (id, created_at) in &all {
+            // 比锚点还新（同一毫秒插入的并列项）按 0 距离算
+            let age = (anchor - created_at).max(0);
+
+            // 找第一个装得下它的档位
+            let Some((tier_idx, (_, interval))) = VERSION_TIERS
+                .iter()
+                .enumerate()
+                .find(|(_, (window, _))| age < *window)
+            else {
+                continue; // 超出最外档 → 删
+            };
+
+            // 全留档（interval == 0）：这个窗口里每一条都要
+            if *interval == 0 {
+                keep.push((*id, *created_at));
+                continue;
+            }
+
+            // 其余档位按绝对时间桶去重
+            let bucket = (tier_idx, created_at.div_euclid(*interval));
+            if seen_bucket.insert(bucket) {
+                keep.push((*id, *created_at));
+            }
+        }
+
+        // 硬顶：极端情况下（长时间不间断编辑）桶数仍可能超限，
+        // 按时间从新到旧截断。
+        keep.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+        keep.truncate(MAX_VERSIONS as usize);
+
+        // 一条都不用删就别写这次事务
+        if keep.len() == all.len() {
+            return Ok(());
+        }
+
+        // 批量删除：NOT IN 一次搞定，避免逐条 DELETE 的往返开销
+        let placeholders = std::iter::repeat("?")
+            .take(keep.len().max(1))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("DELETE FROM versions WHERE note_id = ?1 AND id NOT IN ({placeholders})");
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(note_id.to_string())];
+        for (id, _) in &keep {
+            params_vec.push(Box::new(*id));
+        }
+        let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
+        conn.execute(&sql, refs.as_slice())?;
         Ok(())
     }
 
     pub fn versions(&self, note_id: &str) -> AppResult<Vec<VersionItem>> {
+        // 不再套 LIMIT：分层裁剪已经把条数约束在 MAX_VERSIONS 以内，
+        // 再套一层 LIMIT 会让「分层留下 30 天档那几条」在界面上看不见 ——
+        // 那正是这次改造要解决的问题（用户找不到一小时前的版本）。
+        // MAX_VERSIONS 作为硬顶仍在 prune_versions 里生效。
         let mut stmt = self.conn.prepare(
             "SELECT content, created_at FROM versions
              WHERE note_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2",
@@ -1292,26 +1427,194 @@ mod tests {
         assert_eq!(vs[0].content, "v6", "合并后的版本应是最后一次保存前的样子");
     }
 
-    /// 跨越时间窗口后，每次保存各自成版，且上限仍是 5 条。
+    /// 跨越时间窗口后每次保存各自成版，且**条数不会无限增长**。
     ///
-    /// `save_merges_within_gap_window` 测的是合并，
-    /// 这个测的是「合并之后 5 版上限这条防线还在」——
-    /// 两者是独立的约束，当初各自都单独出过问题，不能只测一个。
+    /// `save_merges_within_gap_window` 测的是合并，这个测的是合并之外那道防线。
+    /// v0.3.3 起上限不再是"固定 5 版"而是分层裁剪，所以断言改为：
+    /// 连续存 11 次后条数应该**明显多于 5** ——
+    /// 这正是这次改造的目标（5 版只覆盖 15 分钟，找不到一小时前的版本）。
+    ///
+    /// **步长必须大于桶宽**，这一条是踩出来的。最初这里每步只推
+    /// `VERSION_MIN_GAP_MS + 1s` = 181 秒，刚够跨过合并窗口，于是测试
+    /// 时而通过时而失败（单跑通、全量跑挂，报「实际 5 条」）。
+    /// 原因在于：这些版本都落在第二档（10 分钟~1 小时，5 分钟一桶），
+    /// 而 181 秒 < 300 秒，相邻两版**是否同桶取决于运行那一刻的挂钟对齐**——
+    /// 大约六成概率同桶，被去重掉一条，只剩 5 条。
+    /// 那次去重是**设计如此**（这一档本来就每 5 分钟留一版），不是缺陷；
+    /// 错的是测试把条数断言压在了一个随时刻漂移的量上。
+    /// 步长取 6 分钟 > 5 分钟桶宽，由 `div_euclid` 的性质可知相邻两版
+    /// 必然落在不同桶，条数就与挂钟无关了。
     #[test]
-    fn save_keeps_versions() {
+    fn save_keeps_versions_beyond_five() {
+        // 6 分钟：大于第二档 5 分钟的桶宽（见 VERSION_TIERS），
+        // 保证每一步都换桶；同时大于 3 分钟的合并窗口，保证真的新增一版。
+        const STEP_MS: i64 = 6 * 60 * 1000;
+        assert!(STEP_MS > VERSION_MIN_GAP_MS);
+        assert!(STEP_MS > 300_000, "步长必须大于第二档桶宽 5 分钟");
+
         let mut db = tmp_db();
         let n = db.create("v1", None, false).unwrap();
-        for i in 2..=7 {
+        for i in 2..=12 {
             // 每存一版就把已有的版本时间往前推，让下一次 save 落在窗口外
             db.save(&n.id, &format!("v{i}")).unwrap();
-            age_versions(&db, &n.id, VERSION_MIN_GAP_MS + 1000);
+            age_versions(&db, &n.id, STEP_MS);
         }
+        let vs = db.versions(&n.id).unwrap();
+        assert!(
+            vs.len() > 5,
+            "分层保留应留下 5 版以上（覆盖更久），实际 {} 条",
+            vs.len()
+        );
+        assert!(
+            vs.len() <= MAX_VERSIONS as usize,
+            "无论如何不该超过硬顶 {MAX_VERSIONS}，实际 {}",
+            vs.len()
+        );
+    }
+
+    /// 分层裁剪：近期密、远期疏。
+    ///
+    /// 直接用精确时间戳造数据，而不是靠 `save()` + `age_versions()`：
+    /// 后者会把**所有**版本一起往前推，得到的分布并不均匀，
+    /// 断言"跨度至少多少"会变成测测试桩本身的行为。
+    /// 这里要验的是剪裁规则，时间轴就得是可控的。
+    #[test]
+    fn prune_keeps_wide_time_span() {
+        let mut db = tmp_db();
+        let n = db.create("v1", None, false).unwrap();
+
+        // 造 120 版，间隔 6 分钟（跨度约 12 小时）
+        let now = chrono::Utc::now().timestamp_millis();
+        for i in 0..120 {
+            let at = now - (120 - i) * 6 * 60 * 1000;
+            db.conn
+                .execute(
+                    "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
+                    params![n.id, format!("第 {i} 版"), at],
+                )
+                .unwrap();
+        }
+        Db::prune_versions(&db.conn, &n.id).unwrap();
+
+        let vs = db.versions(&n.id).unwrap();
+        assert!(!vs.is_empty());
+
+        let newest = vs.iter().map(|v| v.created_at).max().unwrap();
+        let oldest = vs.iter().map(|v| v.created_at).min().unwrap();
+        let span_min = (newest - oldest) / 1000 / 60;
+
+        // 旧实现（5 版 × 3 分钟合并窗口）最多覆盖 15 分钟。
+        // 这里要求至少 10 小时，即基本保住 12 小时的编辑历史。
+        assert!(
+            span_min >= 600,
+            "版本时间跨度只有 {span_min} 分钟，覆盖不到 10 小时（共 {} 条）",
+            vs.len()
+        );
+        assert!(vs.len() <= MAX_VERSIONS as usize, "不该突破硬顶");
+        // 越近越密：最近 10 分钟内的应比最远 10 分钟内的密
+        let recent = vs.iter().filter(|v| newest - v.created_at < 10 * 60 * 1000).count();
+        let ancient = vs
+            .iter()
+            .filter(|v| newest - v.created_at > 11 * 3600 * 1000)
+            .count();
+        assert!(
+            recent >= ancient,
+            "近期应不比远期稀疏：近 {recent} 条 vs 远 {ancient} 条"
+        );
+    }
+
+    /// 超出最外档（30 天）的版本会被清掉。
+    ///
+    /// 没有这条，分层就成了"只加不删"：用户几个月前的一堆版本永远堆在表里。
+    #[test]
+    fn prune_drops_versions_older_than_last_tier() {
+        let mut db = tmp_db();
+        let n = db.create("v1", None, false).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        // 三条：60 天前（该删）、1 天前（该留）、刚刚（该留）
+        for (content, age_days) in [("很久以前", 60i64), ("昨天", 1), ("刚刚", 0)] {
+            db.conn
+                .execute(
+                    "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
+                    params![n.id, content, now - age_days * 24 * 60 * 60 * 1000],
+                )
+                .unwrap();
+        }
+        Db::prune_versions(&db.conn, &n.id).unwrap();
+
+        let vs = db.versions(&n.id).unwrap();
+        let kept: Vec<&str> = vs.iter().map(|v| v.content.as_str()).collect();
+        assert!(
+            !kept.contains(&"很久以前"),
+            "60 天前的版本应被清掉，实际还在：{kept:?}"
+        );
+        assert!(kept.contains(&"昨天"), "1 天前的版本应保留，实际：{kept:?}");
+        assert!(kept.contains(&"刚刚"), "最新版必须保留，实际：{kept:?}");
+    }
+
+    /// 少量版本（都在最内档内）一条都不该被删。
+    ///
+    /// 这是最容易被写坏的边界：分层逻辑若把"10 分钟内全留"写成
+    /// "10 分钟内只留一条"，用户刚改完想反悔一步会发现历史是空的。
+    #[test]
+    fn prune_keeps_all_within_innermost_tier() {
+        let mut db = tmp_db();
+        let n = db.create("v1", None, false).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        // 4 版都在最内档（10 分钟）内
+        for i in 0..4 {
+            db.conn
+                .execute(
+                    "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
+                    params![n.id, format!("第 {i} 版"), now - i * 60 * 1000],
+                )
+                .unwrap();
+        }
+        Db::prune_versions(&db.conn, &n.id).unwrap();
+
         let vs = db.versions(&n.id).unwrap();
         assert_eq!(
             vs.len(),
-            MAX_VERSIONS as usize,
-            "版本表应裁到 {MAX_VERSIONS} 条，实际 {}",
+            4,
+            "最内档内的版本应全部保留，实际只留了 {} 条",
             vs.len()
+        );
+    }
+
+    /// 恢复后版本表也必须被裁剪。
+    ///
+    /// `save()` 插入后走 `push_version` → 裁剪，`restore_version()` 是另一条
+    /// 独立的写入路径，当初就漏过这一步。因为 `versions()` 曾经自带
+    /// `LIMIT 5`，界面上永远只看到 5 条，**从 UI 完全看不出异常** ——
+    /// 只有直接数表里的行才会暴露：反复「恢复旧版本」会让这张表一直长。
+    ///
+    /// 现在 `versions()` 不再截断（分层已经约束了条数），所以这条更关键：
+    /// 一旦裁剪漏了，界面会直接显示几百条。
+    #[test]
+    fn restore_version_keeps_versions() {
+        let mut db = tmp_db();
+        let n = db.create("v1", None, false).unwrap();
+        for i in 2..=7 {
+            db.save(&n.id, &format!("v{i}")).unwrap();
+        }
+        // 反复恢复到最早的那一版，每恢复一次就多插一条版本记录
+        for _ in 0..40 {
+            db.restore_version(&n.id, "v1").unwrap();
+        }
+
+        let rows: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM versions WHERE note_id = ?1",
+                params![n.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            rows <= MAX_VERSIONS,
+            "版本表涨到 {rows} 条，超过硬顶 {MAX_VERSIONS}，restore_version 没有裁剪"
         );
     }
 
@@ -1331,38 +1634,6 @@ mod tests {
         assert!(
             after > before,
             "连续恢复应新增版本，实际 {before} → {after}（被窗口合并了）"
-        );
-    }
-
-    /// 恢复到历史版本之后，版本表也必须守住 5 版上限。
-    ///
-    /// `save()` 插入后会顺手 DELETE 掉超额的，`restore_version()` 是另一条
-    /// 独立的写入路径，当初漏了这一步。因为 `versions()` 查询自带
-    /// `LIMIT 5`，界面上永远只看到 5 条，**从 UI 完全看不出异常** ——
-    /// 只有直接数表里的行才会暴露：反复「恢复旧版本」会让这张表一直长。
-    #[test]
-    fn restore_version_keeps_versions() {
-        let mut db = tmp_db();
-        let n = db.create("v1", None, false).unwrap();
-        for i in 2..=7 {
-            db.save(&n.id, &format!("v{i}")).unwrap();
-        }
-        // 反复恢复到最早的那一版，每恢复一次就多插一条版本记录
-        for _ in 0..6 {
-            db.restore_version(&n.id, "v1").unwrap();
-        }
-
-        let rows: i64 = db
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM versions WHERE note_id = ?1",
-                params![n.id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            rows, MAX_VERSIONS,
-            "版本表涨到 {rows} 条，restore_version 没有裁剪"
         );
     }
 

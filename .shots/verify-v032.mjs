@@ -1,11 +1,12 @@
 /**
  * 本轮（v0.3.2）改动的视觉与交互核对。
  *
- * 覆盖四件事，都是 jsdom 测不出来的（没有布局引擎、没有真实字体解码）：
+ * 覆盖五件事，都是 jsdom 测不出来的（没有布局引擎、没有真实字体解码）：
  *   1. 空状态图标是否与文字水平居中
  *   2. 待办按钮的徽标位置是否贴在图标角上（不是跑到工具条右侧）
  *   3. 待办抽屉能否打开、条目结构与进度条是否正确
  *   4. Ctrl+Enter 是否把当前行变成待办，而不是往下插一行
+ *   5. 选中多行时 Ctrl+Enter 是否每一行都变待办（真实选区，非模拟）
  *
  * 用法：node .shots/verify-v032.mjs
  */
@@ -346,6 +347,70 @@ const main = async () => {
   }
   await cdp.shot('v032-5-ctrlenter')
 
+  /* ---------- 5b. Ctrl+Enter：选中多行，每行都变待办 ---------- */
+  console.log('\n--- 5b. Ctrl+Enter 多行选区 ---')
+  // 上一段只验了单行。选中多行时若只看 selectionStart，就只有第一行被改造，
+  // 用户最自然的用法（框住三行记事，一次全变待办）会静默少做两行。
+  const multiBefore = `第一行记事\n第二行记事\n- [x] 已经是待办\n第四行记事`
+  await cdp.eval(`(() => {
+    const ta = document.querySelector('#edBody');
+    if (!ta) return 'no textarea';
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    setter.call(ta, ${JSON.stringify(multiBefore)});
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    return 'ok';
+  })()`)
+  await sleep(1000)
+
+  const multi = await cdp.eval(`(() => {
+    const ta = document.querySelector('#edBody');
+    if (!ta) return { err: 'no textarea' };
+    ta.focus();
+    // 真实多行选区：从第一行行首开始，框到第三行末尾（跨 3 行，中间那行是已待办）
+    const from = 0;
+    const to = ta.value.indexOf('已经是待办') + '已经是待办'.length;
+    ta.setSelectionRange(from, to);
+    const selBefore = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }));
+    return { from, to, selBefore };
+  })()`)
+  await sleep(700)
+
+  const multiAfter = await cdp.eval(`(() => {
+    const ta = document.querySelector('#edBody');
+    if (!ta) return { err: 'no textarea' };
+    return {
+      value: ta.value,
+      lines: ta.value.split('\\n'),
+      sel: ta.value.slice(ta.selectionStart, ta.selectionEnd),
+      selLen: ta.selectionEnd - ta.selectionStart,
+      focused: document.activeElement === ta,
+    };
+  })()`)
+
+  if (multi.err || multiAfter.err) {
+    check('Ctrl+Enter 多行改造', false, multi.err || multiAfter.err)
+  } else {
+    const L = multiAfter.lines
+    check('第 1 行变待办', L[0] === '- [ ] 第一行记事', JSON.stringify(L[0]))
+    check('第 2 行变待办', L[1] === '- [ ] 第二行记事', JSON.stringify(L[1]))
+    // 已是待办的行不能被叠成 "- [ ] - [x] ..."
+    check('已待办的行原样保留', L[2] === '- [x] 已经是待办', JSON.stringify(L[2]))
+    // 选区之外的第四行不能被波及
+    check('选区外的行不受影响', L[3] === '第四行记事', JSON.stringify(L[3]))
+    check('行数没变', L.length === 4, `${L.length} 行`)
+    // 改造后选区仍框住这三行，用户能接着连续操作（比如再按 Ctrl+Enter 之外的键）
+    check(
+      '改造后选区仍框住这三行',
+      multiAfter.selLen > 0 &&
+        multiAfter.sel.startsWith('- [ ] 第一行记事') &&
+        multiAfter.sel.includes('- [x] 已经是待办'),
+      JSON.stringify(multiAfter.sel.slice(0, 40)),
+    )
+    check('焦点仍在正文', multiAfter.focused)
+  }
+  await cdp.shot('v032-5b-multiline')
+
   /* ---------- 6. 字体区 ---------- */
   console.log('\n--- 6. 字体设置 ---')
   await cdp.eval(`(() => {
@@ -380,6 +445,92 @@ const main = async () => {
     check('预设选项齐全', fontUI.opts.length >= 5, `${fontUI.opts.length} 个选项`)
   }
   await cdp.shot('v032-6-fonts')
+
+  /* ---------- 6b. 字体探测：真的能测出本机有没有某个字体 ----------
+   *
+   * 这段只能在真 WebView2 里跑 —— jsdom 没有 canvas 布局引擎，
+   * 单测那边是靠假 canvas 验逻辑，这里验的是「浏览器真的按宽度区分出来了」。
+   */
+  console.log('\n--- 6b. 字体探测 ---')
+  const detect = await cdp.eval(`(async () => {
+    // 直接调用应用里那份探测代码，不再在这里抄一遍。
+    // 抄一份的后果是踩过的：源码里族名加引号的修复没有同步到脚本，
+    // 脚本继续把哨兵名当裸标识符写进 font 简写，被浏览器静默丢弃，
+    // 两次测量都落在默认字体上 —— 于是「微软雅黑未安装」这种假故障
+    // 在修好产品代码之后仍然报红。验的必须是被测对象本身。
+    if (typeof __nbHasLocalFont !== 'function') return { err: '探测器未暴露' };
+    const r = (f) => __nbHasLocalFont(f);
+    return {
+      ghost: r('绝对不存在的字体名-zzz-999'),
+      yahei: r('Microsoft YaHei'),
+      kaiti: r('LXGW WenKai'),
+      source: r('Source Han Sans SC'),
+      sys: r('Segoe UI'),
+    };
+  })()`)
+
+  if (detect.err) {
+    check('字体探测可用', false, detect.err)
+  } else {
+    // 这四种返回值的含义要分开看：
+    //   false —— 确定没装；true —— 确定装了；null —— 测不了，不表态。
+    // 全部返回 null 是最危险的一种「绿」：提示不会出现、下拉也不加字，
+    // 看着一切正常，其实探测链路整个是断的。所以要显式断言「至少能表态」。
+    check(
+      '探测器能对本机字体给出结论',
+      detect.ghost === false && detect.yahei === true,
+      `幽灵=${detect.ghost} 微软雅黑=${detect.yahei}`,
+    )
+
+    // 两档预设：只记录实测结论，不做真假断言 —— 跑测试的机器装没装都有可能
+    const verdict = (v) => (v === true ? '已装' : v === false ? '未装' : '测不了')
+    console.log(
+      `  实测：霞鹜文楷 ${verdict(detect.kaiti)}` +
+        ` / 思源黑体 ${verdict(detect.source)}` +
+        ` / Segoe UI ${verdict(detect.sys)}`,
+    )
+
+    // 页面上的提示必须与实测一致：这是「探测 → 界面」这条链路是否接对了的验证
+    const ui = await cdp.eval(`(async () => {
+      const sel = document.querySelector('.sel');
+      if (!sel) return { err: 'no select' };
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      // 切到霞鹜文楷，看提示出不出来
+      setter.call(sel, 'kaiti');
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 600));
+      const warn = document.querySelector('.font-warn');
+      const opt = [...sel.options].find(o => o.value === 'kaiti');
+      return {
+        warnShown: !!warn,
+        warnText: warn ? warn.textContent : null,
+        optText: opt ? opt.textContent : null,
+      };
+    })()`)
+
+    if (ui.err) {
+      check('字体提示联动', false, ui.err)
+    } else {
+      const installed = detect.kaiti === true
+      check(
+        '提示是否出现与实测一致',
+        ui.warnShown === !installed,
+        `实测${installed ? '已装' : '未装'}，提示${ui.warnShown ? '出现' : '未出现'}`,
+      )
+      if (ui.warnShown) {
+        check('提示里写明了字体名', (ui.warnText || '').includes('霞鹜文楷'))
+        check('提示里给了下载地址', (ui.warnText || '').includes('github.com'))
+        check('提示里有导入入口', (ui.warnText || '').includes('导入'))
+      }
+      // 下拉文案也要跟着实测走，不能永远挂着「需自行安装」
+      check(
+        '下拉文案与实测一致',
+        installed ? !(ui.optText || '').includes('需自行安装') : (ui.optText || '').includes('需自行安装'),
+        JSON.stringify(ui.optText),
+      )
+    }
+    await cdp.shot('v032-6b-font-detect')
+  }
 
   /* ---------- 汇总 ---------- */
   console.log('\n========== 汇总 ==========')

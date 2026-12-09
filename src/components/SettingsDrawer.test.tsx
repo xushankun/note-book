@@ -59,6 +59,22 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
   open: (...a: unknown[]) => dlg.open(...a),
 }))
 
+/* 字体探测默认一律返回 null（=测不了），于是提示不出现。
+ *
+ * 这是**有意的默认值**：jsdom 没有 canvas 布局引擎，真实探测路径下
+ * 每一档都会拿到 null。把它写死成 null 而不是让它自己跑，
+ * 是为了让"提示不出现"这件事由测试显式控制 —— 需要它出现的用例
+ * 用 mockDetect 指定返回值，一目了然。
+ */
+const detect = vi.hoisted(() => ({ presetAvailable: vi.fn() }))
+vi.mock('../lib/fontDetect', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../lib/fontDetect')>()
+  return {
+    ...real,
+    presetAvailable: (...a: unknown[]) => detect.presetAvailable(...a),
+  }
+})
+
 const settings = (over: Partial<Settings> = {}): Settings => ({
   theme: 'system',
   fontSize: 'md',
@@ -135,6 +151,8 @@ function renderSettings(
 }
 
 beforeEach(() => {
+  // 默认：探测不可用 → 所有提示都不出现。需要提示的用例自行 mockDetect。
+  detect.presetAvailable.mockReset().mockReturnValue(null)
   api.updateSettings.mockReset().mockResolvedValue(null)
   api.getSettings.mockReset().mockResolvedValue(settings())
   api.exportAll.mockReset().mockResolvedValue(12)
@@ -826,5 +844,118 @@ describe('SettingsDrawer 自导入字体', () => {
     fireEvent.click(screen.getByText('删除'))
     await waitFor(() => expect(toasts.length).toBeGreaterThan(0))
     expect(toasts[0]?.[0]).toContain('删除失败')
+  })
+})
+
+/* ---------- 预设字体未安装的提示 ----------
+ *
+ *  背景：思源黑体、霞鹜文楷 Windows 不预装。选中它们时浏览器静默回退到
+ *  系统字体 —— 界面照常可读，用户看到的是「设置点了没反应」，
+ *  很容易当成应用坏了。v0.3.2 只在下拉里写了「需自行安装」，
+ *  但那是**选项文案**：用户选了之后仍然没有任何反馈。
+ *
+ *  v0.3.3 补的这条提示要解决的就是「选了之后」那一步：
+ *  当场说明「你看到的不是这个字体」，并给出装法。
+ *
+ *  这里的测试盯三件事：
+ *   1. 真没装时才出现（不能误报，否则用户去折腾一个正常的设置）
+ *   2. 测不了（null）时不出现（宁可不说，也不污蔑）
+ *   3. 下拉里的文案随实测结果变化（装了之后不该还挂着「需自行安装」）
+ */
+
+/** 让探测对指定档位给出结论，其余档位都说「测不了」。 */
+function mockDetect(map: Record<string, boolean | null>) {
+  detect.presetAvailable.mockImplementation((k: string) => map[k] ?? null)
+}
+
+describe('SettingsDrawer 预设字体未安装提示', () => {
+  it('选中的预设本机没有 → 说清楚现在用的是系统字体', () => {
+    mockDetect({ kaiti: false })
+    const { container } = renderSettings(settings({ fontFamily: 'kaiti' }))
+
+    const warn = container.querySelector('.font-warn')
+    expect(warn).toBeTruthy()
+    expect(warn!.textContent).toContain('霞鹜文楷')
+    // 必须说「现在用的是系统字体」——只说"未安装"用户不知道界面为什么没变
+    expect(warn!.textContent).toContain('系统字体')
+  })
+
+  it('提示里给出下载地址与导入入口', () => {
+    mockDetect({ source: false })
+    const { container } = renderSettings(settings({ fontFamily: 'source' }))
+    const warn = container.querySelector('.font-warn')!
+
+    // 只说"没有"不够，用户下一步会问"那我装哪个"
+    expect(warn.textContent).toContain('github.com')
+    // 「导入字体」这条路径不用装进系统，比让用户去改系统字体省事
+    expect(warn.textContent).toContain('导入')
+  })
+
+  it('导入按钮能直接唤起选文件', async () => {
+    mockDetect({ source: false })
+    dlg.open.mockResolvedValue(null)
+    const { container } = renderSettings(settings({ fontFamily: 'source' }))
+
+    const btn = [...container.querySelectorAll('.font-warn button')].find((b) =>
+      b.textContent?.includes('导入'),
+    )!
+    fireEvent.click(btn)
+
+    await waitFor(() => expect(dlg.open).toHaveBeenCalled())
+  })
+
+  it('本机装了就不提示（不能误报）', () => {
+    mockDetect({ kaiti: true })
+    const { container } = renderSettings(settings({ fontFamily: 'kaiti' }))
+    expect(container.querySelector('.font-warn')).toBeNull()
+  })
+
+  it('探测不可用（null）时不提示', () => {
+    // 返回 false 会让用户去折腾一个本来正常的设置，代价比"少说一句"大
+    mockDetect({ kaiti: null })
+    const { container } = renderSettings(settings({ fontFamily: 'kaiti' }))
+    expect(container.querySelector('.font-warn')).toBeNull()
+  })
+
+  it('没选中的档位不提示 —— 只针对当前生效的那一档', () => {
+    // 用户选了别的字体时，不该被"思源黑体没装"分散注意力
+    mockDetect({ kaiti: false, source: false })
+    const { container } = renderSettings(settings({ fontFamily: 'yahei' }))
+    expect(container.querySelector('.font-warn')).toBeNull()
+  })
+
+  it('自导入字体不触发这条提示（它由「未加载」标记负责）', () => {
+    const { container } = renderSettings(settings({ fontFamily: 'custom:f1' }), undefined, {
+      fonts: [fontEntry()],
+      ready: [],
+    })
+    // 自导入字体的"没准备好"是另一套语义（文件坏了/正在加载），
+    // 混用同一条提示会让用户去找一个根本不存在的下载页
+    expect(container.querySelector('.font-warn')).toBeNull()
+  })
+
+  describe('下拉文案随实测结果变化', () => {
+    it('测出没装 → 标「需自行安装」', () => {
+      mockDetect({ kaiti: false })
+      renderSettings()
+      const opt = screen.getByRole('option', { name: /霞鹜文楷/ })
+      expect(opt.textContent).toContain('需自行安装')
+    })
+
+    it('测出装了 → 不再标「需自行安装」', () => {
+      mockDetect({ kaiti: true })
+      renderSettings()
+      const opt = screen.getByRole('option', { name: /霞鹜文楷/ })
+      // 用户装了之后这里还挂着一句"需自行安装"，等于告诉他没装
+      expect(opt.textContent).not.toContain('需自行安装')
+    })
+
+    it('测不了 → 保留中性说法，不乱下结论', () => {
+      mockDetect({})
+      renderSettings()
+      const opt = screen.getByRole('option', { name: /霞鹜文楷/ })
+      expect(opt.textContent).toContain('霞鹜文楷')
+      expect(opt.textContent).not.toContain('需自行安装')
+    })
   })
 })

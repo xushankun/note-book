@@ -263,14 +263,20 @@ export function Editor({
    *
    *  用 requestAnimationFrame 而不是直接设：此刻 DOM 里的 value 还是旧的，
    *  要等这一帧提交完才能按新文本算位置。 */
-  const applyEdit = (r: EditResult) => {
+  const applyEdit = (r: EditResult, selectionFrom?: number) => {
     setDraft(r.content)
     autosave.onChange(r.content)
     actions.patchCurrent({ content: r.content })
     requestAnimationFrame(() => {
       const el = bodyRef.current
       if (!el) return
-      el.setSelectionRange(r.caret, r.caret)
+      // selectionFrom 有值时保留一段选区（多行改造后仍框住原内容），
+      // 否则折叠成单个光标。
+      if (selectionFrom !== undefined && selectionFrom < r.caret) {
+        el.setSelectionRange(selectionFrom, r.caret)
+      } else {
+        el.setSelectionRange(r.caret, r.caret)
+      }
       revealCaret(el, r.content, r.caret)
     })
   }
@@ -312,13 +318,17 @@ export function Editor({
       }
     }
 
-    // Ctrl+Enter 把光标所在行改造成待办。
-    // 已经是待办行就返回 null —— 这时放行让浏览器处理，不吞掉用户的按键。
+    // Ctrl+Enter 把光标所在行（或选区内每一行）改造成待办。
+    // 全部行都已是待办时返回 null —— 这时放行让浏览器处理，不吞掉用户的按键。
     if (mod && e.key === 'Enter') {
-      const r = makeLineTodo(draft, caret)
+      const selStart = el.selectionStart
+      const selEnd = el.selectionEnd
+      const r = makeLineTodo(draft, selStart, selEnd)
       if (r) {
         e.preventDefault()
-        applyEdit(r)
+        // 有选区时选区仍框住原内容：起点不变（行首没动过），终点跟着右移。
+        // 无选区时传 undefined，光标折叠到 r.caret。
+        applyEdit(r, selEnd > selStart ? selStart : undefined)
         return
       }
     }
