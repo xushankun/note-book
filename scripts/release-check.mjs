@@ -43,7 +43,13 @@ const cargoVersion = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1]
 const lockText = fs.readFileSync(path.join(ROOT, 'src-tauri/Cargo.lock'), 'utf8')
 // 只认 notes-book 自己那一条。把全文里的版本号一起替换是错的 ——
 // Cargo.lock 里还有几十个依赖的 0.1.x，改错一个就会让 --locked 校验失败。
-const lockVersion = lockText.match(/\[\[package\]\]\nname = "notes-book"\nversion = "([^"]+)"/)?.[1]
+//
+// 正则用 \r?\n 而不是 \n：Windows 上 cargo 重写 Cargo.lock 时用的是 CRLF，
+// 而这个脚本读的是**工作区文件**（不是 git 里的副本）。`.` 在 JS 正则里不
+// 匹配 \r，于是 `\[\[package\]\]\n` 会一路匹配失败，报成"读不到版本号"——
+// 一个纯换行符导致的假故障，排查时要先怀疑编码，很浪费时间。
+// 注：CRLF 本身对仓库无害，.gitattributes 的 eol=lf 会在提交时转成 LF。
+const lockVersion = lockText.match(/\[\[package\]\]\r?\nname = "notes-book"\r?\nversion = "([^"]+)"/)?.[1]
 
 const versions = {
   'package.json': pkgVersion,
