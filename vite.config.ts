@@ -28,5 +28,15 @@ export default defineConfig({
     sourcemap: false,
     outDir: 'dist',
     emptyOutDir: true,
+    // 两个入口：主窗（index.html）与桌面贴纸窗（sticker.html）。
+    //
+    // 贴纸窗做成独立页面而不是给主窗挂 `?mode=sticker`：贴纸最多同时开 8 个，
+    // 每个都是独立 WebView2 进程，让它只加载自己需要的代码能省下可观的常驻内存。
+    rollupOptions: {
+      input: {
+        main: fileURLToPath(new URL('./index.html', import.meta.url)),
+        sticker: fileURLToPath(new URL('./sticker.html', import.meta.url)),
+      },
+    },
   },
 })

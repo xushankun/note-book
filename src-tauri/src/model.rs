@@ -51,6 +51,18 @@ pub struct Note {
 ///
 /// `deleted_at` 透传给前端：便笺进了回收站时窗口要关，但记录保留 ——
 /// 用户从回收站恢复后贴纸应当自动回来，而不是让他重新贴一遍。
+/// 贴纸窗勾掉一条待办后的结果。
+///
+/// 直接带回新正文：贴纸窗据此就地重渲染，不必再发一次 get_note。
+/// 同时广播给主窗（见命令层），主窗只需刷新列表里的待办计数。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickerToggle {
+    /// 这一行翻完之后是否已完成。
+    pub done: bool,
+    pub content: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StickerRow {

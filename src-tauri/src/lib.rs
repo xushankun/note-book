@@ -7,6 +7,7 @@ mod commands;
 mod core;
 mod error;
 mod model;
+mod sticker_window;
 mod tray;
 
 /// 命令层的行为测试。放这里而不是 tests/ 目录，因为 core / error 都是
@@ -27,6 +28,16 @@ use crate::core::db::Db;
 /// 引入那层耦合。
 pub static SILENT_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 进程是否正在退出。
+///
+/// 用来区分「用户主动关掉贴纸窗」与「应用退出时窗口被一起销毁」：
+/// 前者要连数据库记录一起删（关掉就是真的不再贴了），后者必须保留记录
+/// （下次启动还要贴回来）。
+///
+/// 不区分的话，退出应用会把所有贴纸记录清空 —— 用户下次开机会发现
+/// 自己贴的便笺全没了，而且没有任何提示。
+pub static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 全局应用状态。数据库连接放在 Mutex 里，
 /// 因为 rusqlite::Connection 不是 Sync，且写操作需要串行化。
 pub struct AppState {
@@ -45,6 +56,14 @@ pub struct AppState {
     /// 一个便笺最多一个贴纸窗，用 note_id 比用 label 少一次解析。
     /// 关窗时会移除对应键，不留垃圾。
     pub sticker_flush: Mutex<std::collections::HashMap<String, i64>>,
+    /// 主窗当前正在看的便笺 id。
+    ///
+    /// 贴纸窗用它判断自己能不能写：主窗正开着同一条时，贴纸降为只读。
+    /// 这不是洁癖 —— 主窗的正文在它自己的 React state 里，贴纸若同时改同一条，
+    /// 主窗下一次自动保存会用旧文本把贴纸的改动覆盖掉，而且两边都不报错。
+    ///
+    /// 放在内存而不是数据库：这是「此刻谁在看什么」，进程退出就该忘掉。
+    pub active_note: Mutex<Option<String>>,
 }
 
 /// 单实例 + 托盘 + 关窗隐藏 + 窗口尺寸持久化。
@@ -96,6 +115,7 @@ pub fn run() {
                 db: Mutex::new(db),
                 installer_child: Mutex::new(None),
                 sticker_flush: Mutex::new(std::collections::HashMap::new()),
+                active_note: Mutex::new(None),
             });
 
             // 清掉「已经装过」的更新缓存。
@@ -137,6 +157,11 @@ pub fn run() {
 
             tray::setup_tray(&handle)?;
             tray::restore_window(&handle, restore);
+
+            // 恢复上次贴在桌面上的便笺。
+            // 放在 restore_window 之后：主窗已经就位，贴纸相对它的布局才稳定。
+            // 内部会跳过软删的、清掉孤儿记录，并遵守数量上限。
+            crate::sticker_window::restore_all(&handle);
 
             // 注册全局快捷键。放在 restore_window 之后：此时已有主窗，
             // 万一用户第一时间按下热键也能正确唤出。
@@ -184,9 +209,22 @@ pub fn run() {
                             let _ = window.hide();
                         }
                         crate::core::window_policy::CloseAction::Destroy => {
-                            // 不 prevent，让默认行为销毁窗口。
-                            // 贴纸的几何信息在 destroy 之前补写一次（节流可能漏掉最后一次拖动）。
+                            // 先补写几何（节流可能漏掉最后一次拖动），
+                            // 再判断要不要连记录一起删。
                             crate::tray::flush_sticker_geometry(window.app_handle(), window.label());
+
+                            // 退出时窗口也会走到这里，但那时**不能**删记录 ——
+                            // 用户关应用的意图是「明天再开」，不是「撕掉所有贴纸」。
+                            if !crate::EXITING.load(std::sync::atomic::Ordering::SeqCst) {
+                                if let Some(note_id) =
+                                    crate::sticker_window::note_id_from_label(window.label())
+                                {
+                                    crate::sticker_window::forget_without_destroy(
+                                        window.app_handle(),
+                                        note_id,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -247,6 +285,18 @@ pub fn run() {
             commands::remove_font,
             commands::app_info,
             commands::frontend_ready,
+            // 桌面贴纸窗
+            commands::list_stickers,
+            commands::open_sticker,
+            commands::close_sticker,
+            commands::close_all_stickers,
+            commands::save_sticker_geometry,
+            commands::set_sticker_pinned,
+            commands::sticker_ready,
+            commands::sticker_can_write,
+            commands::set_active_note,
+            commands::toggle_sticker_todo,
+            commands::show_note_in_main,
             // 应用更新
             commands::check_update,
             commands::pending_update,

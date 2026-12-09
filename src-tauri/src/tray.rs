@@ -186,7 +186,7 @@ const HIDDEN_COORD_SENTINEL: i32 = -30000;
 ///
 /// 拿窗口当前的显示器列表逐个比对，而不是只信主显示器：双屏用户把窗口放在
 /// 副屏是常见用法，只校验主屏会把他精心摆的位置每次都重置掉。
-fn is_position_on_screen(w: &WebviewWindow, x: i32, y: i32) -> bool {
+pub(crate) fn is_position_on_screen(w: &WebviewWindow, x: i32, y: i32) -> bool {
     // 哨兵值直接否决，省一次显示器枚举
     if x <= HIDDEN_COORD_SENTINEL || y <= HIDDEN_COORD_SENTINEL {
         return false;

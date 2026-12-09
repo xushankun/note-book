@@ -18,7 +18,7 @@ export default defineConfig({
        *  1. 纯逻辑层（lib）必须 100%，用 glob 阈值硬卡 —— 改一行就得配测试。
        *  2. 其余（hooks / 组件 / App）只统计、不卡门槛。它们真正跑起来依赖
        *     WebView2 的真实 IPC、定时器和窗口事件，完整覆盖归 e2e
-       *     （.shots/e2e.mjs，53 条断言）。单测这边只覆盖「不依赖后端也能验证
+       *     （.shots/e2e.mjs 68 条、verify-v032.mjs 52 条、probe-sticker.mjs 22 条）。单测这边只覆盖「不依赖后端也能验证
        *     的交互」，硬凑到 100% 只会变成测 mock 的调用顺序，反而给假信心。
        *
        * 必须把 App.tsx 也列进来，否则「全 src 覆盖率」是假的 —— 那 685 行
@@ -57,6 +57,10 @@ export default defineConfig({
         'src/lib/fontDetect.ts',
         'src/lib/fontLoader.ts',
         'src/lib/api.ts',
+        /* 贴纸窗 label 的编解码。与 Rust 侧 window_policy 一一对应，
+         * 编错会让贴纸去查一条不存在的便笺（表现为整窗空白），
+         * 所以按 lib 层口径卡满。 */
+        'src/lib/stickerLabel.ts',
         'src/hooks/**/*.ts',
         'src/components/**/*.tsx',
         'src/App.tsx',
@@ -85,6 +89,7 @@ export default defineConfig({
          * 尤其重入那条：没有它测着，重复读文件的问题会一直潜伏。 */
         'src/lib/fontLoader.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/api.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
+        'src/lib/stickerLabel.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
       },
     },
   },

@@ -21,6 +21,15 @@ pub enum CloseAction {
 /// 将来若加第三个窗口类型（比如对比窗），不会被误当成贴纸。
 pub const STICKER_PREFIX: &str = "sticker-";
 
+/// 由便笺 id 生成贴纸窗 label。
+///
+/// 一条便笺最多一个贴纸窗 —— label 直接由 note_id 决定，
+/// 既保证幂等（重复贴同一条就是聚焦已有窗口），也让
+/// 「从 label 反推 note_id」成为可能（关窗回调里需要）。
+pub fn sticker_label(note_id: &str) -> String {
+    format!("{STICKER_PREFIX}{note_id}")
+}
+
 /// 从 label 反推便笺 id。不是贴纸窗就返回 None。
 pub fn note_id_of_label(label: &str) -> Option<&str> {
     let rest = label.strip_prefix(STICKER_PREFIX)?;
@@ -87,9 +96,9 @@ mod tests {
 
     #[test]
     fn label_roundtrip() {
-        // 生成 label 的方向由 sticker_label 负责（随建窗命令一起加），
-        // 这里只验解析方向：它是关窗/落盘两条路径的判据。
-        assert_eq!(note_id_of_label("sticker-n18ef"), Some("n18ef"));
+        let l = sticker_label("n18ef");
+        assert_eq!(l, "sticker-n18ef");
+        assert_eq!(note_id_of_label(&l), Some("n18ef"));
     }
 
     #[test]

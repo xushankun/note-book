@@ -1031,7 +1031,16 @@ impl Db {
     ///
     /// 用 INSERT OR IGNORE 而不是 REPLACE：重复贴同一条便笺时，
     /// 用户已经调好的位置和尺寸必须保留，不能被重置成默认值。
-    pub fn add_sticker(&self, note_id: &str, x: i64, y: i64, width: i64, height: i64) -> AppResult<()> {
+    /// `x`/`y` 传 None 表示「还没定位」——首次贴出来时由建窗逻辑挑落点，
+    /// 存成 NULL 让下次启动也知道「这一张没被用户挪过」。
+    pub fn add_sticker(
+        &self,
+        note_id: &str,
+        x: Option<i64>,
+        y: Option<i64>,
+        width: i64,
+        height: i64,
+    ) -> AppResult<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO stickers(note_id, x, y, width, height, always_on_top, created_at)
              VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6)",
@@ -2258,7 +2267,7 @@ mod tests {
     fn sticker_geometry_roundtrip() {
         let mut db = tmp_db();
         let n = db.create("要贴到桌面的一条", None, false).unwrap();
-        db.add_sticker(&n.id, 100, 200, 260, 300).unwrap();
+        db.add_sticker(&n.id, Some(100), Some(200), 260, 300).unwrap();
 
         let rows = db.list_stickers().unwrap();
         assert_eq!(rows.len(), 1);
@@ -2286,11 +2295,11 @@ mod tests {
     fn add_sticker_is_idempotent_and_keeps_geometry() {
         let mut db = tmp_db();
         let n = db.create("重复贴的一条", None, false).unwrap();
-        db.add_sticker(&n.id, 10, 20, 260, 300).unwrap();
+        db.add_sticker(&n.id, Some(10), Some(20), 260, 300).unwrap();
         db.save_sticker_geometry(&n.id, 500, 600, 280, 320)
             .unwrap();
         // 再贴一次
-        db.add_sticker(&n.id, 1, 2, 260, 300).unwrap();
+        db.add_sticker(&n.id, Some(1), Some(2), 260, 300).unwrap();
 
         let rows = db.list_stickers().unwrap();
         assert_eq!(rows.len(), 1, "一条便笺只能有一个贴纸记录");
@@ -2302,7 +2311,7 @@ mod tests {
     fn sticker_pin_can_be_toggled() {
         let mut db = tmp_db();
         let n = db.create("置顶开关", None, false).unwrap();
-        db.add_sticker(&n.id, 10, 20, 260, 300).unwrap();
+        db.add_sticker(&n.id, Some(10), Some(20), 260, 300).unwrap();
         assert!(db.list_stickers().unwrap()[0].always_on_top);
 
         db.set_sticker_pinned(&n.id, false).unwrap();
@@ -2319,8 +2328,8 @@ mod tests {
         let b = db.create("乙", None, false).unwrap();
         assert_eq!(db.count_stickers().unwrap(), 0);
 
-        db.add_sticker(&a.id, 0, 0, 260, 300).unwrap();
-        db.add_sticker(&b.id, 0, 0, 260, 300).unwrap();
+        db.add_sticker(&a.id, Some(0), Some(0), 260, 300).unwrap();
+        db.add_sticker(&b.id, Some(0), Some(0), 260, 300).unwrap();
         assert_eq!(db.count_stickers().unwrap(), 2);
 
         db.remove_sticker(&a.id).unwrap();
@@ -2338,7 +2347,7 @@ mod tests {
     fn trashed_note_keeps_sticker_row_but_marks_deleted() {
         let mut db = tmp_db();
         let n = db.create("会被扔进回收站的一条", None, false).unwrap();
-        db.add_sticker(&n.id, 10, 20, 260, 300).unwrap();
+        db.add_sticker(&n.id, Some(10), Some(20), 260, 300).unwrap();
 
         db.trash(&n.id).unwrap();
 
@@ -2355,7 +2364,7 @@ mod tests {
     fn purge_removes_sticker_row() {
         let mut db = tmp_db();
         let n = db.create("会被彻底删掉的一条", None, false).unwrap();
-        db.add_sticker(&n.id, 10, 20, 260, 300).unwrap();
+        db.add_sticker(&n.id, Some(10), Some(20), 260, 300).unwrap();
         db.trash(&n.id).unwrap();
 
         db.purge(&n.id).unwrap();
@@ -2367,7 +2376,7 @@ mod tests {
     fn empty_trash_removes_sticker_rows() {
         let mut db = tmp_db();
         let n = db.create("清空回收站", None, false).unwrap();
-        db.add_sticker(&n.id, 10, 20, 260, 300).unwrap();
+        db.add_sticker(&n.id, Some(10), Some(20), 260, 300).unwrap();
         db.trash(&n.id).unwrap();
 
         let n_gone = db.empty_trash().unwrap();
@@ -2380,8 +2389,8 @@ mod tests {
         let mut db = tmp_db();
         let n = db.create("留着的一条", None, false).unwrap();
         let gone = db.create("马上消失的一条", None, false).unwrap();
-        db.add_sticker(&n.id, 0, 0, 260, 300).unwrap();
-        db.add_sticker(&gone.id, 0, 0, 260, 300).unwrap();
+        db.add_sticker(&n.id, Some(0), Some(0), 260, 300).unwrap();
+        db.add_sticker(&gone.id, Some(0), Some(0), 260, 300).unwrap();
 
         // 绕过 purge 直接删 notes，制造孤儿记录（模拟备份恢复等路径）
         db.conn
@@ -2427,7 +2436,7 @@ mod tests {
 
         // stickers 表被重建，且能正常写入
         assert_eq!(db.count_stickers().unwrap(), 0);
-        db.add_sticker(&keep_id, 10, 20, 260, 300).unwrap();
+        db.add_sticker(&keep_id, Some(10), Some(20), 260, 300).unwrap();
         assert_eq!(db.count_stickers().unwrap(), 1);
 
         // 版本号确实升上去了

@@ -67,6 +67,19 @@ const api = vi.hoisted(() => ({
   exportNoteTxt: vi.fn(),
   importFiles: vi.fn(),
   restoreBackup: vi.fn(),
+  // 桌面贴纸窗。App 挂载报告「正在看哪条」（setActiveNote）会立刻调用它，
+  // 缺了会在**每一个**用例里抛 not a function —— 这也是它必须在这里的原因。
+  setActiveNote: vi.fn(async () => undefined),
+  listStickers: vi.fn(async () => []),
+  openSticker: vi.fn(async () => undefined),
+  closeSticker: vi.fn(async () => undefined),
+  closeAllStickers: vi.fn(async () => undefined),
+  saveStickerGeometry: vi.fn(async () => undefined),
+  setStickerPinned: vi.fn(async () => undefined),
+  stickerReady: vi.fn(async () => undefined),
+  stickerCanWrite: vi.fn(async () => true),
+  toggleStickerTodo: vi.fn(),
+  showNoteInMain: vi.fn(async () => undefined),
 }))
 vi.mock('./lib/api', () => ({ api }))
 

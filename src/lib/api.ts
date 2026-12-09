@@ -13,6 +13,8 @@ import type {
   PendingUpdate,
   RestoreResult,
   Settings,
+  StickerRow,
+  StickerToggle,
   UpdateCheck,
   VersionItem,
 } from '../types'
@@ -180,4 +182,49 @@ export const api = {
 
   /** 退出进程。与关窗不同：关窗只是收进托盘，进程还在。 */
   quitForUpdate: () => invoke<void>('quit_for_update'),
+
+  // ---------- 桌面贴纸窗 ----------
+
+  /** 已贴在桌面上的便笺。 */
+  listStickers: () => invoke<StickerRow[]>('list_stickers'),
+
+  /** 把一条便笺贴到桌面。已贴着则只是提到前面。 */
+  openSticker: (noteId: string) => invoke<void>('open_sticker', { noteId }),
+
+  /** 撕掉一个贴纸（连记录一起删）。 */
+  closeSticker: (noteId: string) => invoke<void>('close_sticker', { noteId }),
+
+  closeAllStickers: () => invoke<void>('close_all_stickers'),
+
+  /** 贴纸窗自己上报位置与尺寸（拖动结束后）。 */
+  saveStickerGeometry: (noteId: string, x: number, y: number, width: number, height: number) =>
+    invoke<void>('save_sticker_geometry', { noteId, x, y, width, height }),
+
+  setStickerPinned: (noteId: string, onTop: boolean) =>
+    invoke<void>('set_sticker_pinned', { noteId, onTop }),
+
+  /** 贴纸页面就绪：这时才显示窗口（防白屏）。 */
+  stickerReady: (noteId: string) => invoke<void>('sticker_ready', { noteId }),
+
+  /** 这条便笺此刻能不能写（主窗正在看它时为 false）。 */
+  stickerCanWrite: (noteId: string) => invoke<boolean>('sticker_can_write', { noteId }),
+
+  /**
+   * 告诉后端「主窗正在看哪条」。切走时传 null。
+   *
+   * 只影响内存里的 `active_note`，不落库。贴纸据此判断自己该不该只读。
+   */
+  setActiveNote: (noteId: string | null) => invoke<void>('set_active_note', { noteId }),
+
+  /**
+   * 贴纸窗勾掉一行待办。
+   *
+   * 传行号 + 该行正文两个定位条件：行号可能因为主窗编辑而漂移，
+   * 后端两者对不上时会按文字回退，都对不上才报错。
+   */
+  toggleStickerTodo: (noteId: string, lineIndex: number, lineText: string) =>
+    invoke<StickerToggle>('toggle_sticker_todo', { noteId, lineIndex, lineText }),
+
+  /** 贴纸窗「在主窗打开这条」：抬起主窗并切过去。 */
+  showNoteInMain: (noteId: string) => invoke<void>('show_note_in_main', { noteId }),
 }

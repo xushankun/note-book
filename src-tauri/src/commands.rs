@@ -1,6 +1,6 @@
 //! 对前端暴露的命令层。这一层只做参数转换与状态加锁，业务逻辑在 core/。
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::core::db::Db;
 use crate::core::update::{self, DownloadProgress, PendingUpdate, UpdateCheck};
@@ -37,8 +37,18 @@ pub fn get_note(state: State<'_, AppState>, id: String) -> Result<Option<Note>, 
 }
 
 #[tauri::command]
-pub fn save_note(state: State<'_, AppState>, id: String, content: String) -> Result<bool, String> {
-    with_db(&state, |db| db.save(&id, &content))
+pub fn save_note(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    id: String,
+    content: String,
+) -> Result<bool, String> {
+    let ok = with_db(&state, |db| db.save(&id, &content))?;
+    // 告诉其它窗口（主要是这条便笺的贴纸窗）正文变了。
+    // 写入者自己会收到并忽略 —— 见 EVENT_NOTE_CHANGED 的注释。
+    broadcast_note_changed(&app, &id, window.label());
+    Ok(ok)
 }
 
 /// 新建便笺。
@@ -59,23 +69,43 @@ pub fn create_note(
 }
 
 #[tauri::command]
-pub fn delete_note(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    with_db(&state, |db| db.trash(&id))
+pub async fn delete_note(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    with_db(&state, |db| db.trash(&id))?;
+    // 贴一条回收站里的便笺没意义，关窗；但记录留着，恢复后能自动贴回来
+    crate::sticker_window::hide_for_trashed_note(&app, &id);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn restore_note(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    with_db(&state, |db| db.restore(&id))
+pub async fn restore_note(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    with_db(&state, |db| db.restore(&id))?;
+    // 之前贴过的话，恢复后自动贴回来 —— 用户不用重新贴一遍
+    crate::sticker_window::reopen_after_restore(&app, &id);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn purge_note(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    with_db(&state, |db| db.purge(&id))
+pub async fn purge_note(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    with_db(&state, |db| db.purge(&id))?;
+    // 记录已被 purge 一起删掉，这里只负责把窗口收走
+    crate::sticker_window::destroy(&app, &id);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn empty_trash(state: State<'_, AppState>) -> Result<i64, String> {
-    with_db(&state, |db| db.empty_trash())
+pub async fn empty_trash(app: AppHandle, state: State<'_, AppState>) -> Result<i64, String> {
+    let ids: Vec<String> = with_db(&state, |db| {
+        Ok(db
+            .list("", None, true)?
+            .into_iter()
+            .map(|n| n.id)
+            .collect::<Vec<_>>())
+    })?;
+    let n = with_db(&state, |db| db.empty_trash())?;
+    for id in ids {
+        crate::sticker_window::destroy(&app, &id);
+    }
+    Ok(n)
 }
 
 #[tauri::command]
@@ -84,8 +114,16 @@ pub fn list_trash(state: State<'_, AppState>) -> Result<Vec<NoteSummary>, String
 }
 
 #[tauri::command]
-pub fn set_color(state: State<'_, AppState>, id: String, color: Option<String>) -> Result<(), String> {
-    with_db(&state, |db| db.set_color(&id, color.as_deref()))
+pub fn set_color(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    color: Option<String>,
+) -> Result<(), String> {
+    with_db(&state, |db| db.set_color(&id, color.as_deref()))?;
+    // 贴纸底色跟着便笺颜色走，也要通知
+    broadcast_note_changed(&app, &id, "main");
+    Ok(())
 }
 
 #[tauri::command]
@@ -521,6 +559,218 @@ pub fn frontend_ready(app: AppHandle) -> Result<bool, String> {
     Ok(true)
 }
 
+// ---------- 桌面贴纸窗 ----------
+//
+// 贴纸窗的核心约束：**一条便笺同一时刻只有一个可写窗口**。
+// 主窗正在看这条时，贴纸降为只读 —— 否则主窗的自动保存会用它的旧正文
+// 覆盖掉贴纸刚做的勾选，而且两边都不报错。判断依据是 AppState.active_note。
+
+/// 便笺内容被改动时广播给所有窗口。
+///
+/// 必须带 `source`：不带的话，写入者自己也会收到，然后重载刚刚编辑的内容，
+/// 光标和滚动位置都会跳掉。各窗口按 label 比对自己是不是写入者。
+const EVENT_NOTE_CHANGED: &str = "note://changed";
+/// 主窗切换「正在看哪条」。贴纸据此在只读/可写之间切换。
+const EVENT_ACTIVE_CHANGED: &str = "note://active";
+/// 贴纸要求「在主窗打开这条」。
+const EVENT_OPEN_NOTE: &str = "app://open-note";
+
+fn broadcast_note_changed(app: &AppHandle, note_id: &str, source: &str) {
+    let _ = app.emit(
+        EVENT_NOTE_CHANGED,
+        serde_json::json!({ "noteId": note_id, "source": source }),
+    );
+}
+
+/// 贴纸窗可以写这条便笺吗。
+fn can_write(state: &State<'_, AppState>, note_id: &str) -> bool {
+    match state.active_note.lock() {
+        Ok(active) => active.as_deref() != Some(note_id),
+        // 锁坏了按「只读」处理：宁可少做一次勾选，也不能冒覆盖主窗正文的风险
+        Err(_) => false,
+    }
+}
+
+#[tauri::command]
+pub fn list_stickers(state: State<'_, AppState>) -> Result<Vec<crate::model::StickerRow>, String> {
+    with_db(&state, |db| db.list_stickers())
+}
+
+/// 把一条便笺贴到桌面。
+///
+/// **必须是 async**：同步命令跑在主线程上，而建窗的 `build()` 需要回到
+/// 主线程创建 WebView 并等它完成 —— 于是主线程在等自己，直接死锁。
+/// 实测症状很隐蔽：IPC 调用永不返回、应用不报错也不退出、日志一片安静。
+/// 标成 async 后命令落到工作线程，主线程能继续处理建窗请求。
+#[tauri::command]
+pub async fn open_sticker(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+) -> Result<(), String> {
+    // 只能贴存在的、没进回收站的便笺
+    let note = with_db(&state, |db| db.get(&note_id))?;
+    let Some(note) = note else {
+        return Err("这条便笺不在了".into());
+    };
+    if note.deleted_at.is_some() {
+        return Err("回收站里的便笺不能贴到桌面".into());
+    }
+
+    let already = with_db(&state, |db| {
+        Ok(db
+            .list_stickers()?
+            .iter()
+            .any(|s| s.note_id == note_id))
+    })?;
+
+    if !already {
+        let count = with_db(&state, |db| db.count_stickers())?;
+        if count >= crate::core::db::Db::MAX_STICKERS {
+            return Err(format!(
+                "最多同时贴 {} 个便笺。先在桌面上关掉几个再贴。",
+                crate::core::db::Db::MAX_STICKERS
+            ));
+        }
+        // 先记一条没有位置的记录：真正的落点由建窗逻辑挑，
+        // 存 NULL 表示「这一张还没被用户挪过」。
+        with_db(&state, |db| db.add_sticker(&note_id, None, None, 260, 300))?;
+    }
+
+    crate::sticker_window::open(&app, &note_id)
+}
+
+/// 用户关掉一个贴纸（撕掉）。
+#[tauri::command]
+pub async fn close_sticker(app: AppHandle, note_id: String) -> Result<(), String> {
+    crate::sticker_window::forget(&app, &note_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn close_all_stickers(app: AppHandle) -> Result<(), String> {
+    crate::sticker_window::close_all(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn save_sticker_geometry(
+    state: State<'_, AppState>,
+    note_id: String,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+) -> Result<(), String> {
+    with_db(&state, |db| {
+        db.save_sticker_geometry(&note_id, x, y, width, height)
+    })
+}
+
+#[tauri::command]
+pub async fn set_sticker_pinned(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+    on_top: bool,
+) -> Result<(), String> {
+    with_db(&state, |db| db.set_sticker_pinned(&note_id, on_top))?;
+    if let Some(w) = app.get_webview_window(&crate::core::window_policy::sticker_label(&note_id)) {
+        let _ = w.set_always_on_top(on_top);
+    }
+    Ok(())
+}
+
+/// 贴纸页面就绪：这时才显示窗口（防白屏，与主窗同一套逻辑）。
+///
+/// 特意**不** set_focus：连贴几个便笺时，每次都不该把焦点从用户手里抢走。
+#[tauri::command]
+pub fn sticker_ready(app: AppHandle, note_id: String) -> Result<(), String> {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window(&crate::core::window_policy::sticker_label(&note_id)) {
+        let _ = w.show();
+    }
+    Ok(())
+}
+
+/// 贴纸窗当前能不能写（主窗没在看这条时可写）。
+#[tauri::command]
+pub fn sticker_can_write(state: State<'_, AppState>, note_id: String) -> Result<bool, String> {
+    Ok(can_write(&state, &note_id))
+}
+
+/// 主窗切到某条便笺（或切走时传 None）。
+///
+/// 只影响内存，不落库 —— 这是「此刻谁在看什么」。
+#[tauri::command]
+pub fn set_active_note(app: AppHandle, state: State<'_, AppState>, note_id: Option<String>) -> Result<(), String> {
+    {
+        let mut active = state.active_note.lock().map_err(|e| e.to_string())?;
+        if *active == note_id {
+            return Ok(());
+        }
+        *active = note_id.clone();
+    }
+    // 广播出去，让贴纸窗重新判断自己的只读态
+    let _ = app.emit(EVENT_ACTIVE_CHANGED, serde_json::json!({ "noteId": note_id }));
+    Ok(())
+}
+
+/// 贴纸窗「在主窗打开这条」。
+///
+/// 做成命令而不是让贴纸直接 emit：贴纸窗的 capability 里没有
+/// 「向别的窗口发事件」的权限，而它也不该有 —— 一个只读小窗
+/// 能任意给主窗发消息，是没必要的攻击面。
+#[tauri::command]
+pub async fn show_note_in_main(app: AppHandle, note_id: String) -> Result<(), String> {
+    crate::tray::show_main_window(&app);
+    let _ = app.emit_to(
+        "main",
+        EVENT_OPEN_NOTE,
+        serde_json::json!({ "noteId": note_id }),
+    );
+    Ok(())
+}
+
+/// 贴纸窗勾掉/取消勾选一行待办。
+///
+/// 这是贴纸唯一的写路径，刻意做成**行级读-改-写**而不是整篇覆盖：
+/// 所有写操作都串行在同一个 `Mutex<Db>` 上，所以「读最新正文 → 只翻转
+/// 那一行 → 写回」在事务内是原子的，不会碰到正文其它段落。
+#[tauri::command]
+pub fn toggle_sticker_todo(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    note_id: String,
+    line_index: usize,
+    line_text: String,
+) -> Result<crate::model::StickerToggle, String> {
+    if !can_write(&state, &note_id) {
+        return Err("这条便笺正在主窗编辑，暂时只读".into());
+    }
+
+    let result = with_db(&state, |db| {
+        let Some(note) = db.get(&note_id)? else {
+            return Err(crate::error::AppError::NotFound(format!("便笺 {note_id}")));
+        };
+        let Some(toggled) = crate::core::text::toggle_todo_at(&note.content, line_index, &line_text)
+        else {
+            return Err(crate::error::AppError::Invalid(
+                "这一行已经变了，刷新一下再试".into(),
+            ));
+        };
+        db.save(&note_id, &toggled.content)?;
+        Ok(crate::model::StickerToggle {
+            done: toggled.done,
+            content: toggled.content,
+        })
+    })?;
+
+    broadcast_note_changed(&app, &note_id, window.label());
+    Ok(result)
+}
+
 // ---------- 应用更新 ----------
 //
 // 前端只负责展示与转发，所有判断都在 core::update 里：
@@ -667,6 +917,9 @@ pub fn discard_update(state: State<'_, AppState>) -> Result<(), String> {
 /// 进程还活着，安装器就没法覆盖 exe，更新会静默失败。
 #[tauri::command]
 pub fn quit_for_update(app: AppHandle) {
+    // 退出前标记：窗口销毁时会走 CloseRequested，而那个分支的语义是
+    // 「用户主动撕掉贴纸」。不标记的话，每次退应用都会清空所有贴纸记录。
+    crate::EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
     app.exit(0);
 }
 
@@ -678,5 +931,8 @@ pub fn quit_for_update(app: AppHandle) {
 /// （见 `tray::EVENT_QUIT_REQUESTED`）。
 #[tauri::command]
 pub fn exit_app(app: AppHandle) {
+    // 理由同 quit_for_update：退出不是「撕掉贴纸」，记录必须留着，
+    // 否则用户下次开机会发现自己贴的便笺全没了。
+    crate::EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
     app.exit(0);
 }

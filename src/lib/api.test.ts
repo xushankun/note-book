@@ -110,6 +110,37 @@ const cases: Case[] = [
   { name: 'exitApp', args: [], cmd: 'exit_app', params: null },
   { name: 'discardUpdate', args: [], cmd: 'discard_update', params: null },
   { name: 'quitForUpdate', args: [], cmd: 'quit_for_update', params: null },
+
+  // ---------- 桌面贴纸窗 ----------
+  { name: 'listStickers', args: [], cmd: 'list_stickers', params: null },
+  { name: 'openSticker', args: ['n1'], cmd: 'open_sticker', params: { noteId: 'n1' } },
+  { name: 'closeSticker', args: ['n1'], cmd: 'close_sticker', params: { noteId: 'n1' } },
+  { name: 'closeAllStickers', args: [], cmd: 'close_all_stickers', params: null },
+  {
+    name: 'saveStickerGeometry',
+    args: ['n1', 100, 200, 260, 300],
+    cmd: 'save_sticker_geometry',
+    params: { noteId: 'n1', x: 100, y: 200, width: 260, height: 300 },
+  },
+  {
+    name: 'setStickerPinned',
+    args: ['n1', false],
+    cmd: 'set_sticker_pinned',
+    params: { noteId: 'n1', onTop: false },
+  },
+  { name: 'stickerReady', args: ['n1'], cmd: 'sticker_ready', params: { noteId: 'n1' } },
+  { name: 'stickerCanWrite', args: ['n1'], cmd: 'sticker_can_write', params: { noteId: 'n1' } },
+  // 传 null 是「主窗切走了」，必须原样发出去而不是省略键 ——
+  // 省略键后端会收到 None，虽然结果一样，但契约要显式
+  { name: 'setActiveNote', args: ['n1'], cmd: 'set_active_note', params: { noteId: 'n1' } },
+  { name: 'setActiveNote', args: [null], cmd: 'set_active_note', params: { noteId: null } },
+  {
+    name: 'toggleStickerTodo',
+    args: ['n1', 3, '买牛奶'],
+    cmd: 'toggle_sticker_todo',
+    params: { noteId: 'n1', lineIndex: 3, lineText: '买牛奶' },
+  },
+  { name: 'showNoteInMain', args: ['n1'], cmd: 'show_note_in_main', params: { noteId: 'n1' } },
 ]
 
 describe('api 命令契约', () => {

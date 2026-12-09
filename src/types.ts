@@ -46,6 +46,25 @@ export interface VersionItem {
   createdAt: number
 }
 
+/** 一条桌面贴纸窗的记录。 */
+export interface StickerRow {
+  noteId: string
+  title: string
+  x: number | null
+  y: number | null
+  width: number
+  height: number
+  alwaysOnTop: boolean
+  /** 便笺进了回收站时非空：窗口该关，但记录留着等恢复。 */
+  deletedAt: number | null
+}
+
+/** 贴纸窗勾掉一行待办后的结果。 */
+export interface StickerToggle {
+  done: boolean
+  content: string
+}
+
 export interface Settings {
   theme: ThemeMode
   fontSize: FontSize
@@ -179,3 +198,18 @@ export const EVENT_QUIT_REQUESTED = 'tray://quit-requested'
 
 /** 下载进度事件。与 commands.rs 的 EVENT_UPDATE_PROGRESS 保持一致。 */
 export const EVENT_UPDATE_PROGRESS = 'update://progress'
+
+/**
+ * 某条便笺的正文被改动（主窗保存、贴纸勾待办、改颜色）。
+ *
+ * 载荷 `{ noteId, source }`。`source` 是写入者的窗口 label ——
+ * 各窗口必须比对自己是不是写入者，否则会把自己刚做的改动再刷一遍，
+ * 光标和滚动位置都会跳。
+ */
+export const EVENT_NOTE_CHANGED = 'note://changed'
+
+/** 主窗切换了「正在看哪条」。贴纸据此切换只读 / 可写。 */
+export const EVENT_ACTIVE_CHANGED = 'note://active'
+
+/** 贴纸要求在主窗打开某条。由后端 `show_note_in_main` 定向发给主窗。 */
+export const EVENT_OPEN_NOTE = 'app://open-note'

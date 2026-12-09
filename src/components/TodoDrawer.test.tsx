@@ -141,6 +141,25 @@ describe('TodoDrawer 勾选（整行可点）', () => {
     expect(rows[0]?.getAttribute('aria-checked')).toBe('false')
     expect(rows[1]?.getAttribute('aria-checked')).toBe('true')
   })
+
+  /**
+   * 可访问名必须只是这条待办的文字。
+   *
+   * 不加 aria-label 时 `role="checkbox"` 会把**所有后代文本**拼进名字，
+   * 读屏软件会把每条念成「买牛奶 复制这一条 跳到正文这一行」——
+   * 听起来像这一项叫「复制这一条」。实测
+   * （Accessibility.getFullAXTree）确认过这个拼接行为。
+   */
+  it('可访问名就是待办文字，不含次要动作的标签', () => {
+    const { container } = renderDrawer({ draft: '- [ ] 买牛奶\n- [x] 交周报' })
+    const rows = Array.from(container.querySelectorAll('.todo-item'))
+    const name = rows[0]?.getAttribute('aria-label')
+    expect(name).toBe('买牛奶')
+    expect(name).not.toContain('复制')
+    expect(name).not.toContain('跳到正文')
+    // aria-label 不该顺手把两个次要动作从树里抹掉
+    expect(container.querySelectorAll('.todo-act[role="button"]').length).toBe(4)
+  })
 })
 
 describe('TodoDrawer 次要动作', () => {

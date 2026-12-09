@@ -99,6 +99,14 @@ export function TodoDrawer({ draft, onChange, onJumpToLine, onClose, onCopy }: P
               // 否则这个抽屉里没有纯键盘操作的入口。
               role="checkbox"
               aria-checked={t.done}
+              // 显式可访问名。
+              //
+              // role="checkbox" 的默认可访问名会把**所有后代文本**拼进来，
+              // 于是这一行被读成「买牛奶 复制这一条 跳到正文这一行」——
+              // 听起来像这一项叫「复制这一条」。实测（Accessibility.getFullAXTree）
+              // 确认过这个拼接行为，加 aria-label 后名字变成纯「买牛奶」，
+              // 而两个次要动作仍然在无障碍树里（没被牺牲掉）。
+              aria-label={label}
               tabIndex={0}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {

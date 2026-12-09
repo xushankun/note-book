@@ -483,6 +483,31 @@ const main = async () => {
   check('再点一次取消勾选，位置仍不变', untoggled.done === false && untoggled.order.join('|') === '买牛奶|交周报|修打印机')
   await cdp.shot('v032-4-toggle')
 
+  /* ---------- 4c. 可访问名没被行内按钮污染 ----------
+   *
+   * `role="checkbox"` 的默认可访问名会把**所有后代文本**拼进来，于是
+   * 每条待办被读成「买牛奶 复制这一条 跳到正文这一行」—— 听起来像
+   * 这一项叫「复制这一条」。加 aria-label 后名字才是干净的。
+   *
+   * 这里查的是**浏览器的无障碍树**而不是 DOM 属性：属性写对了但仍被
+   * 后代替换掉的情况，只有树能反映出来。
+   */
+  const ax = await cdp.send('Accessibility.getFullAXTree')
+  const axNodes = ax?.nodes || []
+  const cbNodes = axNodes.filter((n) => n.role?.value === 'checkbox' && !n.ignored)
+  const names = cbNodes.map((n) => (n.name?.value || '').trim())
+  check('无障碍树里有三条待办', cbNodes.length === 3, `${cbNodes.length} 个`)
+  check(
+    '可访问名就是待办文字（不含「复制这一条」等按钮标签）',
+    names.length === 3 && names.every((n) => !n.includes('复制') && !n.includes('跳到正文')),
+    JSON.stringify(names),
+  )
+  // 动作按钮仍然在树里 —— aria-label 不该把它们顺手抹掉
+  const actButtons = axNodes.filter(
+    (n) => n.role?.value === 'button' && ['复制这一条', '跳到正文这一行'].includes(n.name?.value),
+  )
+  check('两个次要动作仍在无障碍树里', actButtons.length === 6, `${actButtons.length} 个`)
+
   /* ---------- 4b. 「定位」按钮才跳正文 ---------- */
   console.log('\n--- 4b. 定位按钮跳正文 ---')
   await cdp.eval(`(() => {

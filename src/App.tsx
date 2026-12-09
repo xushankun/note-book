@@ -8,7 +8,12 @@ import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { api } from './lib/api'
 import { extractTitle } from './lib/text'
 import { perfMark } from './lib/perf'
-import { EVENT_CAPTURE, EVENT_QUIT_REQUESTED } from './types'
+import {
+  EVENT_CAPTURE,
+  EVENT_NOTE_CHANGED,
+  EVENT_OPEN_NOTE,
+  EVENT_QUIT_REQUESTED,
+} from './types'
 import type { ColorKey, Note } from './types'
 import { useStore } from './hooks/useStore'
 import { useAutosave } from './hooks/useAutosave'
@@ -156,6 +161,52 @@ export default function App() {
     },
     [actions, autosave, currentId, state.settings.dropEmptyDraft],
   )
+
+  /* ---------- 告诉后端「主窗正在看哪条」 ----------
+   *
+   * 贴纸窗据此在只读 / 可写之间切换。放在这里（而不是塞进 select）是因为
+   * currentId 会因为删除、撤销、恢复、启动时自动选中等等多条路径变化 ——
+   * 盯着 currentId 才能一处覆盖全部，塞进 select 一定会漏掉几条。
+   */
+  useEffect(() => {
+    void api.setActiveNote(currentId ?? null)
+  }, [currentId])
+
+  /* ---------- 贴纸要求「在主窗打开这条」 ---------- */
+  useEffect(() => {
+    let alive = true
+    const un = listen<{ noteId: string }>(EVENT_OPEN_NOTE, (ev) => {
+      if (!alive) return
+      void select(ev.payload.noteId)
+    })
+    return () => {
+      alive = false
+      void un.then((f) => f())
+    }
+  }, [select])
+
+  /* ---------- 别处改了正文 → 刷新列表 ----------
+   *
+   * 贴纸窗勾待办会写正文，主窗右侧列表里的「2 项待办」计数得跟着变。
+   * 必须比 source：主窗自己保存时也会收到这条事件（后端统一广播），
+   * 不做比对就会在自己每次自动保存后额外重载一次列表。
+   *
+   * 这里**不重新加载正在编辑的正文** —— 贴纸窗能在写的时候，
+   * 一定是主窗没在看这条（见后端 can_write 的约束），所以主窗的
+   * 草稿不可能和它冲突。真去重载反而会把用户还没保存的字冲掉。
+   */
+  useEffect(() => {
+    let alive = true
+    const un = listen<{ noteId: string; source: string }>(EVENT_NOTE_CHANGED, (ev) => {
+      if (!alive) return
+      if (ev.payload.source === 'main') return
+      void actions.reload()
+    })
+    return () => {
+      alive = false
+      void un.then((f) => f())
+    }
+  }, [actions])
 
   /* ---------- 新建 ----------
    * Ctrl+N 和底部「新建」按钮走同一条路，所以抽成一个函数：
@@ -659,6 +710,21 @@ export default function App() {
                 actions.toast('已保存', path)
               } catch (e) {
                 actions.toast('保存失败', String(e))
+              }
+            })()
+          },
+        },
+        {
+          key: 'sticker',
+          label: '贴到桌面',
+          onClick: () => {
+            void (async () => {
+              try {
+                await api.openSticker(ctx.id)
+              } catch (e) {
+                // 上限已满、便笺在回收站等都在这里返回可读的原因，
+                // 原样展示比换一句「操作失败」有用
+                actions.toast('贴到桌面失败', String(e))
               }
             })()
           },
