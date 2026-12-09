@@ -207,10 +207,19 @@ async function main() {
 
   console.log('\n--- 4. 移动贴纸后位置落盘，且不动主窗记录 ---')
   const mainGeomBefore = await main.eval(`({ w: Math.round(window.outerWidth), h: Math.round(window.outerHeight), x: Math.round(window.screenX), y: Math.round(window.screenY) })`)
-  await sticker.eval(`(async () => {
+  // 落点必须按**当前屏幕**算。
+  //
+  // 曾经写死 (1234,321)：本机屏幕 2560 宽时没问题，CI runner 屏幕小，
+  // 那个点落在屏幕外 —— 而 read_valid_geometry 会**故意**拒绝保存屏幕外的
+  // 坐标（防「窗口跑到看不见的地方，下次启动还原不回来」）。
+  // 那是正确行为，错的是这个测试假设了大屏幕。
+  const moved = await sticker.eval(`(async () => {
     const w = window.__TAURI__.window;
-    await w.getCurrentWindow().setPosition(new w.PhysicalPosition(1234, 321));
+    const x = 60;
+    const y = 140;
+    await w.getCurrentWindow().setPosition(new w.PhysicalPosition(x, y));
     await new Promise(r => setTimeout(r, 900));
+    return { x, y };
   })()`)
   await sleep(1300)
 
@@ -220,7 +229,7 @@ async function main() {
   })()`)
   const mine = Array.isArray(authored) ? authored.find((g) => g.id === ids.id) : null
   // 位置落盘可能被节流推迟，允许再等一轮
-  const settled = mine && mine.x === 1234 && mine.y === 321
+  const settled = mine && mine.x === moved.x && mine.y === moved.y
     ? mine
     : await main.eval(`(async () => {
         await new Promise(r => setTimeout(r, 800));
@@ -228,8 +237,8 @@ async function main() {
         const hit = rows.find(r => r.noteId === ${JSON.stringify(ids.id)});
         return hit ? { id: hit.noteId, x: hit.x, y: hit.y } : null;
       })()`)
-  check('贴纸位置已落盘', !!settled && settled.x === 1234 && settled.y === 321,
-    JSON.stringify(settled ?? mine))
+  check('贴纸位置已落盘', !!settled && settled.x === moved.x && settled.y === moved.y,
+    `期望 ${JSON.stringify(moved)}，实得 ${JSON.stringify(settled ?? mine)}`)
 
   const mainGeomAfter = await main.eval(`({ w: Math.round(window.outerWidth), h: Math.round(window.outerHeight), x: Math.round(window.screenX), y: Math.round(window.screenY) })`)
   check('移动贴纸没有动到主窗的尺寸与位置',
@@ -275,7 +284,9 @@ async function main() {
     await sleep(800)
     await st.eval(`(async () => {
       const w = window.__TAURI__.window;
-      await w.getCurrentWindow().setPosition(new w.PhysicalPosition(2111, 133));
+      const x = 80;
+      const y = 160;
+      await w.getCurrentWindow().setPosition(new w.PhysicalPosition(x, y));
       await new Promise(r => setTimeout(r, 900));
     })()`)
     await sleep(600)
@@ -303,7 +314,8 @@ async function main() {
         return list.map(r => ({ id: r.noteId, x: r.x, y: r.y }));
       })()`)
       const hit = Array.isArray(rows) ? rows.find((r) => r.id === ids.id) : null
-      check('重启后位置也记住了', !!hit && hit.x === 2111 && hit.y === 133, JSON.stringify(hit))
+      // 重启前挪到 (80,160)，这两个数同样是按「任何屏幕都在屏内」选的
+      check('重启后位置也记住了', !!hit && hit.x === 80 && hit.y === 160, JSON.stringify(hit))
 
       // 重启后主窗默认选中第一条，贴纸那条不在看，所以应当可写
       const st2t = pickStickerTarget(restored, ids.id) || pickStickerTarget(restored)
