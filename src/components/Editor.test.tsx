@@ -443,6 +443,31 @@ describe('Editor 待办键盘增强', () => {
     })
   })
 
+  it('DOM 值与 state 不一致时，以 DOM 为准（坐标必须与文本同源）', () => {
+    // 这是一次真机偶发失败挖出来的缺陷。
+    //
+    // selectionStart/End 是 DOM 的坐标，draft 是 React state。用户刚敲完、
+    // React 还没提交这一帧时两者会不一致：「用 DOM 的坐标切 state 的文本」
+    // 切出来的内容就是错的。真机当时表现为「送进去 29 字符、首行被截空、
+    // 行数从 4 变 3」，重跑还不复现（典型竞态）。
+    //
+    // 渲染 prop 是 4 行，但把 DOM 的 value 改成 3 行、并按 3 行的坐标设选区。
+    // 正确实现（读 el.value）会得到 3 行全变待办；
+    // 错误实现（读 draft）会拿 3 行的坐标去切 4 行的文本，切出乱七八糟的结果。
+    const { ta, setDraft } = renderControlled('L1\nL2\nL3\nL4')
+    const domVal = 'A\nB\nC'
+    const setter = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      'value',
+    )!.set!
+    setter.call(ta, domVal)
+    ta.setSelectionRange(0, domVal.length)
+
+    fireEvent.keyDown(ta, { key: 'Enter', ctrlKey: true })
+
+    expect(setDraft).toHaveBeenCalledWith('- [ ] A\n- [ ] B\n- [ ] C')
+  })
+
   it('待办行尾按 Enter 续写，且不产生普通换行', () => {
     const { ta, setDraft } = renderControlled('- [ ] 买牛奶')
     ta.setSelectionRange(10, 10)

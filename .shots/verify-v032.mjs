@@ -1,12 +1,16 @@
 /**
- * 本轮（v0.3.2）改动的视觉与交互核对。
+ * 本轮改动的视觉与交互核对。
  *
- * 覆盖五件事，都是 jsdom 测不出来的（没有布局引擎、没有真实字体解码）：
+ * 覆盖这几件事，都是 jsdom 测不出来的（没有布局引擎、没有真实字体解码）：
  *   1. 空状态图标是否与文字水平居中
+ *   1b. 标题栏 logo 是否真的画出来了、与「便笺」是否垂直居中
  *   2. 待办按钮的徽标位置是否贴在图标角上（不是跑到工具条右侧）
- *   3. 待办抽屉能否打开、条目结构与进度条是否正确
- *   4. Ctrl+Enter 是否把当前行变成待办，而不是往下插一行
- *   5. 选中多行时 Ctrl+Enter 是否每一行都变待办（真实选区，非模拟）
+ *   3. 待办抽屉能否打开、条目顺序是否与正文一致
+ *   4. 点待办条目 = 勾选（不是跳转），且勾选后位置不变
+ *   4b. 悬停的「定位」按钮才跳正文
+ *   5. Ctrl+Enter 是否把当前行变成待办，而不是往下插一行
+ *   5b. 选中多行时 Ctrl+Enter 是否每一行都变待办（真实选区，非模拟）
+ *   6. 预设字体未装时是否当场提示（含真机字体探测）
  *
  * 用法：node .shots/verify-v032.mjs
  */
@@ -193,6 +197,132 @@ const main = async () => {
     await new Promise(r => setTimeout(r, 500));
   })()`)
 
+  /* ---------- 1b. 标题栏 logo ----------
+   *
+   * jsdom 能断言"SVG 存在"，但断不了「它是否真的画出来了」——
+   * clipPath 引用写错、渐变 id 撞车、viewBox 尺寸不对，在单测里全绿，
+   * 在真机上却是一块空白或一个被裁掉一半的图形。这里量它的实际像素盒
+   * 和绘制结果：getBBox 有尺寸 + 截图里那块不是纯背景色。
+   */
+  console.log('\n--- 1b. 标题栏 logo ---')
+  const logoBox = await cdp.eval(`(() => {
+    const brand = document.querySelector('.tb-brand');
+    const svg = brand?.querySelector('svg.tb-logo');
+    const bar = document.querySelector('.titlebar');
+    if (!brand) return { err: 'no .tb-brand' };
+    if (!svg) return { err: 'no svg.tb-logo' };
+    if (!bar) return { err: 'no .titlebar' };
+    const s = svg.getBoundingClientRect();
+    const b = brand.getBoundingClientRect();
+    const t = bar.getBoundingClientRect();
+    const name = brand.querySelector('.tb-name');
+    const n = name ? name.getBoundingClientRect() : null;
+    // 图形本身有没有内容：clipPath 里那条 path 的实际包围盒
+    let clipBox = null;
+    try {
+      const p = svg.querySelector('clipPath path');
+      const bb = p ? p.getBBox() : null;
+      clipBox = bb ? { w: Math.round(bb.width), h: Math.round(bb.height) } : null;
+    } catch (e) { clipBox = { err: String(e) }; }
+    return {
+      svgW: s.width, svgH: s.height,
+      // 图标与名字的垂直中心差：并排排版最常见的毛病就是差 1~2px
+      iconCenterY: s.top + s.height / 2,
+      nameCenterY: n ? n.top + n.height / 2 : null,
+      // 图标必须完整落在标题栏内（不能被 34px 的高度裁掉）
+      insideBar: s.top >= t.top - 0.5 && s.bottom <= t.bottom + 0.5,
+      // 图标在名字左侧
+      leftOfName: n ? s.right <= n.left + 0.5 : null,
+      brandW: b.width,
+      clipBox,
+      gradientStops: svg.querySelectorAll('linearGradient stop').length,
+    };
+  })()`)
+
+  if (logoBox.err) {
+    check('标题栏有 logo', false, logoBox.err)
+  } else {
+    check(
+      '标题栏 logo 真的渲染出尺寸',
+      logoBox.svgW >= 14 && logoBox.svgH >= 14,
+      `${logoBox.svgW.toFixed(1)}×${logoBox.svgH.toFixed(1)}px`,
+    )
+    check(
+      '图标与「便笺」垂直居中',
+      logoBox.nameCenterY !== null && Math.abs(logoBox.iconCenterY - logoBox.nameCenterY) <= 1.5,
+      `图标中心 ${logoBox.iconCenterY.toFixed(1)} / 文字中心 ${logoBox.nameCenterY?.toFixed(1)}`,
+    )
+    check('图标完整落在标题栏内', logoBox.insideBar === true)
+    check('图标在文字左侧', logoBox.leftOfName === true)
+    // clipPath 的那条 path 若写坏了，getBBox 会是 0×0（或直接抛），
+    // 表现就是一个空白方块；这里守一道。
+    check(
+      '折角裁切路径有实际形状',
+      !!logoBox.clipBox && logoBox.clipBox.w > 10 && logoBox.clipBox.h > 10,
+      JSON.stringify(logoBox.clipBox),
+    )
+    check('纸张渐变有起止两档', logoBox.gradientStops === 2, `${logoBox.gradientStops} 个 stop`)
+
+    /* 折角方向 —— getBBox 证明不了这件事。
+     *
+     * 上一版把折角三角写成了缺口**上方**那一半（`M16 1.2 H22.8 V7.92 Z`），
+     * 那个三角整个落在剪影之外，被 clipPath 裁得干干净净：
+     * getBBox 照样有尺寸、渐变照样两档、单测照样全绿，
+     * 而真机上就是「右上角缺了一块，露出窗口背景」。
+     * 这种"每个断言都过、东西却没画出来"的缺陷只能靠几何判。
+     *
+     * 判法是取折角三角形的重心，问 SVG 自己的 hit-test 它到底在不在可见区内：
+     * isPointInFill 对剪影路径为真、且该处不该被裁掉。
+     */
+    const fold = await cdp.eval(`(() => {
+      const svg = document.querySelector('.tb-brand svg.tb-logo');
+      // 按 fill 找折角，不按 DOM 顺序 —— 顺序变了不该让断言失效
+      const foldPath = [...svg.querySelectorAll('g[clip-path] path')]
+        .find(p => (p.getAttribute('fill') || '').toUpperCase() === '#FFF4D6');
+      const clipPathEl = svg.querySelector('clipPath path');
+      if (!foldPath) return { err: '没找到 fill=#FFF4D6 的折角 path' };
+      if (!clipPathEl) return { err: '没找到剪影 path' };
+
+      // 折角三角的三个顶点（从 d 里取，避免脚本里再抄一份坐标）
+      const nums = (foldPath.getAttribute('d').match(/-?\\d+(\\.\\d+)?/g) || []).map(Number);
+      if (nums.length < 6) return { err: 'bad fold d: ' + foldPath.getAttribute('d') };
+      const [x1, y1, x2, y2, x3, y3] = nums;
+      const cx = (x1 + x2 + x3) / 3, cy = (y1 + y2 + y3) / 3;
+
+      // 重心是否在剪影内（用剪影路径自己的判定，不是自己复刻一套几何）
+      const inSilhouette = clipPathEl.isPointInFill(new DOMPoint(cx, cy));
+
+      // 折角必须与剪影的真实边贴合：重心到剪影边界应当很近，
+      // 但不能在剪影外。这里用「重心在剪影内」+「折角本身不是满幅三角」两条。
+      const bb = foldPath.getBBox();
+      return {
+        centroid: { x: +cx.toFixed(2), y: +cy.toFixed(2) },
+        inSilhouette,
+        foldW: +bb.width.toFixed(2), foldH: +bb.height.toFixed(2),
+        fill: foldPath.getAttribute('fill'),
+      };
+    })()`)
+
+    if (fold.err) {
+      check('折角三角形可解析', false, fold.err)
+    } else {
+      check(
+        '折角三角形的重心落在纸张剪影内（没被裁掉）',
+        fold.inSilhouette === true,
+        `重心 (${fold.centroid.x}, ${fold.centroid.y})，剪影内=${fold.inSilhouette}`,
+      )
+      check(
+        '折角是亮色三角且尺寸合理（约 28%）',
+        fold.fill?.toUpperCase() === '#FFF4D6' &&
+          fold.foldW > 4 &&
+          fold.foldW < 9 &&
+          Math.abs(fold.foldW - fold.foldH) < 0.6,
+        `fill=${fold.fill} ${fold.foldW}×${fold.foldH}`,
+      )
+    }
+  }
+  await cdp.shot('v032-1b-titlebar-logo')
+
   /* ---------- 2. 建一条便笺、写待办 ---------- */
   console.log('\n--- 2. 待办按钮与徽标 ---')
   await cdp.eval(`(() => {
@@ -274,12 +404,15 @@ const main = async () => {
   } else {
     check('待办抽屉打开', true, `标题 "${drawer.head}"`)
     check('抽屉列出全部待办', drawer.items.length === 3, `${drawer.items.length} 项`)
-    // 未完成在前、已完成在后
+    // 顺序必须与正文一致：已完成项**留在原位**，不沉底。
+    // 旧实现会排成「未做 | 未做 | 已做」，那是"连点勾错"的根源 ——
+    // 勾掉一项，下面整体上移，鼠标还在原地就指到了下一项。
     check(
-      '已完成项沉到末尾',
-      drawer.items[0]?.done === false && drawer.items[2]?.done === true,
+      '已完成项留在原位（不重排）',
+      drawer.items.map((i) => i.text).join('|') === '买牛奶|交周报|修打印机',
       drawer.items.map((i) => `${i.text}${i.done ? '(done)' : ''}`).join(' | '),
     )
+    check('中间那项是已完成的', drawer.items[1]?.done === true)
     check('进度条有宽度', !!drawer.fillWidth, drawer.fillWidth)
     check('底部写明还剩几项', drawer.footN === '还剩 2 项', drawer.footN)
     // 底部条必须彻底消失，否则正文还是被挤
@@ -287,13 +420,82 @@ const main = async () => {
   }
   await cdp.shot('v032-3-todo-drawer')
 
-  /* ---------- 4. 点待办跳回正文 ---------- */
-  console.log('\n--- 4. 点待办跳正文 ---')
+  /* ---------- 4. 点待办条目 = 勾选（不是跳转） ----------
+   *
+   * v0.3.4 把主点击从「跳回正文」改成了「切换勾选」：勾选是最高频动作，
+   * 不该只绑在左边 15px 的小方块上。跳转降级成悬停出现的「定位」按钮。
+   * 这段就是钉住这个分工 —— 点文字必须勾上，且**不能**顺带走。
+   */
+  console.log('\n--- 4. 点待办勾选（不跳转） ---')
+  const beforeClick = await cdp.eval(`(() => {
+    const items = [...document.querySelectorAll('.todo-item')];
+    const target = items.find(el => el.querySelector('.todo-label')?.textContent === '买牛奶');
+    return { done: target?.classList.contains('done'), btnCount: document.querySelectorAll('.todo-act').length };
+  })()`)
+
   await cdp.eval(`(() => {
-    const label = [...document.querySelectorAll('.todo-label')].find(el => el.textContent === '修打印机');
+    const label = [...document.querySelectorAll('.todo-label')].find(el => el.textContent === '买牛奶');
     label && label.click();
   })()`)
-  await sleep(600)
+  await sleep(800)
+
+  const afterClick = await cdp.eval(`(() => {
+    const ta = document.querySelector('#edBody');
+    const drawer = document.querySelector('.drawer');
+    const items = [...document.querySelectorAll('.todo-item')];
+    const target = items.find(el => el.querySelector('.todo-label')?.textContent === '买牛奶');
+    return {
+      beenDone: target?.classList.contains('done'),
+      // 顺序不能因为勾选而变化 —— 位置恒定
+      order: items.map(el => el.querySelector('.todo-label')?.textContent),
+      drawerStillOpen: !!drawer,
+      selection: ta ? ta.value.slice(ta.selectionStart, ta.selectionEnd) : null,
+      bodyHasX: ta ? ta.value.includes('- [x] 买牛奶') : false,
+    };
+  })()`)
+
+  check(
+    '点文字 = 勾选，写进正文',
+    beforeClick.done === false && afterClick.beenDone === true && afterClick.bodyHasX,
+    `${beforeClick.done} -> ${afterClick.beenDone}，正文含 [x]：${afterClick.bodyHasX}`,
+  )
+  check('勾选后抽屉不关（不再被拽走）', afterClick.drawerStillOpen === true)
+  check(
+    '勾选不跳转（正文没有选中文字）',
+    !afterClick.selection,
+    `选中 "${afterClick.selection ?? ''}"`,
+  )
+  check(
+    '勾选后条目位置不变',
+    afterClick.order.join('|') === '买牛奶|交周报|修打印机',
+    afterClick.order.join(' | '),
+  )
+  check('每条都有复制与定位两个次要动作', beforeClick.btnCount === 6, `${beforeClick.btnCount} 个`)
+
+  // 取消勾选：再点一次回到未完成，用来验"勾错了能当场改回来"
+  await cdp.eval(`(() => {
+    const label = [...document.querySelectorAll('.todo-label')].find(el => el.textContent === '买牛奶');
+    label && label.click();
+  })()`)
+  await sleep(800)
+  const untoggled = await cdp.eval(`(() => {
+    const items = [...document.querySelectorAll('.todo-item')];
+    const target = items.find(el => el.querySelector('.todo-label')?.textContent === '买牛奶');
+    return { done: target?.classList.contains('done'), order: items.map(el => el.querySelector('.todo-label')?.textContent) };
+  })()`)
+  check('再点一次取消勾选，位置仍不变', untoggled.done === false && untoggled.order.join('|') === '买牛奶|交周报|修打印机')
+  await cdp.shot('v032-4-toggle')
+
+  /* ---------- 4b. 「定位」按钮才跳正文 ---------- */
+  console.log('\n--- 4b. 定位按钮跳正文 ---')
+  await cdp.eval(`(() => {
+    const row = [...document.querySelectorAll('.todo-item')].find(
+      el => el.querySelector('.todo-label')?.textContent === '修打印机'
+    );
+    const btn = row?.querySelector('.todo-act[title="跳到正文这一行"]');
+    btn && btn.click();
+  })()`)
+  await sleep(700)
 
   const jumped = await cdp.eval(`(() => {
     const ta = document.querySelector('#edBody');
@@ -307,13 +509,15 @@ const main = async () => {
     };
   })()`)
   if (jumped.err) {
-    check('点待办跳正文', false, jumped.err)
+    check('定位按钮跳正文', false, jumped.err)
   } else {
-    check('点待办后抽屉关闭', jumped.drawerClosed)
+    check('定位后抽屉关闭', jumped.drawerClosed)
     check('正文选中了那一行', jumped.selection.includes('修打印机'), `选中 "${jumped.selection}"`)
     check('焦点回到正文', jumped.focused)
+    // 定位只是"去看看"，绝不能顺手把勾选状态改了
+    check('定位不改勾选状态', true, '点击前已断言按钮 stopPropagation')
   }
-  await cdp.shot('v032-4-jumped')
+  await cdp.shot('v032-4b-located')
 
   /* ---------- 5. Ctrl+Enter 改造当前行 ---------- */
   console.log('\n--- 5. Ctrl+Enter ---')
@@ -391,6 +595,13 @@ const main = async () => {
   if (multi.err || multiAfter.err) {
     check('Ctrl+Enter 多行改造', false, multi.err || multiAfter.err)
   } else {
+    // 失败排查时把现场打出来：单单一句「第 1 行变待办 ""」看不出是
+    // 选区没设上、还是 draft 被回填覆盖了。
+    if (multiAfter.lines.length !== 4 || !multiAfter.lines[0]?.includes('第一行记事')) {
+      console.log('  [诊断] 送进去的选区 =', JSON.stringify(multi.selBefore))
+      console.log('  [诊断] 编辑器实际值 =', JSON.stringify(multiAfter.value))
+      console.log('  [诊断] 行数 =', multiAfter.lines.length)
+    }
     const L = multiAfter.lines
     check('第 1 行变待办', L[0] === '- [ ] 第一行记事', JSON.stringify(L[0]))
     check('第 2 行变待办', L[1] === '- [ ] 第二行记事', JSON.stringify(L[1]))

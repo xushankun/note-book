@@ -51,6 +51,20 @@ describe('TitleBar', () => {
     expect(screen.getByTitle('关闭到托盘')).toBeTruthy()
   })
 
+  it('品牌区是「图标 + 便笺」，图标与文字同在一个可拖拽的容器里', () => {
+    const { container } = render(<TitleBar />)
+    const brand = container.querySelector('.tb-brand')
+    expect(brand).toBeTruthy()
+    // 图标必须真的在，且是内联 SVG（位图缩到 16px 会发虚）
+    const logo = brand!.querySelector('svg.tb-logo')
+    expect(logo).toBeTruthy()
+    expect(logo!.tagName.toLowerCase()).toBe('svg')
+    // 文字仍在：图标是替换排版，不是把名字去掉
+    expect(brand!.querySelector('.tb-name')?.textContent).toBe('便笺')
+    // 整块仍属拖拽区，否则窗口顶部左侧会出现"拖不动的角"
+    expect(brand!.getAttribute('data-tauri-drag-region')).not.toBeNull()
+  })
+
   it('点最小化调 win.minimize', () => {
     render(<TitleBar />)
     fireEvent.click(screen.getByTitle('最小化'))

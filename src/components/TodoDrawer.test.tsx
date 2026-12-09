@@ -1,9 +1,14 @@
 // @vitest-environment jsdom
 /** 待办抽屉。
  *
- *  这个组件取代了原来的 `.todo-strip` 底部条，测的重点也就跟着变：
- * 不再是「底部有没有那一条」，而是**抽屉里的操作有没有真的落到正文上**，
- * 以及「点条目能不能跳回正文」——那是抽屉相对底部条新增的能力。
+ *  v0.3.4 把交互分工改了一次，这个文件跟着重写了大半：
+ *
+ *   旧：点勾选框 → 勾选；点文字 → 跳回正文；已完成沉到末尾
+ *   新：整行点击 → 勾选；文字旁的悬停按钮 → 复制 / 定位；顺序恒等于正文
+ *
+ *  所以这里的断言重点也变了：不再验「点文字会不会跳」，而是
+ *  **「点文字会不会勾选」和「顺序在勾选前后都不动」**——这两条正是本次
+ *  改动的全部理由，回归测试必须盯住它们。
  */
 
 import { describe, expect, it, vi } from 'vitest'
@@ -15,21 +20,29 @@ interface Opts {
   jumpTo?: (line: number) => void
   onClose?: () => void
   onChange?: (next: string) => void
+  onCopy?: (text: string) => void
 }
 
 function renderDrawer(opts: Opts = {}) {
   const onChange = vi.fn(opts.onChange)
   const onJumpToLine = vi.fn(opts.jumpTo)
   const onClose = vi.fn(opts.onClose)
+  const onCopy = vi.fn(opts.onCopy)
   const utils = render(
     <TodoDrawer
       draft={opts.draft ?? ''}
       onChange={onChange}
       onJumpToLine={onJumpToLine}
       onClose={onClose}
+      onCopy={onCopy}
     />,
   )
-  return { ...utils, onChange, onJumpToLine, onClose }
+  return { ...utils, onChange, onJumpToLine, onClose, onCopy }
+}
+
+/** 列表当前显示的文字顺序 —— 专门用来钉「勾选不挪位置」。 */
+function labelsInOrder(container: HTMLElement): string[] {
+  return Array.from(container.querySelectorAll('.todo-label')).map((el) => el.textContent ?? '')
 }
 
 describe('TodoDrawer 列表', () => {
@@ -59,62 +72,113 @@ describe('TodoDrawer 列表', () => {
     expect(screen.getByText('第 11 项')).toBeTruthy()
   })
 
-  it('已完成的排到末尾，但一条都不隐藏', () => {
+  it('已完成的项留在原位，不沉到末尾', () => {
+    // 这条是 v0.3.4 的核心回归点。旧实现会排成
+    // ['未做 A', '未做 B', '已做', '也做了']，导致
+    // 「连点勾错」和「勾错了得滚下去找」两个问题。
     const { container } = renderDrawer({
       draft: '- [x] 已做\n- [ ] 未做 A\n- [x] 也做了\n- [ ] 未做 B',
     })
-    const labels = Array.from(container.querySelectorAll('.todo-label')).map(
-      (el) => el.textContent,
-    )
-    // 未完成保持正文顺序在前，已完成的沉到后面
-    expect(labels).toEqual(['未做 A', '未做 B', '已做', '也做了'])
+    expect(labelsInOrder(container)).toEqual(['已做', '未做 A', '也做了', '未做 B'])
+  })
+
+  it('顺序与正文行序严格一致', () => {
+    // 不只是"混在一起"，而是要**和正文一模一样**：
+    // 用户一边看列表一边对照正文，行序一致才不会读错位。
+    const { container } = renderDrawer({
+      draft: '开头\n- [ ] 甲\n- [x] 乙\n中间段落\n- [ ] 丙',
+    })
+    expect(labelsInOrder(container)).toEqual(['甲', '乙', '丙'])
   })
 })
 
-describe('TodoDrawer 勾选', () => {
-  it('勾选要把 [x] 写进正文，而不是只改界面', () => {
-    const { onChange } = renderDrawer({ draft: '- [ ] 买菜' })
-    fireEvent.click(screen.getByTitle('标记为完成'))
+describe('TodoDrawer 勾选（整行可点）', () => {
+  it('点文字就把 [x] 写进正文，而不是跳转', () => {
+    const { onChange, onJumpToLine } = renderDrawer({ draft: '- [ ] 买菜' })
+    fireEvent.click(screen.getByText('买菜'))
 
-    const written = (onChange.mock.calls[0]?.[0] ?? '') as string
     // 正文里必须真的写入 [x]，否则重开这条便笺又变回未完成
-    expect(written).toBe('- [x] 买菜')
+    expect(onChange).toHaveBeenCalledWith('- [x] 买菜')
+    // 而且**不能**顺带跳走 —— 这是本次改动最容易回退成旧行为的地方
+    expect(onJumpToLine).not.toHaveBeenCalled()
+  })
+
+  it('点勾选框本身也是切换（不能因为去掉它的 onClick 就失灵）', () => {
+    // 勾选框现在是 span + aria-hidden，靠事件冒泡到行容器。
+    // 若有人给它加回 stopPropagation，这条会立刻红。
+    const { container, onChange } = renderDrawer({ draft: '- [ ] 买菜' })
+    fireEvent.click(container.querySelector('.todo-box')!)
+    expect(onChange).toHaveBeenCalledWith('- [x] 买菜')
   })
 
   it('已完成可以取消勾选', () => {
     const { onChange } = renderDrawer({ draft: '- [x] 已完成的事' })
-    fireEvent.click(screen.getByTitle('标记为未完成'))
+    fireEvent.click(screen.getByText('已完成的事'))
     expect(onChange).toHaveBeenCalledWith('- [ ] 已完成的事')
   })
 
-  it('勾选多行里的某一条只动那一行', () => {
+  it('多行里点某一条只动那一行', () => {
     const { onChange } = renderDrawer({ draft: '- [ ] a\n- [ ] b\n- [ ] c' })
-    // 第 2 项的勾选框（索引 1）
-    fireEvent.click(screen.getAllByTitle('标记为完成')[1]!)
+    fireEvent.click(screen.getByText('b'))
     expect(onChange).toHaveBeenCalledWith('- [ ] a\n- [x] b\n- [ ] c')
+  })
+
+  it('Enter 与空格都能切换（键盘入口）', () => {
+    const { container, onChange } = renderDrawer({ draft: '- [ ] 用键盘勾' })
+    const row = container.querySelector('.todo-item')!
+    fireEvent.keyDown(row, { key: 'Enter' })
+    expect(onChange).toHaveBeenLastCalledWith('- [x] 用键盘勾')
+    fireEvent.keyDown(row, { key: ' ' })
+    expect(onChange).toHaveBeenLastCalledWith('- [x] 用键盘勾')
+  })
+
+  it('行容器带 checkbox 语义与选中态', () => {
+    // 光有 role 不够：aria-checked 没跟着 done 走的话，
+    // 读屏用户听到的永远是"未选中"。
+    const { container } = renderDrawer({ draft: '- [ ] 未做\n- [x] 已做' })
+    const rows = Array.from(container.querySelectorAll('.todo-item'))
+    expect(rows[0]?.getAttribute('role')).toBe('checkbox')
+    expect(rows[0]?.getAttribute('aria-checked')).toBe('false')
+    expect(rows[1]?.getAttribute('aria-checked')).toBe('true')
   })
 })
 
-describe('TodoDrawer 跳转正文', () => {
-  it('点待办文字回调行号，行号是正文里的真实行', () => {
-    const { onJumpToLine } = renderDrawer({ draft: '开头一句\n- [ ] 第二行\n结尾' })
-    fireEvent.click(screen.getByText('第二行'))
-    // 行号从 0 起，且必须计入前面那句普通文字 —— 差一行就跳到别处去了
-    expect(onJumpToLine).toHaveBeenCalledWith(1)
-  })
-
-  it('点文字不会顺带改正文（勾选框和文字是两件事）', () => {
-    const { onChange, onJumpToLine } = renderDrawer({ draft: '- [ ] 某项' })
-    fireEvent.click(screen.getByText('某项'))
-    expect(onJumpToLine).toHaveBeenCalled()
+describe('TodoDrawer 次要动作', () => {
+  it('复制按钮复制的是纯文字，不带 - [ ] 前缀', () => {
+    // 带前缀复制出去，粘到别处就是一行 Markdown；用户点「复制」想要的是
+    // 这句话本身（多半是发给别人）。
+    const { onCopy, onChange } = renderDrawer({ draft: '- [ ] 修打印机' })
+    fireEvent.click(screen.getByTitle('复制这一条'))
+    expect(onCopy).toHaveBeenCalledWith('修打印机')
+    // 复制不能顺带勾选 —— 事件必须 stopPropagation
     expect(onChange).not.toHaveBeenCalled()
   })
 
-  it('已完成项排在前面时，行号仍指向正文原位置', () => {
-    // 排序只影响显示顺序，不能影响行号 —— 否则点已完成项会跳错行
+  it('定位按钮才跳正文，并且不勾选', () => {
+    const { onJumpToLine, onChange } = renderDrawer({
+      draft: '开头一句\n- [ ] 第二行\n结尾',
+    })
+    fireEvent.click(screen.getByTitle('跳到正文这一行'))
+    // 行号从 0 起，且必须计入前面那句普通文字 —— 差一行就跳到别处去了
+    expect(onJumpToLine).toHaveBeenCalledWith(1)
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it('已完成项的定位行号仍指向正文原位置', () => {
+    // 顺序不再重排，但行号本来就来自 parseTodos，这里守一道防回归
     const { onJumpToLine } = renderDrawer({ draft: '- [x] 做完了\n- [ ] 没做' })
-    fireEvent.click(screen.getByText('做完了'))
+    fireEvent.click(screen.getAllByTitle('跳到正文这一行')[0]!)
     expect(onJumpToLine).toHaveBeenCalledWith(0)
+  })
+
+  it('没传 onCopy 时点复制不会抛', () => {
+    // onCopy 是可选属性，漏传不该炸掉整个抽屉
+    const onChange = vi.fn()
+    render(
+      <TodoDrawer draft="- [ ] 某项" onChange={onChange} onJumpToLine={vi.fn()} onClose={vi.fn()} />,
+    )
+    expect(() => fireEvent.click(screen.getByTitle('复制这一条'))).not.toThrow()
+    expect(onChange).not.toHaveBeenCalled()
   })
 })
 

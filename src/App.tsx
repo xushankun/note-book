@@ -749,6 +749,15 @@ export default function App() {
             setTodosOpen(false)
             setJump({ line })
           }}
+          onCopy={(text) => {
+            // 复制失败不弹「复制失败」：剪贴板被拒（焦点丢失、无权限）
+            // 是个没有补救动作的错误，说不说都得靠用户手动选中。
+            // 成功才给反馈，静默失败是这里唯一合理的选择。
+            void navigator.clipboard
+              .writeText(text)
+              .then(() => actions.toast('已复制', text.length > 40 ? `${text.slice(0, 40)}…` : text))
+              .catch(() => {})
+          }}
           onClose={() => setTodosOpen(false)}
         />
       )}

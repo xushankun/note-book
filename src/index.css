@@ -274,6 +274,11 @@ summary:focus-visible {
 }
 
 .titlebar .tb-brand {
+  /* 图标 + 名称成一组，垂直居中对齐。
+   * 原来是单独一段文字，现在多了一个 16px 图标，得从「文字行」变成「行内组」。 */
+  display: flex;
+  align-items: center;
+  gap: 7px;
   font-size: 12px;
   /* --text-3 在深色下对比度只有 2.8:1，品牌名几乎看不见，
      等于白占一块拖拽区。提到 text-2，让它作为"窗口标识"可读但不抢眼。 */
@@ -282,6 +287,12 @@ summary:focus-visible {
   pointer-events: none;
   user-select: none;
 }
+
+/* 图标本身不能再响应指针：整条 brand 都是拖拽区，
+ * 图标若可点会成为拖拽的"洞"，在它上面按住拖不动窗口。 */
+.titlebar .tb-logo { flex: 0 0 auto; display: block; }
+
+.titlebar .tb-name { line-height: 1; }
 
 .titlebar .tb-spacer { flex: 1; }
 
@@ -798,18 +809,30 @@ body.reordering .item { cursor: grabbing; }
 
 /* 待办抽屉里的条目。
  *
- * 底部条时代这里叫 `.todo-row`，现在结构变了（文字是按钮、可点击跳转），
- * 旧类名连同 `.todo-strip` / `.todo-inner` / `.todo-head` 一起删掉 ——
+ * 底部条时代这里叫 `.todo-row`，现在结构变了，旧类名连同
+ * `.todo-strip` / `.todo-inner` / `.todo-head` 一起删掉 ——
  * 留着不用的选择器，下次改样式时会被误认成「这里还有东西在用」。
+ *
+ * v0.3.4：整行可点 = 切换勾选。所以这条本身是点击目标，
+ * 要 cursor: pointer 和负外边距撑开的命中区（见 padding）。
  */
 .todo-item {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 7px 4px;
+  /* 左右留 6px 而不是 4px：整行可点后，贴边的文字挤在抽屉边框上很难看，
+   * 同时让 hover 底色有一圈内缩，看起来像"一行"而不是"一条色带"。 */
+  padding: 7px 6px;
+  margin: 0 -2px;
+  border-radius: var(--r-1);
   border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease-std);
 }
 .todo-item:last-child { border-bottom: none; }
+.todo-item:hover { background: var(--hover); }
+/* 键盘焦点必须看得见 —— 整行可点之后，它是 Tab 序列里的一站。 */
+.todo-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .todo-box {
   flex: 0 0 15px;
@@ -824,13 +847,13 @@ body.reordering .item { cursor: grabbing; }
   transition: border-color var(--dur-1) var(--ease-std), background var(--dur-1) var(--ease-std);
 }
 
-.todo-box:hover { border-color: var(--accent); }
+/* 勾选框不再自己吃 hover：整行都是点击目标，指示落在行上。
+ * 只保留「行 hover 时框边变亮」这一条，避免出现两个并列的 hover 态。 */
+.todo-item:hover .todo-box:not(.done) { border-color: var(--accent); }
 .todo-box.done { background: var(--accent); border-color: var(--accent); }
 .todo-box svg { opacity: 0; }
 .todo-box.done svg { opacity: 1; }
 
-/* 文字是可点击按钮（跳回正文），所以要显式去掉按钮的默认外观，
- * 让它看起来就是一行文字，只是 hover 时给个可点的暗示。 */
 .todo-label {
   flex: 1 1 auto;
   text-align: left;
@@ -838,15 +861,51 @@ body.reordering .item { cursor: grabbing; }
   line-height: 1.6;
   color: var(--text);
   padding: 0;
-  border-radius: var(--r-1);
-  cursor: pointer;
+  /* 整行可点时文字**不该**再有自己的 hover 变色：
+   * 那会让「文字可点」和「整行可点」看起来像两件事。 */
 }
-.todo-label:hover { color: var(--accent); }
 .todo-item.done .todo-label {
   color: var(--text-2);
   text-decoration: line-through;
   text-decoration-thickness: 1px;
   opacity: 0.8;
+}
+
+/* 悬停才出现的次要动作（复制 / 定位）。
+ *
+ * 默认 opacity:0 但仍占位（不是 display:none）：用 visibility 或
+ * display 切换会让文字宽度在悬停那一刻跳动一下 —— 那是全列表级别的抖动，
+ * 比"看不见但占着"难看得多。占位的代价是文字区少 14px 宽，
+ * 换来的是整块永远不会重排。
+ */
+.todo-acts {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  /* 与文字首行对齐：文字 13.5px/1.6 的行首在 3px 左右，图标 14px 居中差 1px */
+  margin-top: 1px;
+  opacity: 0;
+  transition: opacity var(--dur-1) var(--ease-std);
+}
+.todo-item:hover .todo-acts,
+.todo-item:focus-within .todo-acts { opacity: 1; }
+
+.todo-act {
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-1);
+  color: var(--text-3);
+  transition: background var(--dur-1) var(--ease-std), color var(--dur-1) var(--ease-std);
+}
+.todo-act:hover { background: var(--active); color: var(--text); }
+
+/* 触屏 / 窄窗口下没有 hover 可言：这两个动作会永远看不见。
+ * 只要指针是粗的（触摸），就直接常显 —— 否则功能等于不存在。 */
+@media (pointer: coarse) {
+  .todo-acts { opacity: 1; }
 }
 
 .todo-empty-hint { margin-top: 8px; font-size: 11.5px; color: var(--text-3); }

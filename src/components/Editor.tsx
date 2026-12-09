@@ -291,6 +291,20 @@ export function Editor({
     if (e.nativeEvent.isComposing) return
 
     const el = e.currentTarget
+    // ===== 文本源取 el.value，不取 draft =====
+    //
+    // selectionStart/selectionEnd 是 **DOM 的** 坐标，而 draft 是 **React state**。
+    // 两者在「用户刚敲完、React 还没提交这一帧」的瞬间会不一致 ——
+    // 用 DOM 的坐标去切 state 的文本，切出来的内容就是错的。
+    //
+    // 这不是理论风险：多行 Ctrl+Enter 的视觉核对跑出过一次
+    // 「第 1 行变待办 ""、行数 3」—— 送进去 29 个字符，却被从错误的下标切开，
+    // 首行被截掉、总行数少一。重跑三次都没复现，正是典型的竞态。
+    //
+    // el.value 与 selectionStart 同源，坐标必然自洽。受控组件里
+    // 绝大多数时候 el.value === draft，所以这个改动在正常路径上零影响；
+    // 只在那一帧不一致时，它才把结果从「错的」变成「对的」。
+    const text = el.value
     const caret = el.selectionStart
     const mod = e.ctrlKey || e.metaKey
 
@@ -301,7 +315,7 @@ export function Editor({
       e.preventDefault()
       const stamp = `${stampNow()} `
       applyEdit({
-        content: draft.slice(0, caret) + stamp + draft.slice(caret),
+        content: text.slice(0, caret) + stamp + text.slice(caret),
         caret: caret + stamp.length,
       })
       return
@@ -310,7 +324,7 @@ export function Editor({
     // Ctrl+D 勾选当前待办（不选中文本时才有意义 —— 有选区时 Ctrl+D 应该是别的语义，
     // 直接放行让浏览器处理，避免抢走用户想做的复制/查找）
     if (mod && e.key.toLowerCase() === 'd' && el.selectionStart === el.selectionEnd) {
-      const r = toggleTodoAtCaret(draft, caret)
+      const r = toggleTodoAtCaret(text, caret)
       if (r) {
         e.preventDefault()
         applyEdit(r)
@@ -323,7 +337,7 @@ export function Editor({
     if (mod && e.key === 'Enter') {
       const selStart = el.selectionStart
       const selEnd = el.selectionEnd
-      const r = makeLineTodo(draft, selStart, selEnd)
+      const r = makeLineTodo(text, selStart, selEnd)
       if (r) {
         e.preventDefault()
         // 有选区时选区仍框住原内容：起点不变（行首没动过），终点跟着右移。
@@ -335,7 +349,7 @@ export function Editor({
 
     // Enter 在待办行末尾自动续写。不是待办行就放行走默认换行
     if (e.key === 'Enter' && !mod && !e.shiftKey && !e.altKey) {
-      const r = continueTodoOnEnter(draft, caret)
+      const r = continueTodoOnEnter(text, caret)
       if (r) {
         e.preventDefault()
         applyEdit(r)
