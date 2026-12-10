@@ -175,7 +175,7 @@ src/                      前端
   components/             TitleBar / Sidebar / Editor / 浮层 / 抽屉 / StickerBody
   hooks/                  useStore（全局状态）、useAutosave、useReminders、useActiveNoteSync、
                           useStickerWindow、useStickerAppearance、useImportDrop、useTrayEvents、useNoteDeletion、useNoteColor
-  lib/api.ts              所有 invoke 调用集中处（57 个命令封装）
+  lib/api.ts              所有 invoke 调用集中处（58 个命令封装）
   lib/text.ts             纯函数（标题提取、待办解析与编辑、时间格式、高亮切分）
   lib/remind.ts           提醒到点判定与正文拼装
   lib/remindQuick.ts      快捷时间（今晚 20 点 / 明早 9 点 / 下周同一时间）
@@ -204,7 +204,7 @@ src-tauri/                Rust 后端
   src/core/fonts.rs       自导入字体的落盘与读取
   src/core/window_policy.rs 窗口策略纯函数（关窗该隐藏还是销毁、label 编解码）
   windows/hooks.nsh       NSIS 钩子：装完自己把应用拉起来（见 PRD 16.3.5）
-  src/commands.rs         命令层（薄，只做参数转换与加锁），57 个命令
+  src/commands.rs         命令层（薄，只做参数转换与加锁），58 个命令
   src/tray.rs             托盘、窗口显隐切换、窗口状态持久化
   src/sticker_window.rs   贴纸窗的创建、恢复、几何节流
 
@@ -334,7 +334,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `src/lib/text.test.ts` | 92 | 标题提取、待办解析与时间格式化、搜索高亮、导出文件名、**待办增删改（Ctrl+Enter 插入 / 行尾续写 / 空待办删除 / 行首自动补全）的四类边界** |
 | `src/App.test.tsx` | 77 | 快捷键分发、**Ctrl+Z 在正文框里不抢编辑器撤销**、**Ctrl+N 传 allowEmpty=true**、删除→撤销、搜索后编辑区跟随、托盘事件、关窗前落盘、右键改色、抽屉回滚后刷新、**切走时丢弃空白草稿（开关关闭则不丢）** |
 | `src/components/SettingsDrawer.test.tsx` | 64 | 恢复必二次确认且提示自动备份、自启失败如实回填、备份校验失败额外警告、**「关于与更新」只有一个标题且版本号不重复**、字体导入与删除、下拉分组 |
-| `src/lib/api.test.ts` | 63 | 57 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
+| `src/lib/api.test.ts` | 63 | 58 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
 | `src/components/Sidebar.test.tsx` | 52 | 三种空状态文案、搜索高亮、颜色筛选、统计与徽标、拖拽调宽的 200/420 夹紧、**拖动排序（合成分组的落点夹紧、阈值、失败回读）**、**窗口化（只挂一屏、占位总高、滚动后换段、选中行钉住、reveal 滚动与聚焦）** |
 | `src/components/Overlays.test.tsx` | 40 | **Confirm 的 Esc/遮罩/Enter**、Drawer、右键菜单贴边与外部关闭、提醒浮层、Toast、撤销条、**Row 的 row-main 结构** |
 | `src/lib/remindQuick.test.ts` | 39 | 快捷时间（今晚 20 点 / 明早 9 点 / 下周同一时间）跨天、月末、年末、闰年 |
@@ -407,7 +407,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 > **口径这件事踩过六次**：第一次只统计 5 个文件就报「100%」；第二次把组件加进来报 51.5%；
 > 第三次报 84.5% 但 `include` 里漏了 `App.tsx`；第四次是发布说明把测试条数写错；
-> 第五次是 `version.ts` 只测不统计；第六次是 `api.ts`（57 个命令封装）不在分母里，
+> 第五次是 `version.ts` 只测不统计；第六次是 `api.ts`（58 个命令封装）不在分母里，
 > 导致「lib 层 100%」从来没有把它算进去过。
 > 每次都是同一个毛病：**只挑好算的报，或者改了代码没回头同步数字**。
 > 现在的核对办法：用 `Get-ChildItem src -Recurse -File` 取出运行时文件（排除 `*.test.*`、
