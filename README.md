@@ -475,6 +475,9 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 用 e2e 专用配置构建是为了拿到调试端口；正式发布包**没有**也不该有调试端口，
 所以「安装后的程序」只能人工验或截图 —— 这是设计上的边界，不是偷懒。
 
+> 2026-12-10 实测（v0.3.6，release profile）：e2e **68/68**、多窗口 **30/30** 全过。
+> release 下才会暴露的资源路径与白屏问题，从此有自动覆盖，不再靠人眼。
+
 数据校验走**前端自己的 IPC 通道**（`window.__TAURI__.core.invoke`），不直读 SQLite —— 零外部依赖（CI 的 Windows runner 没有 Python），且顺带验证了命令层真能调通。
 
 备份专项 14 条，重点是 WAL 陷阱：刚保存就备份，内容必须已在快照里。解包 `.nbbackup` 用 `scripts/unzip.mjs`（纯 Node zlib 实现的最小 zip 解析器），不用 `Expand-Archive` —— 后者按扩展名判类型，会拒绝 `.nbbackup`。
@@ -534,13 +537,13 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 | `cargo check` | 零告警 | ✅ |
 | 产物校验 | 6 / 6 | ✅ |
 | Release 资产名为纯 ASCII + `.sig` 同名配对 | ✅ | ✅ |
-| 端到端（release exe） | 待手动 | 手动 |
+| 端到端（release exe） | 68 / 68（`--exe` 驱动） | 手动 |
 | 端到端（NSIS 安装后的程序） | 待手动 | 手动 |
 
-> 上表是本地实跑的结果（`npm run regress` 与两层探针）。release exe 与安装后的程序
-> 仍需手动各跑一遍 —— debug 能过不代表交付物能过：资源路径、图标、权限清单在
-> release 下才最终确定，白屏 bug 就只在 release 里出现。这两项因为要装 NSIS 包、
-> 依赖 GitHub 下载，没塞进流水线，本轮也没有验证。
+> 上表是本地实跑的结果（`npm run regress` 与两层探针，release 那次用 `--exe` 指向
+> `target/release` 的产物）。**安装后的程序**仍需人工验：正式包没有调试端口，
+> CDP 连不上，这是设计上的边界。它没进流水线，也不该进 —— 装包会动用户的
+> `%LOCALAPPDATA%\便笺`。
 
 ### 性能基线
 
