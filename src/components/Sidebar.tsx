@@ -54,7 +54,7 @@ export function Sidebar({
   onNew,
 }: Props) {
   const { state, actions } = store
-  const { notes, query, filterColor, current, settings, info } = state
+  const { notes, query, filterColor, onlyRemind, current, settings, info } = state
   const searchRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
 
@@ -303,10 +303,12 @@ export function Sidebar({
         ? `没有找到包含「${query}」的便笺`
         : filterColor
           ? '这个颜色下还没有便笺'
-          : '还没有便笺。按 Ctrl K 记第一条。'
+          : onlyRemind
+            ? '没有带提醒的便笺。在正文里按 Ctrl 点击时间按钮可以设一个提醒。'
+            : '还没有便笺。按 Ctrl K 记第一条。'
       : ''
 
-  const canDrag = !query.trim() && !filterColor
+  const canDrag = !query.trim() && !filterColor && !onlyRemind
 
   return (
     <aside className="sidebar">
@@ -371,6 +373,16 @@ export function Sidebar({
           title="只看未分类"
           onClick={() => actions.setFilterColor(filterColor === 'none' ? null : 'none')}
         />
+        {/* 「只看有提醒」用文字胶囊而不是第七个圆点：它不是颜色，
+            和六个色点并列会被读成「第七种颜色」。margin-left:auto 推到右端。 */}
+        <button
+          className={`cf-remind${onlyRemind ? ' on' : ''}`}
+          title="只看设了提醒的便笺"
+          aria-pressed={onlyRemind}
+          onClick={() => actions.setOnlyRemind(!onlyRemind)}
+        >
+          有提醒
+        </button>
       </div>
 
       <div className="list" ref={listRef}>

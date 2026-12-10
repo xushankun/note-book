@@ -95,7 +95,7 @@ export default function App() {
    * 不会因此把用户点选强行拉回：下面 `stillThere` 一旦命中就 return，
    * 只要当前便笺还在列表里，重跑多少次都不动它。
    */
-  const filterKey = `${state.query}\u0000${state.filterColor ?? ''}`
+  const filterKey = `${state.query}\u0000${state.filterColor ?? ''}\u0000${state.onlyRemind ? '1' : '0'}`
   const listIdKey = state.notes.map((n) => n.id).join('\u0000')
   useEffect(() => {
     if (state.loading || state.fatal) return

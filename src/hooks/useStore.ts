@@ -31,6 +31,8 @@ export interface State {
   /* 查询与筛选 */
   query: string
   filterColor: FilterColor
+  /** 只看设了提醒的便笺。PRD FR-09.7；纯展示过滤，不改查询。 */
+  onlyRemind: boolean
 
   /* UI */
   loading: boolean // 首次加载
@@ -53,6 +55,7 @@ type Action =
   | { type: 'saveState'; state: State['saveState']; error?: string | null; at?: number }
   | { type: 'query'; query: string }
   | { type: 'filterColor'; color: FilterColor }
+  | { type: 'onlyRemind'; on: boolean }
   | { type: 'settings'; settings: Settings }
   | { type: 'info'; info: AppInfo }
   | { type: 'trash'; items: NoteSummary[] }
@@ -82,6 +85,7 @@ export const INITIAL: State = {
   fonts: [],
   query: '',
   filterColor: null,
+  onlyRemind: false,
   loading: true,
   switching: false,
   saveState: 'idle',
@@ -120,6 +124,8 @@ export function storeReducer(s: State, a: Action): State {
       return { ...s, query: a.query }
     case 'filterColor':
       return { ...s, filterColor: a.color }
+    case 'onlyRemind':
+      return { ...s, onlyRemind: a.on }
     case 'settings':
       return { ...s, settings: a.settings }
     case 'info':
@@ -196,13 +202,17 @@ export function useStore() {
   const reload = useCallback(async () => {
     const my = ++reqSeq.current
     try {
-      const notes = await api.listNotes(state.query, state.filterColor, false)
+      const all = await api.listNotes(state.query, state.filterColor, false)
+      // 「只看有提醒」在客户端过滤：后端查询不变，不为一次点击加一个命令参数。
+      // 已触发与已错过的也算「有提醒」—— 用户找的是「我给它设过提醒的那几条」，
+      // 而不是「还没响的」。
+      const notes = state.onlyRemind ? all.filter((n) => n.remindAt !== null) : all
       // 丢弃过期响应，避免快速输入时列表闪回旧结果
       if (my === reqSeq.current) dispatch({ type: 'notes', notes })
     } catch (e) {
       dispatch({ type: 'toast', title: '列表加载失败', body: String(e) })
     }
-  }, [state.query, state.filterColor])
+  }, [state.query, state.filterColor, state.onlyRemind])
 
   useEffect(() => {
     if (state.loading || state.fatal) return
@@ -292,6 +302,7 @@ export function useStore() {
     () => ({
       setQuery: (query: string) => dispatch({ type: 'query', query }),
       setFilterColor: (color: FilterColor) => dispatch({ type: 'filterColor', color }),
+      setOnlyRemind: (on: boolean) => dispatch({ type: 'onlyRemind', on }),
       toast: (title: string, body?: string) => dispatch({ type: 'toast', title, body }),
       closeToast: () => dispatch({ type: 'closeToast' }),
       setUndo: (note: { id: string; title: string } | null) => dispatch({ type: 'undo', note }),

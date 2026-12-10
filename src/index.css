@@ -232,6 +232,7 @@ input::selection {
 .win-btn:focus-visible,
 .cf-dot:focus-visible,
 .cf-none:focus-visible,
+.cf-remind:focus-visible,
 .ed-dot:focus-visible,
 .todo-box:focus-visible,
 summary:focus-visible {
@@ -479,6 +480,23 @@ summary:focus-visible {
   border-color: var(--text-2);
   box-shadow: 0 0 0 2px var(--panel), 0 0 0 3.5px var(--text-2);
 }
+
+/* 「只看有提醒」。文字胶囊而不是第七个圆点：它不是颜色。 */
+.cf-remind {
+  margin-left: auto;
+  padding: 1px 7px 2px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.5;
+  transition: color var(--dur-1) var(--ease-std), border-color var(--dur-1) var(--ease-std);
+}
+
+.cf-remind:hover { color: var(--text); border-color: var(--text-2); }
+
+.cf-remind.on { color: var(--accent); border-color: var(--accent); }
 
 .list { flex: 1 1 0; overflow-y: auto; padding: 2px 8px 10px; min-height: 0; }
 

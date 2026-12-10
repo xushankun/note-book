@@ -149,6 +149,16 @@ describe('storeReducer', () => {
     expect(s.query).toBe('金桥')
   })
 
+  it('onlyRemind 是开关，与颜色筛选互不影响', () => {
+    const on = storeReducer(INITIAL, { type: 'onlyRemind', on: true })
+    expect(on.onlyRemind).toBe(true)
+    // 颜色筛选不因为打开「有提醒」被清掉，反之亦然
+    const both = storeReducer(on, { type: 'filterColor', color: 'blue' })
+    expect(both.onlyRemind).toBe(true)
+    expect(both.filterColor).toBe('blue')
+    expect(storeReducer(both, { type: 'onlyRemind', on: false }).onlyRemind).toBe(false)
+  })
+
   it('filterColor 支持「未分类」与清空', () => {
     const none = storeReducer(INITIAL, { type: 'filterColor', color: 'none' })
     expect(none.filterColor).toBe('none')

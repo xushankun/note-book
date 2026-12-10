@@ -68,6 +68,7 @@ function fakeStore(
       notes: [],
       query: '',
       filterColor: null,
+      onlyRemind: false,
       current: null,
       settings,
       info: info(),
@@ -76,6 +77,7 @@ function fakeStore(
     actions: {
       setQuery: vi.fn(),
       setFilterColor: vi.fn(),
+      setOnlyRemind: vi.fn(),
       setSettings: vi.fn(),
       reload: vi.fn().mockResolvedValue(undefined),
       toast: vi.fn(),
@@ -260,6 +262,29 @@ describe('Sidebar 搜索与筛选', () => {
 
     fireEvent.click(screen.getByTitle('只看蓝色'))
     expect(setFilterColor).toHaveBeenCalledWith('blue')
+  })
+
+  it('「有提醒」点一下开启，再点关闭（它是开关，不是单选）', () => {
+    const setOnlyRemind = vi.fn()
+    const store = fakeStore({ notes: [summary('n1')], onlyRemind: false }, { setOnlyRemind })
+    renderSidebar(store)
+
+    fireEvent.click(screen.getByTitle('只看设了提醒的便笺'))
+    expect(setOnlyRemind).toHaveBeenCalledWith(true)
+  })
+
+  it('已开启「有提醒」时再点会关掉', () => {
+    const setOnlyRemind = vi.fn()
+    const store = fakeStore({ notes: [summary('n1')], onlyRemind: true }, { setOnlyRemind })
+    renderSidebar(store)
+
+    fireEvent.click(screen.getByTitle('只看设了提醒的便笺'))
+    expect(setOnlyRemind).toHaveBeenCalledWith(false)
+  })
+
+  it('开启「有提醒」但一条都没有时，空状态说清是筛选造成的', () => {
+    renderSidebar(fakeStore({ notes: [], onlyRemind: true }))
+    expect(screen.getByText(/没有带提醒的便笺/)).toBeTruthy()
   })
 })
 
