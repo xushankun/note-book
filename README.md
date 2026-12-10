@@ -19,10 +19,13 @@ Tauri v2 + React 19 + SQLite，全部数据留在本机 —— 不联网、不�
 2. **关闭不等于丢失**。点 × 收进托盘，内容 600 ms 内已经落盘。
 3. **数据是你的**。一个 SQLite 文件，可备份、可搬走、可脱离本应用读取。
 
-> 空白便笺的处理值得说明：`Ctrl+K` 浮层里空内容按 Enter **什么都不产生**，
-> 而「+」/`Ctrl+N` 会**真的留下一条空白便笺**。后者是刻意的 —— 你要一张白纸，
-> 它得先有 id 和时间戳才能往里写。代价是：点了「+」又没输入就关掉，
-> 列表里会多一条「未命名」。手动删掉即可（进回收站，可恢复）。
+> 空白便笺的处理值得说明，两个入口的意图正好相反：`Ctrl+K` 浮层里空内容按 Enter
+> **什么都不产生**；「+」/`Ctrl+N` 则**真的留下一条空白便笺** —— 你要一张白纸，
+> 它得先有 id 和时间戳才能往里写。
+>
+> 这条草稿不会一直赖在列表里：新建后一个字没写就切走时，会自动丢弃它
+> （设置 →「丢弃空白草稿」，默认开启）。关掉这个开关就退回旧行为：列表里留一条
+> 「未命名」，手动删进回收站。实现见 `App.tsx` 的 `select()` 与后端 `drop_empty_drafts`。
 
 ## 功能
 
@@ -31,6 +34,9 @@ Tauri v2 + React 19 + SQLite，全部数据留在本机 —— 不联网、不�
 | **自动保存** | 停止输入 600 ms 落盘，不需要按 Ctrl+S（按了也不会弹保存框） |
 | **全文搜索** | 标题 + 正文实时过滤，`Ctrl+F` 聚焦；从结果打开长便笺会**自动滚到命中处并选中** |
 | **待办行** | 行首输入 `- [ ]` 自动识别，可勾选；已完成项自动划线。`Ctrl+Enter` 加一条、行尾 `Enter` 续写、`Ctrl+D` 勾选 |
+| **待办抽屉** | 编辑器工具栏的清单按钮打开，整行可点即勾选；底部进度条与剩余项数；悬停可复制该条或跳回正文那一行。顺序恒等于正文，勾选前后都不重排 |
+| **桌面贴纸窗** | 列表右键「贴到桌面」，把一条便笺钉在桌面上：只读镜像 + 可勾待办，顶栏可置顶 / 回主窗 / 撕掉。最多同时贴 8 个，重启后原样贴回 |
+| **自导入字体** | 设置里导入 `.ttf` / `.otf` / `.woff` / `.woff2` / `.ttc`（单个 ≤ 50 MB），与 5 种内置预设共用同一个字体下拉 |
 | **拖放导入** | 把 `.txt` / `.md` 拖进窗口即导入，一个文件一条便笺；自动识别 UTF-8 / GBK / UTF-16（带 BOM） |
 | **置顶** | 右键置顶，排序时永远在最前；右键还可复制正文、删除 |
 | **手动排序** | 按住列表项上下拖动调整顺序，顺序持久化（筛选中拖动只调整可见项） |
@@ -41,7 +47,7 @@ Tauri v2 + React 19 + SQLite，全部数据留在本机 —— 不联网、不�
 | **托盘常驻** | 关闭窗口收进托盘，`Ctrl+K` 唤起快速记录浮层 |
 | **全局快捷键** | 默认 `Ctrl+Alt+N`，窗口在后台/托盘也能唤出到前台，设置里可改 |
 | **开机自启** | 登录后带 `--silent` 静默启动到托盘，不弹窗 |
-| **深浅主题** | 跟随系统或手动切换，字号与字体可调（5 种预设，中文界面跟着变） |
+| **深浅主题** | 跟随系统或手动切换，字号三档，字体 5 种内置预设或自导入（界面与正文共用，中文界面跟着变） |
 | **整库备份** | 一键 `VACUUM INTO` 快照（`.nbbackup`），或导出全部为 Markdown 文件夹 |
 | **自动备份** | 启动后若距上次超过 24 小时，自动备份一份，保留最近 7 份；设置页显示最近一份的时间与大小，可一键恢复 |
 | **导出单条** | 右键「另存为 TXT」，UTF-8 with BOM + CRLF，记事本直接打开不乱码 |
@@ -101,8 +107,11 @@ Tauri v2 + React 19 + SQLite，全部数据留在本机 —— 不联网、不�
 | 正文：新增一条待办 | `Ctrl+Enter` |
 | 正文：待办行尾续写下一条 | `Enter` |
 | 正文：勾选 / 取消当前待办 | `Ctrl+D` |
+| 待办抽屉（应用内） | 编辑器工具栏的清单按钮 |
+| 贴到桌面 | 列表右键 →「贴到桌面」 |
 | 浮层内保存并关闭 | `Enter` |
 | 浮层内换行 | `Shift+Enter` |
+| 贴纸窗：勾选该行待办 | 点整行 / `Enter` / 空格 |
 
 右键列表项还有：置顶 / 取消置顶、复制正文、另存为 TXT、删除。
 
@@ -162,9 +171,10 @@ strings node_modules/@tauri-apps/cli-win32-x64-msvc/cli.win32-x64-msvc.node \
 
 ```
 src/                      前端
-  components/             TitleBar / Sidebar / Editor / 浮层 / 抽屉
-  hooks/                  useStore（全局状态）、useAutosave、useReminders
-  lib/api.ts              所有 invoke 调用集中处
+  components/             TitleBar / Sidebar / Editor / 浮层 / 抽屉 / StickerBody
+  hooks/                  useStore（全局状态）、useAutosave、useReminders、useActiveNoteSync、
+                          useStickerWindow、useStickerAppearance
+  lib/api.ts              所有 invoke 调用集中处（57 个命令封装）
   lib/text.ts             纯函数（标题提取、待办解析与编辑、时间格式、高亮切分）
   lib/remind.ts           提醒到点判定与正文拼装
   lib/remindQuick.ts      快捷时间（今晚 20 点 / 明早 9 点 / 下周同一时间）
@@ -172,22 +182,34 @@ src/                      前端
   lib/sublabel.ts         列表副行文案（更新时间 + 提醒 + 置顶标记）
   lib/version.ts          版本号比较（与后端 is_newer 同语义）
   lib/fonts.ts            字体预设的 CSS 字体栈（界面与正文共用）
+  lib/fontDetect.ts       本机字体探测（判断某个预设到底装没装）
+  lib/fontLoader.ts       自导入字体的解码与 FontFace 注册
+  lib/appearance.ts       主题换算（system 偏好 → light/dark），主窗与贴纸窗共用
+  lib/stickerLabel.ts     贴纸窗 label 编解码（与 Rust window_policy 一一对应）
+  lib/perf.ts             启动与切换的耗时打点（只打印，不做断言）
   index.css               设计令牌 + 全部样式，深浅主题只换 CSS 变量
+  main.tsx / sticker.tsx  两个入口：主窗、贴纸窗（各自只做挂载）
 
 src-tauri/                Rust 后端
-  src/core/db.rs          SQLite：CRUD、历史版本、VACUUM INTO 备份、恢复
+  src/core/db.rs          SQLite：CRUD、历史版本、手动排序、VACUUM INTO 备份、恢复、迁移
   src/core/platform.rs    Windows 系统调用（开机自启、资源管理器）
   src/core/text.rs        与前端 text.ts 对齐的纯函数
   src/core/import.rs      txt / md 导入：编码嗅探（BOM / UTF-8 / GB18030）、清洗、校验
   src/core/hotkey.rs      全局快捷键：组合键归一、注册/热更新、失败回传
   src/core/update.rs      检查 GitHub Release、下载校验、调用安装器
+  src/core/autobackup.rs  24 小时自动备份与保留最近 7 份
+  src/core/fonts.rs       自导入字体的落盘与读取
+  src/core/window_policy.rs 窗口策略纯函数（关窗该隐藏还是销毁、label 编解码）
   windows/hooks.nsh       NSIS 钩子：装完自己把应用拉起来（见 PRD 16.3.5）
-  src/commands.rs         命令层（薄，只做参数转换与加锁）
+  src/commands.rs         命令层（薄，只做参数转换与加锁），57 个命令
   src/tray.rs             托盘、窗口显隐切换、窗口状态持久化
+  src/sticker_window.rs   贴纸窗的创建、恢复、几何节流
 
 scripts/                  图标生成、产物校验、e2e 配置生成、回归编排、zip 解包、Secret 上传
 .shots/                   端到端与专项测试脚本（截图产物不入库）
-  e2e.mjs                 59 条端到端断言（CDP 驱动真实 WebView2）
+  e2e.mjs                 68 条端到端断言（CDP 驱动真实 WebView2）
+  probe-sticker.mjs       30 条多窗口验收（贴纸窗作为独立 CDP target）
+  verify-v032.mjs         52 条视觉与交互核对（真实布局、字体像素测量）
   backup_test.mjs         14 条备份/恢复专项
   shot-settings-full.mjs  设置页整页截图 + 布局量测（人工核对用，非断言）
   verify-update-link.mjs  发版后实测 check_update 能否取到新版本
@@ -222,56 +244,64 @@ WAL 模式。**不要直接复制 `notes.db`** —— 最近写入可能还在 `
 ### 日常回归（改完代码就跑这个）
 
 ```bash
-npm run regress              # 完整：单元 + e2e + Rust
-npm run regress -- --fast    # 只单元（约 25s，改前端时用）
-npm run regress -- --no-e2e  # 单元 + Rust（改后端时用）
+npm run regress               # 完整：单元 + e2e + 多窗口 + 视觉 + Rust
+npm run regress -- --fast     # 只单元（约 27s，改前端时用）
+npm run regress -- --no-e2e   # 单元 + Rust（改后端时用）
+npm run regress -- --no-multi # 跳过两层探针（少等一分钟）
 ```
 
-输出是一张表，不是滚屏（下面是**构建已被跳过**的快场景，冷构建会慢得多）：
+输出是一张表，不是滚屏（下面是缓存热时的实测）：
+
+**e2e 那一步的耗时波动最大**：需要重建前端与 debug exe 时会到 88s 左右，一次完整回归实测 203s；纯增量时 60s 上下。其余四层与缓存无关。
 
 ```
 ════════════════════════════════════════
- 回归结果  通过   3/3 层   64s
+ 回归结果  通过   5/5 层   147s
 ════════════════════════════════════════
- ✓ 单元    612 条通过      覆盖 97.11%   21.0s
- ✓ e2e   66/66 通过                    35.6s
- ✓ Rust  137 条通过                     3.3s
+ ✓ 单元     825 条通过      覆盖 96.94%    30.2s
+ ✓ e2e    68/68 通过                  59.5s
+ ✓ 多窗口    30/30 通过                  36.0s
+ ✓ 视觉     52/52 通过                  18.3s
+ ✓ Rust   187 条通过                    3.6s
 ════════════════════════════════════════
 ```
 
-> 同一套用例在**冷构建**下实测是 220s（单元 49.6s + e2e 115.4s + Rust 55.1s），
-> 表里的 64s 只在源码没动、exe 与缓存都新鲜时成立。别拿 64s 去承诺别人的首次体验。
+**多窗口与视觉这两层是这一版加进来的**（以前只在 CI 里跑）。它们复用 e2e 构建出的
+debug exe，不额外编译，合起来约 55s。少了这两层，改贴纸窗或界面布局时本地「全绿」
+其实什么都没验到 —— jsdom 里没有第二个窗口，也没有真实布局与字体像素测量。
 
 耗时说明（重要，否则会误以为脚本慢）：
 
 | 场景 | 耗时 |
 |---|---|
-| 没改代码 / 只改前端 | **约 25s**（快档）/ **约 64s**（完整，构建被跳过） |
-| 改了前端组件 | 约 60s（e2e 重建前端 + 断言） |
-| 改了 Rust，首次 | 约 340s（dev 与 test 两个 profile 各编一次） |
-| 改了 Rust，之后 | 约 64s |
+| 只跑单元（`--fast`） | **27s**（实测） |
+| 完整（缓存热） | **203s**（实测） |
+| 完整但需要重建 e2e 版 | 约 6 分钟量级（e2e 那一步单独实测 243.9s，其余层不变） |
+| 改了 Rust，首次 | 再加一次 test profile 全量编译，约 5~7 分钟量级 |
 
-`cargo test` 用 test profile，`tauri build --debug` 用 dev profile，产物不共享且互相让缓存失效。
-这是 Cargo 的固有行为，单次完整回归无法低于这个量级。脚本能做的是：
-e2e 只在「源码比 exe 新」时才构建（否则直接跑，36 秒），以及把两层各自编一次而不是编三次。
-
-> **feature 组合不同会让两套缓存互相打架 —— 这个问题已经修掉了。**
-> e2e 走 `tauri build --debug --no-bundle`（**default features**，带 `custom-protocol`），
-> Rust 层跑 `cargo test --no-default-features`。两者在同一个 target 目录里是两套
-> 不同指纹的产物，会互相让对方失效：262 个 crate 重编一遍，**全程没有任何输出**，
-> 看起来就是卡死（实测踩过：20 分钟零产物，只能 kill）。
+> **profile 隔离是硬约束**：`cargo test` 用 test profile，`tauri build --debug` 用 dev
+> profile，产物不共享且互相让对方的缓存失效。所以「五层都跑」必然有一层要付一次
+> 全量编译 —— 这不是脚本能优化掉的，是 Rust 构建模型的固有成本。脚本能做的是：
+> e2e 只在源码比 exe 新时才构建，以及把两层各编一次而不是编三次。
 >
-> v0.1.9 起 Rust 层改用独立目录 `src-tauri/target-rust-test`（`regress.mjs` 里设
-> `CARGO_TARGET_DIR`），两边不再碰同一批文件。代价是第一次多编一遍，
-> 之后各用各的缓存，完整三层稳定在 **约 100s**。顺带 `LNK1104` 也消失了 ——
-> 那个错是编辑器占着主 target 里的 `serde_derive-*.dll`，隔离后不再抢。
+> v0.1.9 起 Rust 层用独立目录 `src-tauri/target-rust-test`（`regress.mjs` 里设
+> `CARGO_TARGET_DIR`）：e2e 走 default features（带 `custom-protocol`），Rust 层走
+> `--no-default-features`，同一个 target 目录里它们是两套指纹的产物，会互相让对方
+> 失效 —— 实测 262 个 crate 重编、**全程没有任何输出**，看起来就是卡死。顺带
+> `LNK1104` 也消失了：那个错是编辑器占着主 target 里的 `serde_derive-*.dll`。
+>
+> **踩过一次的坑**：`run()` 用 `shell: true` 却没给命令加引号，Node 装在
+> `C:\Program Files` 下时 `process.execPath` 会被 cmd.exe 按空格切开，
+> 报错是 `'C:\Program' is not recognized`。现在带空格的命令会先加引号。
 
 ### 分项命令
 
 ```bash
 npm run check                # 类型检查 + 单元测试 + 覆盖率门槛
-npm run e2e:dev              # 端到端（自动按需构建，35~60s）
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（137 条）
+npm run e2e:dev              # 端到端（自动按需构建，35~90s）
+node .shots/probe-sticker.mjs # 多窗口验收（30 条），需先有 debug exe
+node .shots/verify-v032.mjs   # 视觉与交互核对（52 条），同上
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（187 条）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（6 项）
 ```
@@ -291,126 +321,114 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 前端测试
 
-612 条，分三类（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写）：
+825 条，分三类（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写）：
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
-| `src/lib/text.test.ts` | 80 | 标题提取、待办解析与时间格式化、搜索高亮、导出文件名、**待办增删改（Ctrl+Enter 插入 / 行尾续写 / 空待办删除 / 行首自动补全）的四类边界** |
-| `src/lib/remind.test.ts` | 19 | 提醒到点判定、迟到 30 分钟边界、提醒正文拼装 |
-| `src/lib/autosave.test.ts` | 21 | 自动保存队列、重试退避、**串稿防护**（id 与内容绑定） |
-| `src/lib/remindQuick.test.ts` | 39 | 快捷时间（今晚 20 点 / 明早 9 点 / 下周同一时间）跨天、月末、年末、闰年 |
-| `src/lib/sublabel.test.ts` | 16 | 列表副行文案与拼接顺序，置顶/已错过不重复 |
-| `src/lib/api.test.ts` | 44 | 38 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
-| `src/lib/version.test.ts` | 9 | 版本号解析与比较，带 `v` 前缀与预发布后缀；单段 `"1"`、`"0.1.x"` 等非法输入一律判「没有更新」 |
-| `src/hooks/useStore.test.ts` | 22 | reducer 状态迁移（全部 action） |
-| `src/hooks/useStore.hook.test.tsx` | 28 | **重载丢弃过期响应**、首启失败进 fatal、卸载后不写入、主题/字号/侧栏宽副作用、toast 与撤销条自动关闭 |
-| `src/hooks/useAutosave.test.tsx` | 10 | 防抖时序、**切便笺不串稿**、失败重试与内容保全、迟到响应不回填 |
-| `src/hooks/useReminders.test.tsx` | 14 | 3s 首启延迟、同条提醒去重、30 分钟分档、**通知模块抛异常时仍降级** |
+| `src/lib/text.test.ts` | 92 | 标题提取、待办解析与时间格式化、搜索高亮、导出文件名、**待办增删改（Ctrl+Enter 插入 / 行尾续写 / 空待办删除 / 行首自动补全）的四类边界** |
+| `src/App.test.tsx` | 77 | 快捷键分发、**Ctrl+Z 在正文框里不抢编辑器撤销**、**Ctrl+N 传 allowEmpty=true**、删除→撤销、搜索后编辑区跟随、托盘事件、关窗前落盘、右键改色、抽屉回滚后刷新、**切走时丢弃空白草稿（开关关闭则不丢）** |
+| `src/components/SettingsDrawer.test.tsx` | 64 | 恢复必二次确认且提示自动备份、自启失败如实回填、备份校验失败额外警告、**「关于与更新」只有一个标题且版本号不重复**、字体导入与删除、下拉分组 |
+| `src/lib/api.test.ts` | 62 | 57 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
 | `src/components/Sidebar.test.tsx` | 40 | 三种空状态文案、搜索高亮、颜色筛选、统计与徽标、拖拽调宽的 200/420 夹紧、**拖动排序（合成分组的落点夹紧、阈值、失败回读）** |
-| `src/components/Editor.test.tsx` | 31 | 输入三处同步、**待办勾选回写正文**、保存状态指示、**待办快捷键接线（含输入法组词不误触）** |
-| `src/components/TitleBar.test.tsx` | 7 | 关闭是 hide 到托盘而非 close |
 | `src/components/Overlays.test.tsx` | 40 | **Confirm 的 Esc/遮罩/Enter**、Drawer、右键菜单贴边与外部关闭、提醒浮层、Toast、撤销条、**Row 的 row-main 结构** |
-| `src/components/TrashDrawer.test.tsx` | 17 | 加载态不显示「空」、**彻底删除与清空都要二次确认**、取消不执行、失败可重试 |
-| `src/components/SettingsDrawer.test.tsx` | 43 | **恢复必二次确认且提示自动备份**、自启失败如实回填、备份校验失败额外警告、**「关于与更新」只有一个标题且版本号不重复** |
+| `src/lib/remindQuick.test.ts` | 39 | 快捷时间（今晚 20 点 / 明早 9 点 / 下周同一时间）跨天、月末、年末、闰年 |
+| `src/components/Editor.test.tsx` | 35 | 输入三处同步、**待办勾选回写正文**、保存状态指示、**待办快捷键接线（含输入法组词不误触）** |
 | `src/components/UpdateSection.test.tsx` | 32 | **「暂不更新」绝不删缓存**、重启后仍能装已下载的包、最新时清理旧包、下载失败可重试、安装失败不假装成功、**被安全软件拦下时不退出应用且可重试**、下载进度与不确定进度 |
+| `src/hooks/useStore.hook.test.tsx` | 28 | **重载丢弃过期响应**、首启失败进 fatal、卸载后不写入、主题/字号/侧栏宽副作用、toast 与撤销条自动关闭 |
+| `src/components/TodoDrawer.test.tsx` | 22 | 整行可点即勾选、**顺序不随勾选重排**、进度与剩余项数、空状态文案、复制与定位两个次要动作 |
+| `src/hooks/useStore.test.ts` | 22 | reducer 状态迁移（全部 action） |
+| `src/lib/autosave.test.ts` | 21 | 自动保存队列、重试退避、**串稿防护**（id 与内容绑定） |
+| `src/lib/fonts.test.ts` | 21 | 预设字体栈拼装、自定义字体名映射与回退栈 |
+| `src/lib/fontDetect.test.ts` | 20 | 字体栈解析、通用族剔除、拿不到 canvas 时返回 null 而不是 false |
+| `src/lib/remind.test.ts` | 19 | 提醒到点判定、迟到 30 分钟边界、提醒正文拼装 |
+| `src/components/HistoryDrawer.test.tsx` | 17 | 回滚必确认且写明「当前内容会保留」、回滚的是选中那版而非第一条、失败不关闭 |
+| `src/components/TrashDrawer.test.tsx` | 17 | 加载态不显示「空」、**彻底删除与清空都要二次确认**、取消不执行、失败可重试 |
+| `src/lib/sublabel.test.ts` | 16 | 列表副行文案与拼接顺序，置顶/已错过不重复 |
+| `src/components/StickerBody.test.tsx` | 16 | 只读态点不动、整行勾选、颜色带与顶栏三个动作、空行保留高度 |
+| `src/hooks/useStickerWindow.test.tsx` | 15 | 只读/可写切换、跨窗口事件忽略自身回显、乐观置顶回滚、彻底删除后自关 |
 | `src/components/CaptureOverlay.test.tsx` | 14 | **中文输入法选词时 Enter 不提交**、Shift+Enter 换行、**空内容不产生空便笺**、长内容截到 40 字 |
-| `src/components/HistoryDrawer.test.tsx` | 14 | 回滚必确认且写明「当前内容会保留」、回滚的是选中那版而非第一条、失败不关闭 |
-| `src/App.test.tsx` | 74 | 快捷键分发、**Ctrl+Z 在正文框里不抢编辑器撤销**、**Ctrl+N 传 allowEmpty=true**、删除→撤销、搜索后编辑区跟随、托盘事件、关窗前落盘、右键改色、抽屉回滚后刷新 |
-
-「新建」这条路径单靠前端测不出来 —— 前端只能断言「传了 `allowEmpty=true`」，
-真正拒绝空内容的是后端。所以 Rust 侧另有三条对应的测试，见下文。
+| `src/hooks/useReminders.test.tsx` | 14 | 3s 首启延迟、同条提醒去重、30 分钟分档、**通知模块抛异常时仍降级** |
+| `src/lib/fontLoader.test.tsx` | 14 | 空数据、解码失败、重入、已注册四个分支 |
+| `src/hooks/useActiveNoteSync.test.tsx` | 13 | 声明与撤销声明、**主窗藏起来先 flush 再解锁**、重新获得焦点后补读正文 |
+| `src/lib/appearance.test.ts` | 13 | system 偏好折算、显式 light/dark 优先、两个窗口共用同一份规则 |
+| `src/hooks/useAutosave.test.tsx` | 10 | 防抖时序、**切便笺不串稿**、失败重试与内容保全、迟到响应不回填 |
+| `src/components/TitleBar.test.tsx` | 9 | 关闭是 hide 到托盘而非 close；隐藏走 `hide_main_window` |
+| `src/hooks/useStickerAppearance.test.tsx` | 9 | 外观三项到手前不显示窗口、热更新跟随主窗主题 |
+| `src/lib/version.test.ts` | 9 | 版本号解析与比较，带 `v` 前缀与预发布后缀；单段 `"1"`、`"0.1.x"` 等非法输入一律判「没有更新」 |
+| `src/lib/stickerLabel.test.ts` | 5 | label 编解码；非法 label 返回 null 而不是去查一条不存在的便笺 |
 
 ### 覆盖率怎么说才诚实
 
-`npm run test:coverage` 统计 `src` 下**全部 22 个运行时源码文件**，真实数字（v0.1.8，由 v8 provider 实测）。
-只有 `types.ts`（纯类型声明，没有可执行语句）与 `main.tsx`（三行挂载）不计入，理由写在 `vitest.config.ts` 里：
+`npm run test:coverage` 统计 `src` 下 **31 个运行时源码文件**（App + 12 个组件 + 6 个 hook
++ 12 个 lib 文件），下面是 v0.3.6 的实测（2026-12-10，v8 provider）。不在分母里的有四个：
+`types.ts`（纯类型声明）、`main.tsx`（三行挂载）、`sticker.tsx`（贴纸入口，逻辑全在
+`useStickerWindow` 里，有测试）、`perf.ts`（只有打点与 `console`）。前两个写在
+`vitest.config.ts` 的 `exclude` 里，后两个本来就不在 `include` 的匹配范围内：
 
 | 指标 | 数字 |
 |---|---|
-| 语句 / 行 | 97.11%（3159 / 3253） |
-| 分支 | 91.59%（1101 / 1202） |
-| 函数 | 93.57%（262 / 280） |
-| `src/lib/*`（8 个文件） | **语句 / 行 / 函数 100%，分支 99.44%**（硬门槛） |
-| `Sidebar` / `TitleBar` / `HistoryDrawer` / `CaptureOverlay` | 100%（行），函数 95% / 100% / 100% / 100% |
-| `Editor` | 98.76%，分支 95.51%，函数 100% |
-| `icons.tsx` | 97.44% |
-| `SettingsDrawer` / `UpdateSection` | 96.75% / 94.78% |
-| `useStore` / `useReminders` | 100% / 100% |
-| `useAutosave` | 94.92%，函数 75% |
-| `App.tsx` | 95.02%，函数 73.53% |
+| 语句 / 行 | 96.94% |
+| 分支 | 92.06% |
+| 函数 | 91.57% |
+| `src/lib/*`（12 个文件） | **语句 / 行 / 函数 100%，分支 98.49%**（硬门槛） |
+| `lib` 分支最低的两个 | `text.ts` 97.14%、`fontLoader.ts` 95.34%（门槛 95%，都踩线达标） |
+| 行 100% 的组件 | `CaptureOverlay` / `HistoryDrawer` / `TitleBar` / `TodoDrawer` / `StickerBody` / `Sidebar` / `Overlays` / `TrashDrawer` |
+| `SettingsDrawer` / `UpdateSection` | 96.94% / 95.36% |
+| `Editor` | 92.49%，分支 91.59%，函数 86.66% |
+| `icons.tsx` | 97.81% |
+| `useStore` / `useReminders` / `useActiveNoteSync` / `useStickerAppearance` | 93.36% / 100% / 100% / 100% |
+| `useAutosave` | 94.91%，函数 75% |
+| `useStickerWindow` | 98.21%，分支 77.08%，函数 50% |
+| `App.tsx` | 92.07%，分支 84.58%，函数 **61.9%**（最弱一环） |
 
-`Overlays` / `TitleBar` / `TrashDrawer` / `CaptureOverlay` / `HistoryDrawer` / `Sidebar`
-六个组件，以及 `lib` 下全部八个文件，是语句 100%（`fonts.ts` 只有纯字面量，v8 报
-分支/函数为 `NaN`，等于没有可测的判定与函数，故那一行只有语句有意义）。
-**函数覆盖 73.53% 的 `App.tsx` 是最弱的一环**，
-它剩下的几乎全是内联箭头（`onClose={() => …}`、`onNew={() => …}`），要好笑得靠 e2e
-真的去点，而不是单测里把子组件 mock 掉。
-
-**门槛只卡 `src/lib/` 八个文件**（语句 / 行 / 函数 100%，分支 95%），从 `vitest.config.ts` 的 glob 阈值生效。其余只统计、不设门槛，理由：
+**门槛只卡 `src/lib/` 十二个文件**（语句 / 行 / 函数 100%，分支 95%），从 `vitest.config.ts` 的 glob 阈值生效。其余只统计、不设门槛，理由：
 
 - 剩下那一点是**单元测试做不到**的东西：真实布局（jsdom 里 `getBoundingClientRect` 恒为 0）、
   pointer capture、以及只有在 WebView2 里才会走到的分支。
-- 这些归 e2e（跑真实 WebView2）+ Rust 命令层测试保证。
+- 这些归 e2e（68 条）+ 两层探针（多窗口 30 条、视觉 52 条）+ Rust 命令层测试保证。
 
-所以不要再写「前端覆盖率 100%」—— 那只是八个纯逻辑文件的数字。
-要说「lib 层 100%，全 src 97.11%，端到端另算」。
+所以不要再写「前端覆盖率 100%」—— 那只是十二个纯逻辑文件的数字。
+要说「lib 层 100%，全 src 96.94%，端到端另算」。
 
-> **口径这件事踩过六次**：第一次只统计 5 个文件就报「100%」（真实 12.7%）；
-> 第二次把组件加进来报 51.5%；第三次报 84.5% 但 `include` 里**漏了 `App.tsx`**；
-> 第四次是 v0.1.3 发布说明里把测试条数写成 445（实际 448）；
-> 第五次是 `version.ts` 有 7 条测试却不在 `include` 里 —— 测试一直在跑，
-> 却从没进过分母，等于拿它给「lib 层 100%」当门面。
-> **第六次就是补这一版时发现的**：`src/lib/api.ts` 有 147 行、37 个命令封装，
-> 同样不在分母里。也就是说上一条写的「全 src 97.86%」是在**少算一个文件**的
-> 前提下算出来的，而「lib 层 100%」从来没有把命令层算进去过。
-> 补上 `api.test.ts`（41 条，钉命令名与参数键的跨语言契约）后它 100% 达标，
-> 全 src 因此从 97.86% **升到** 97.90%（分子涨得比分母快）。
+> **口径这件事踩过六次**：第一次只统计 5 个文件就报「100%」；第二次把组件加进来报 51.5%；
+> 第三次报 84.5% 但 `include` 里漏了 `App.tsx`；第四次是发布说明把测试条数写错；
+> 第五次是 `version.ts` 只测不统计；第六次是 `api.ts`（57 个命令封装）不在分母里，
+> 导致「lib 层 100%」从来没有把它算进去过。
 > 每次都是同一个毛病：**只挑好算的报，或者改了代码没回头同步数字**。
-> 现在的核对办法：`find src` 取出运行时文件（排除 `*.test.*`、`types.ts`、
-> `main.tsx`），逐个对 `include` 列表，缺一个就补测试或写明理由。
+> 现在的核对办法：用 `Get-ChildItem src -Recurse -File` 取出运行时文件（排除 `*.test.*`、
+> `types.ts`、`main.tsx`），逐个对 `include` 列表，缺一个就补测试或写明理由。
 > 写覆盖率第一件事是核对分母；写测试条数第一件事是等测试跑完再填。
 
-> **剩余未覆盖的具体位置**（都是有理由的，行号按本次实测）：
-> `App.tsx:228-236`（右键改色的整条路径，含 `no currentId` 提前返回与 catch）、
-> `101`/`128`（两处 catch 的收尾大括号）、`210-211`/`222-223`/`254-255`/`496-497`
-> （恢复、历史回滚、设置提醒、右键菜单的失败 toast —— 都要先让 api mock 抛错，
-> 而它们已经是纯提示，测不出更多东西）、`293-294`（导入全失败且跳过非 txt/md 的文案拼装）、
-> `431-433`（`stop()` 后早退，需键盘事件与检测定时器同 tick）、
-> `492-494`（置顶后按 id 回读正文，接口已不再返回完整 Note）；
-> **函数覆盖 73.53% 的缺口全在 `559-684` 的内联箭头**（`onClose` / `onNew` / `onPickColor` 等），
-> 子组件真渲染但那些按钮本轮无人点，e2e 覆盖；
-> `Editor.tsx:69-70,113` 的 `setSelectionRange` 与受控光标还原（jsdom 不模拟选区）；
-> `icons.tsx:154-156` 一个当前没被引用的图标；
-> `useAutosave.ts:55-57` 的并发等待（需要两个真实并发的 `flush`）、`99`、`151-152`；
-> `SettingsDrawer.tsx:90-91,315-323` 的开目录与自启失败回填；
-> `UpdateSection.tsx:66-69,71,80-84,169-171,318` 的下载进度中间态；
-> `Overlays.tsx:43-46` 的菜单贴边翻转（依赖真实 `getBoundingClientRect`，
-> 在 jsdom 里永远是 0，无法触发）；
-> `useReminders.ts` 的 5 个分支（定时器跨 tick 的组合条件）；
-> `text.ts:154` 一处不可达的兜底 `??`。
+> **剩余未覆盖集中在这些位置**（都有理由）：
+> `App.tsx` 里的内联箭头（`onClose={() => …}` / `onNew={() => …}`，函数覆盖 61.9% 的缺口几乎全在这里）；
+> 右键菜单贴边翻转（依赖真实 `getBoundingClientRect`，jsdom 里永远是 0）；
+> `Editor` 的 `setSelectionRange` 与受控光标还原（jsdom 不模拟选区）；
+> `UpdateSection` 的下载进度中间态；`useStickerWindow` 的跨窗口事件组合分支。
+> 这些要么只能在 WebView2 里验（e2e / 两层探针），要么只是纯提示文案。
 
 ### Rust 测试
 
-137 条，分两层（`cargo test --lib -- --list` 汇总）。
+187 条，分两层（`cargo test --lib -- --list` 汇总）。
 
-> **有两条的「通过」可能是空跑，别被 130 这个数字骗了。**
+> **有两条的「通过」可能是空跑，别被 187 这个数字骗了。**
 > `core/update.rs` 的 `check_live_release` 与 `download_live_installer` 要真连 GitHub，
 > 没设 `NOTESBOOK_NET_TEST=1` 时直接 `eprintln! + return` —— 它们**不会失败，也不会
-> 标 ignored**，所以汇总里永远显示 `130 passed, 0 ignored`。
-> 也就是说默认环境下真正验证过的只有 128 条。
+> 标 ignored**，所以汇总里永远显示 `187 passed, 0 ignored`。
+> 也就是说默认环境下真正验证过的只有 185 条。
 > 要真验：`NOTESBOOK_NET_TEST=1 cargo test --lib`（网络不可达时会打印「跳过：网络不可用」）。
-> 早先这里写的是「可能 129 也可能是 130」，那是错的 —— 它从来就不是 129。
 
 | 位置 | 条数 | 覆盖什么 |
 |---|---|---|
-| `core/db.rs` | 31 | 建库、软删恢复、彻底删除、置顶排序、搜索、版本保留上限、**WAL 未合并时备份仍完整**、设置 JSON 损坏兜底、**空内容按 `allow_empty` 分别处理**、**回收站 30 天清理（含 `Db::open` 自动执行、失败不挡启动）**、**恢复历史版本后版本表仍守住 5 版上限**、**手动排序（落库、跨筛选缝合、不破坏置顶组、新建插队、老库迁移）**、**空白草稿清理（豁免当前条、保留有提醒的、不进回收站）** |
-| `core/text.rs` | 8 | 标题提取（去 Markdown 前缀、跳过空行、截断）、待办计数、摘要多字节处理 |
-| `core/hotkey.rs` | 4 | 快捷键别名归一（control/option/win）、空串=关闭、拒绝纯修饰键、只认按下不认松开 |
+| `core/update.rs` | 51 | 版本比较（多位数字、v 前缀、预发布后缀）、资产挑选不误匹配相邻版本、SHA256 已知向量、**真实 tauri 签名的通过与被篡改拒绝**、pending 缓存的往返/失效/清理、**NSIS 钩子与 `installerHooks` 配置的静态断言（重启逻辑在 .nsh 里，只能靠它守住）**、真实网络检查更新 |
+| `core/db.rs` | 46 | 建库、软删恢复、彻底删除、置顶排序、搜索、版本保留上限、**WAL 未合并时备份仍完整**、设置 JSON 损坏兜底、**空内容按 `allow_empty` 分别处理**、**回收站 30 天清理（含自动执行、失败不挡启动）**、**恢复历史版本后版本表仍守住 5 版上限**、**手动排序（落库、跨筛选缝合、不破坏置顶组、新建插队、老库迁移）**、**空白草稿清理（豁免当前条、保留有提醒的、不进回收站）**、**贴纸表与配额（回收站里的不占配额）** |
+| `core/text.rs` | 19 | 标题提取（去 Markdown 前缀、跳过空行、截断）、待办计数、摘要多字节处理 |
 | `core/import.rs` | 17 | **编码嗅探三段式（BOM → 严格 UTF-8 → GB18030）**、真实 GBK / UTF-16 文件往返、CRLF 归一、**行首缩进必须保留（缩进是嵌套待办的语义）**、扩展名与大小上限、**批量导入中坏文件不拖累好文件** |
-| `core/autobackup.rs` | 7 | 到期判定（无备份必须备份、24 小时内不重复）、**按文件名保留最近 7 份**、`latest()` 取 mtime 最新、目录缺失不报错、文件名定长可排序 |
-| `core/update.rs` | 48 | 版本比较（多位数字、v 前缀、预发布后缀）、资产挑选不误匹配相邻版本、SHA256 已知向量、**真实 tauri 签名的通过与被篡改拒绝**、pending 缓存的往返/失效/清理、**NSIS 钩子与 `installerHooks` 配置的静态断言（重启逻辑在 .nsh 里，只能靠它守住）**、真实网络检查更新 |
 | `commands_test.rs` | 16 | 命令层的**参数默认值语义**、**`allow_empty` 漏传时维持严格校验**、`list` 空串/纯空格等价于不筛选、错误文案可读性、提醒状态迁移、整库导出的文件名清洗、备份恢复异常路径 |
+| `core/fonts.rs` | 11 | 自导入字体的落盘、扩展名与大小校验、删除、索引读取 |
+| `core/window_policy.rs` | 10 | 关窗分流（主窗隐藏 / 贴纸销毁）、label 编解码往返、只有主窗写窗口状态 |
+| `core/autobackup.rs` | 7 | 到期判定（无备份必须备份、24 小时内不重复）、**按文件名保留最近 7 份**、`latest()` 取 mtime 最新、目录缺失不报错、文件名定长可排序 |
 | `commands.rs` 内联 `txt_tests` | 6 | `render_txt` 的三个易错判断：**标题是否重复**、**换行归一（CRLF 输入不能变成 `\r\r\n`）**、**BOM 必带**；外加空标题、尾随空白折叠、中文 + emoji 往返 |
+| `core/hotkey.rs` | 4 | 快捷键别名归一（control/option/win）、空串=关闭、拒绝纯修饰键、只认按下不认松开 |
 
 `commands_test.rs` 放在 `src/` 下而不是 `tests/` 目录，因为 `core` / `error` 是私有模块，外部集成测试访问不到。
 `render_txt` 是私有函数，同模块的内联 `txt_tests` 才够得着 —— 所以单条 txt 导出的拼装逻辑测在那里，不在 `commands_test.rs`。
@@ -426,7 +444,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 端到端测试
 
-59 条，跑的是真实 WebView2 内核。覆盖：首屏渲染、待办勾选、自动保存落库、**防串稿**、搜索高亮、Ctrl+K 浮层、设置抽屉（含「关于与更新」区块与版本号）、主题切换、颜色标签、置顶、删除二次确认、撤销、回收站、历史回滚、**导出单条 txt（校验落到磁盘的那个文件真带 BOM、真用 CRLF、不存在的 id 会报错且不留空文件）**、**拖放导入（真实 GBK / BOM 文件解码校验）**、数据一致性。
+68 条，跑的是真实 WebView2 内核。多窗口与真实布局不在这里，分别由 `.shots/probe-sticker.mjs`（30 条）与 `.shots/verify-v032.mjs`（52 条）覆盖。覆盖：首屏渲染、待办勾选、自动保存落库、**防串稿**、搜索高亮、Ctrl+K 浮层、设置抽屉（含「关于与更新」区块与版本号）、主题切换、颜色标签、置顶、删除二次确认、撤销、回收站、历史回滚、**导出单条 txt（校验落到磁盘的那个文件真带 BOM、真用 CRLF、不存在的 id 会报错且不留空文件）**、**拖放导入（真实 GBK / BOM 文件解码校验）**、数据一致性。
 
 > 导出这几条值得单说：Rust 单测测的是 `render_txt` 的**返回值**，e2e 测的是
 > **写进磁盘的文件** —— 中间隔着一次 `fs::write`，编码在这个环节出错单测发现不了。
@@ -477,26 +495,29 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 **release 版和安装后的程序都要各跑一遍**。debug 版能过不代表交付物能过 —— 资源路径、图标、权限清单在 release 下才最终确定，白屏 bug 就只在 release 里出现。
 
-2026-12-08（v0.1.8）的验收结果：
+2026-12-10（v0.3.6）的验收结果：
 
 | 层面 | 结果 | 是否在 CI |
 |---|---|---|
-| 前端单元测试 | 612 / 612 | ✅ |
-| lib 层覆盖率 | 语句/行/函数 100%，分支 99.44%（门槛 ≥95%） | ✅ 硬门槛 |
-| 全 src 覆盖率 | 97.11%（含 App.tsx，不设门槛） | ✅ 仅统计 |
-| Rust 测试 | 137 / 137 | ✅ |
-| 端到端（debug 版） | 66 / 66 | ✅ |
+| 前端单元测试 | 825 / 825 | ✅ |
+| lib 层覆盖率 | 语句/行/函数 100%，分支 98.49%（门槛 ≥95%） | ✅ 硬门槛 |
+| 全 src 覆盖率 | 96.94% | ✅ 仅统计 |
+| Rust 测试 | 187 / 187（含 2 条联网空跑） | ✅ |
+| 端到端（debug 版） | 68 / 68 | ✅ |
+| 多窗口验收 | 30 / 30 | ✅ |
+| 视觉与交互核对 | 52 / 52 | ✅ |
 | 备份恢复专项 | 14 / 14 | ✅ |
-| 端到端（release exe） | 66 / 66 | 手动 |
-| 端到端（NSIS 安装后的程序） | 66 / 66 | 手动 |
 | `tsc --noEmit` | 零错误 | ✅ |
 | `cargo check` | 零告警 | ✅ |
 | 产物校验 | 6 / 6 | ✅ |
 | Release 资产名为纯 ASCII + `.sig` 同名配对 | ✅ | ✅ |
+| 端到端（release exe） | 待手动 | 手动 |
+| 端到端（NSIS 安装后的程序） | 待手动 | 手动 |
 
-> release exe 与安装后的程序仍需手动各跑一遍。debug 能过不代表交付物能过 ——
-> 资源路径、图标、权限清单在 release 下才最终确定，白屏 bug 就只在 release 里出现。
-> 这两项因为要装 NSIS 包、依赖 GitHub 下载，没塞进流水线。
+> 上表是本地实跑的结果（`npm run regress` 与两层探针）。release exe 与安装后的程序
+> 仍需手动各跑一遍 —— debug 能过不代表交付物能过：资源路径、图标、权限清单在
+> release 下才最终确定，白屏 bug 就只在 release 里出现。这两项因为要装 NSIS 包、
+> 依赖 GitHub 下载，没塞进流水线，本轮也没有验证。
 
 ### 性能基线
 
@@ -504,12 +525,15 @@ npm run verify:bundle        # 打包产物校验（6 项）
 不需要额外工具（它只把数字打出来，**不做断言** —— 不同机器差异太大，
 断言会把 e2e 变成会随机变红的性能测试）。
 
-| 指标 | 本机实测（v0.1.9，Windows 11 / i7-10750H） | 含义 |
+| 指标 | 本机实测（v0.3.6，Windows 11 / i7-10750H） | 含义 |
 |---|---|---|
-| boot → ready | **207 ms** | 依赖与 CSS 加载完 → 界面可用（窗口随即显示） |
-| 切换便笺 | 6 次，**均值 24 ms，最大 36 ms** | 点列表到正文就位、遮罩撤掉 |
+| boot → ready | **101 ms** | 依赖与 CSS 加载完 → 界面可用（窗口随即显示） |
+| 切换便笺 | 6 次，**均值 22 ms，最大 27 ms** | 点列表到正文就位、遮罩撤掉 |
 
 复现：`npm run e2e:dev`，看输出末尾的「性能基线」块。
+
+> v0.1.9 时这两项是 207 ms / 24 ms。启动变快主要来自 v0.3.6：贴纸恢复挪到后台线程，
+> 不再在启动路径上串行建 WebView2（见发布说明「启动时串行建 8 个贴纸窗会拖慢首屏」）。
 
 **规模（5000 条，`node .shots/e2e.mjs --scale`）**
 
@@ -578,6 +602,14 @@ git push origin main --tags
   多次实测均复现，见 `.workbuddy/memory/2026-12-08.md` 与 `2026-12-09.md`。
   副作用是渲染进程没有沙箱隔离，且多一条被安全软件盯上的特征。
 - **只支持 Windows**。`platform.rs` 是 Win32 实现，跨平台需要重写。
+- **贴纸窗最多 8 个**。每个贴纸窗是一个独立 WebView2 进程（约 50–80 MB），上限存在的
+  意义是让「贴太多」变成一句明确提示，而不是慢慢吃掉内存。
+- **贴纸里不能编辑正文**，只能勾待办。主窗正开着同一条时贴纸降为只读（界面上写明原因）：
+  两个窗口同时写同一条，主窗的自动保存会用它的旧文本静默覆盖贴纸的改动，而且两边都不报错。
+- **贴纸窗没有阴影**。圆角已经生效（透明窗口 + body 透明 + radius 三件齐全），
+  但无边框窗的阴影要逐像素透明加系统合成，得单独验核显，暂不做。
+- **CSP 未启用**（`security.csp` 为 null）。没有远程内容，但内联脚本与 XSS 的门是开着的；
+  收紧时要同时处理两个入口页里那段首帧主题的内联脚本。
 
 ## 许可
 
