@@ -18,14 +18,29 @@
 //! 真正的 Tauri 命令注册由 e2e.mjs 覆盖面验证。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::db::Db;
 use crate::model::RemindState;
 
+/// 同一进程内自增的序号，用来拼临时文件名。
+///
+/// 原来只用「进程 id + 纳秒时间戳」：`cargo test` 默认并行跑用例，同一毫秒内
+/// 会有好几个测试同时开库，时间戳撞上就落到同一个文件上 —— 表现是两条毫不相干
+/// 的用例随机报「Db::open 失败」，重跑又全绿（实测踩过一次：187 条挂了 backup
+/// 与 create 各一条，控制台只剩 commands_test.rs:31 的 unwrap）。
+/// 加自增序号后同一进程内不可能重复；进程 id 已能挡住并发跑两份测试。
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn uniq() -> u64 {
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 fn tmp_db() -> Db {
     let p = std::env::temp_dir().join(format!(
-        "nb-cmd-test-{}-{}.db",
+        "nb-cmd-test-{}-{}-{}.db",
         std::process::id(),
+        uniq(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
     ));
     Db::open(&p).unwrap()
@@ -33,8 +48,9 @@ fn tmp_db() -> Db {
 
 fn tmp_path(ext: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
-        "nb-cmd-out-{}-{}.{}",
+        "nb-cmd-out-{}-{}-{}.{}",
         std::process::id(),
+        uniq(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
         ext
     ))
