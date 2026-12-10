@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 /**
- * 一键回归。三层：单元 → e2e → Rust。
+ * 一键回归。五层：单元 → e2e → 多窗口 → 视觉 → Rust。
+ *
+ * 多窗口层（.shots/probe-sticker.mjs 与 .shots/verify-v032.mjs）原来只在 CI 里跑。
+ * 它们是 jsdom 验不到的东西的唯一出口：第二个窗口、真实布局、字体像素测量。
+ * 本地改动贴纸或界面后「三层全绿」曾经说明不了这些没坏，现在能了。
  *
  * ===== 关于耗时（必须先说清楚，否则会误以为是脚本写得慢）=====
  *
@@ -12,27 +16,29 @@
  *   build → build   第二次只编 1 个 crate（缓存有效）
  *   test  → build   全量 262 个 crate（2 分 17 秒）
  *
- * 所以「三层都跑」必然有一层要付一次全量编译。这不是脚本能优化的，
+ * 所以「五层都跑」必然有一层要付一次全量编译。这不是脚本能优化的，
  * 是 Rust 构建模型的固有成本。脚本能做的是：
  *
  *   1. 顺序上让「本来就要编译」的那层先跑（e2e 的构建是必需步骤），
  *      避免先编一遍 dev profile 又被 test 挤掉。
  *   2. 热的第二次跑（同一个 profile 刚编过）会快很多。
- *   3. 用 --fast / --no-e2e 让人在改一行 CSS 时不必等 Rust 重编。
+ *   3. 用 --fast / --no-e2e / --no-multi 让人在改一行 CSS 时不必等 Rust 重编。
  *
- * 实测参考（这台机器）：
- *   --fast        24s     只单元，改前端时用这个
- *   --no-e2e      热 25s / 冷 2.5min    改 Rust 时用这个
- *   完整          热 70s / 冷 4min
+ * 实测参考（2026-12-10 复测，这台机器）：
+ *   --fast        27s     只单元，改前端时用这个
+ *   --no-e2e      热 60s / 冷 3min      改 Rust 时用这个
+ *   --no-multi    热 150s / 冷 4min     跳过两层探针
+ *   完整          热 203s / 冷 5min    单元 27 + e2e 88 + 多窗口 37 + 视觉 18 + Rust 32
  *
  * ===== 输出设计 =====
  * 只在最后给一张表。失败项单独列，附文件与截图位置。
  * 某一层跑不起来必须显式写「未执行」，不能静默跳过然后显示全绿。
  *
  * 用法：
- *   npm run regress              # 完整：单元 + e2e + Rust
- *   npm run regress -- --fast    # 只单元（改前端/组件时）
- *   npm run regress -- --no-e2e  # 单元 + Rust（改后端时）
+ *   npm run regress               # 完整：单元 + e2e + 多窗口 + Rust
+ *   npm run regress -- --fast     # 只单元（改前端/组件时）
+ *   npm run regress -- --no-e2e   # 单元 + Rust（改后端时）
+ *   npm run regress -- --no-multi # 跳过两层探针（少等一两分钟）
  */
 
 import { spawn, execSync } from 'node:child_process'
@@ -45,6 +51,8 @@ const ROOT = path.resolve(__dirname, '..')
 const args = process.argv.slice(2)
 const FAST = args.includes('--fast')
 const NO_E2E = args.includes('--no-e2e')
+/** 跳过两层探针。它们依赖 e2e 建出来的 debug exe，所以 --no-e2e 时也跳过。 */
+const NO_MULTI = args.includes('--no-multi')
 
 /** 每一层的结果：status = pass | fail | skip */
 const layers = []
@@ -52,7 +60,14 @@ const layers = []
 function run(name, cmd, cmdArgs, opts = {}) {
   return new Promise((resolve) => {
     const t0 = Date.now()
-    const p = spawn(cmd, cmdArgs, {
+    // cmd 里带空格的必须加引号。
+    //
+    // shell:true 在 Windows 上走 cmd.exe，未加引号的 `C:\Program Files\nodejs\node.exe`
+    // 会被按空格切开，报错是 "'C:\Program' is not recognized as an internal or
+    // external command" —— 与代码无关，但会让 e2e 层直接变红。process.execPath
+    // 正好命中这种情况（Node 装在 Program Files 下），三处 node 调用都会中。
+    const cmdline = /\s/.test(cmd) ? `"${cmd}"` : cmd
+    const p = spawn(cmdline, cmdArgs, {
       cwd: ROOT,
       shell: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -107,7 +122,8 @@ function summarize(out, name) {
     const total = pick(out, /test result: ok\. (\d+) passed/)
     return { detail: total ? `${total} 条通过` : '条数未解析', extra: '' }
   }
-  if (name === 'e2e') {
+  // e2e 与两层探针的结论行都是「68/68 通过」这种形状，共用一套解析。
+  if (name === 'e2e' || name === 'probe' || name === 'visual') {
     const m = stripAnsi(out).match(/(\d+)\/(\d+) 通过/)
     if (!m) return { detail: '条数未解析', extra: '' }
     const [, pass, total] = m
@@ -200,6 +216,8 @@ async function main() {
 
   if (FAST) {
     layers.push({ name: 'Rust', status: 'skip', detail: '--fast 跳过', ms: 0 })
+    layers.push({ name: '多窗口', status: 'skip', detail: '--fast 跳过', ms: 0 })
+    layers.push({ name: '视觉', status: 'skip', detail: '--fast 跳过', ms: 0 })
     layers.push({ name: 'e2e', status: 'skip', detail: '--fast 跳过', ms: 0 })
     return finish(t0)
   }
@@ -227,9 +245,42 @@ async function main() {
     }
   } else {
     layers.push({ name: 'e2e', status: 'skip', detail: '--no-e2e 跳过', ms: 0 })
+    layers.push({ name: '多窗口', status: 'skip', detail: '--no-e2e 跳过', ms: 0 })
+    layers.push({ name: '视觉', status: 'skip', detail: '--no-e2e 跳过', ms: 0 })
   }
 
-  // ---- 3. Rust ----
+  // ---- 3. 多窗口与视觉核对 ----
+  //
+  // 复用 e2e 刚构建出来的 debug exe，不额外编译：dev profile 已经编好，
+  // 这两步只是连上去驱动真实 WebView2，各约 20~40 秒。
+  //
+  // 为什么值得从 CI 挪回本地：改了贴纸窗、主窗隐藏、或界面布局之后，
+  // 单元测试与 e2e 都看不到「第二个窗口是否真的开出来 / 关掉 / 解锁」，
+  // 也看不到真实布局与字体像素测量。以前这些只有推 tag 才知道，
+  // 而推 tag 已经是在发版了 —— 太晚。
+  if (!NO_MULTI) {
+    for (const [label, script, kind] of [
+      ['多窗口', '.shots/probe-sticker.mjs', 'probe'],
+      ['视觉', '.shots/verify-v032.mjs', 'visual'],
+    ]) {
+      process.stdout.write(label === '多窗口' ? '多窗口 贴纸窗/CDP … ' : '视觉   真实布局 … ')
+      const p = await run(kind, process.execPath, [script])
+      const ps = summarize(p.out, kind)
+      const ok = p.code === 0
+      layers.push({ name: label, status: ok ? 'pass' : 'fail', ...ps, ms: p.ms })
+      console.log(ok ? `✓ ${ps.detail}` : '✗ 失败')
+      if (!ok) {
+        // 与 e2e 同样的取舍：先让人看到失败，而不是再等 Rust 编一遍。
+        printFailure(label, p.out)
+        return finish(t0)
+      }
+    }
+  } else {
+    layers.push({ name: '多窗口', status: 'skip', detail: '--no-multi 跳过', ms: 0 })
+    layers.push({ name: '视觉', status: 'skip', detail: '--no-multi 跳过', ms: 0 })
+  }
+
+  // ---- 4. Rust ----
   //
   // 用**独立的 target 目录**，不再和 e2e 共用 `src-tauri/target`。
   //
@@ -278,7 +329,7 @@ function finish(t0) {
     const mark = l.status === 'pass' ? '✓' : l.status === 'fail' ? '✗' : '–'
     const secs = (l.ms / 1000).toFixed(1) + 's'
     const extra = l.extra || ''
-    console.log(` ${mark} ${l.name.padEnd(5)} ${l.detail.padEnd(12)} ${extra.padEnd(12)} ${secs}`)
+    console.log(` ${mark} ${l.name.padEnd(6)} ${l.detail.padEnd(12)} ${extra.padEnd(12)} ${secs}`)
   }
   if (skipped.length) {
     console.log('\n 未执行（不算通过）：' + skipped.map((l) => l.name).join(', '))
