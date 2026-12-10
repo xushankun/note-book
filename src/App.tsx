@@ -8,16 +8,17 @@ import { api } from './lib/api'
 import { extractTitle } from './lib/text'
 import { perfMark } from './lib/perf'
 import {
-  EVENT_CAPTURE,
   EVENT_NOTE_CHANGED,
   EVENT_OPEN_NOTE,
-  EVENT_QUIT_REQUESTED,
 } from './types'
 import type { ColorKey, Note } from './types'
 import { useStore } from './hooks/useStore'
 import { useAutosave } from './hooks/useAutosave'
 import { useActiveNoteSync } from './hooks/useActiveNoteSync'
 import { useImportDrop } from './hooks/useImportDrop'
+import { useTrayEvents } from './hooks/useTrayEvents'
+import { useNoteDeletion } from './hooks/useNoteDeletion'
+import { useNoteColor } from './hooks/useNoteColor'
 import { useReminders } from './hooks/useReminders'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar } from './components/Sidebar'
@@ -61,6 +62,8 @@ export default function App() {
 
   const currentId = state.current?.id ?? null
   const autosave = useAutosave(store, currentId, () => draftRef.current)
+  // 右键菜单改色：改的是当前条时要回读正文，否则工具栏颜色点会停在旧值。
+  const applyColor = useNoteColor(store, currentId)
 
   /* ---------- 正文同步 ---------- */
   useEffect(() => {
@@ -234,55 +237,8 @@ export default function App() {
     }
   }, [actions])
 
-  /* ---------- 删除 ---------- */
-  const doDelete = useCallback(
-    async (id: string, title: string) => {
-      try {
-        // 先落盘再删。
-        //
-        // 删除时后端会把「库里那一版」存进历史版本，供恢复。但如果用户
-        // 刚敲完字、600ms 防抖还没到，库里那一版缺最后几秒的内容 ——
-        // 存进历史的也是缺的，回收站恢复出来照样少一截。
-        // 这行和 `select` 里的 flush 是同一个理由。
-        await autosave.flush()
-        await api.deleteNote(id)
-        actions.setUndo({ id, title })
-        await actions.reload()
-        const rest = state.notes.filter((n) => n.id !== id)
-        if (id === currentId) {
-          const next = rest[0]
-          if (next) {
-            const full = await api.getNote(next.id)
-            actions.setCurrent(full)
-          } else {
-            actions.setCurrent(null)
-          }
-        }
-        const info = await api.appInfo()
-        actions.setInfo(info)
-      } catch (e) {
-        actions.toast('删除失败', String(e))
-      }
-    },
-    [actions, autosave, currentId, state.notes],
-  )
-
-  /* ---------- 撤销删除 ---------- */
-  const undoDelete = useCallback(async () => {
-    const u = state.undo
-    if (!u) return
-    try {
-      await api.restoreNote(u.id)
-      actions.setUndo(null)
-      await actions.reload()
-      const info = await api.appInfo()
-      actions.setInfo(info)
-      actions.toast('已恢复')
-      await select(u.id)
-    } catch (e) {
-      actions.toast('恢复失败', String(e))
-    }
-  }, [actions, select, state.undo])
+  /* ---------- 删除 / 撤销 ---------- */
+  const { doDelete, undoDelete } = useNoteDeletion(store, autosave.flush, currentId, select)
 
   /* ---------- 工具条动作 ---------- */
   const togglePin = useCallback(async () => {
@@ -490,51 +446,10 @@ export default function App() {
     undoDelete,
   ])
 
-  /* ---------- 托盘「退出应用」----------
-   *
-   * 后端不直接退出，而是发这个事件让前端先落盘 —— 防抖是 600ms 的，
-   * 用户敲完字立刻点退出，最后几个字只在内存里。直接 `app.exit(0)`
-   * 就是静默丢数据，而且和「恢复备份前不 flush」是同一类问题。
-   *
-   * 落盘失败时不退：把窗口叫到前台并提示导出。宁可让用户多点一次，
-   * 也不能在他不知情的情况下把内容扔掉。（PRD FR-13.6）
-   *
-   * 后端另有 3 秒兜底：这里若卡死或还没挂上监听，会强制退出。
-   */
-  useEffect(() => {
-    let alive = true
-    const un = listen(EVENT_QUIT_REQUESTED, () => {
-      if (!alive) return
-      void (async () => {
-        try {
-          await autosave.flush()
-          await api.exitApp()
-        } catch (e) {
-          if (!alive) return
-          actions.toast('内容还没写进磁盘，已取消退出', String(e))
-          const w = getCurrentWindow()
-          await w.show()
-          await w.setFocus()
-        }
-      })()
-    })
-    return () => {
-      alive = false
-      void un.then((f) => f())
-    }
-  }, [autosave, actions])
-
-  /* ---------- 托盘「快速记录」事件 ---------- */
-  useEffect(() => {
-    let alive = true
-    const un = listen(EVENT_CAPTURE, () => {
-      if (alive) setCapture(true)
-    })
-    return () => {
-      alive = false
-      void un.then((f) => f())
-    }
-  }, [])
+  /* ---------- 托盘事件 ---------- */
+  // 退出前落盘、失败则取消退出；「记一条」打开浮层。逻辑在 useTrayEvents（有单测）。
+  const openCapture = useCallback(() => setCapture(true), [])
+  useTrayEvents(store, autosave.flush, openCapture)
 
   /* ---------- 提醒轮询 ---------- */
   useReminders(store, (id) => void select(id))
@@ -774,21 +689,10 @@ export default function App() {
           items={ctxItems}
           color={state.notes.find((n) => n.id === ctx.id)?.color ?? null}
           onColor={(c) => {
-            void (async () => {
-              if (!ctx) return
-              try {
-                await api.setColor(ctx.id, c)
-                await actions.reload()
-                if (ctx.id === currentId) {
-                  const full = await api.getNote(ctx.id)
-                  actions.setCurrent(full)
-                }
-              } catch (e) {
-                actions.toast('设置颜色失败', String(e))
-              }
-            })()
+            // 逻辑在 useNoteColor 里（有单测）：改的是当前条时要回读正文。
+            if (ctx) void applyColor(ctx.id, c)
           }}
-          onClose={() => setCtx(null)}
+                    onClose={() => setCtx(null)}
         />
       )}
 
