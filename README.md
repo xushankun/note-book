@@ -301,6 +301,7 @@ npm run check                # 类型检查 + 单元测试 + 覆盖率门槛
 npm run e2e:dev              # 端到端（自动按需构建，35~90s）
 node .shots/probe-sticker.mjs # 多窗口验收（30 条），需先有 debug exe
 node .shots/verify-v032.mjs   # 视觉与交互核对（52 条），同上
+node .shots/e2e.mjs --exe <path>  # 换成任意带调试端口的产物（release 版也行）
 cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（187 条）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（6 项）
@@ -390,6 +391,9 @@ npm run verify:bundle        # 打包产物校验（6 项）
 所以不要再写「前端覆盖率 100%」—— 那只是十二个纯逻辑文件的数字。
 要说「lib 层 100%，全 src 96.94%，端到端另算」。
 
+> 这个数字有约 ±0.05 的采样噪声（少量异步分支是否被执行随定时器抖动），
+> 实测见过 96.94 与 96.99 两值，都属正常，不必怀疑自己改坏了什么。
+
 > **口径这件事踩过六次**：第一次只统计 5 个文件就报「100%」；第二次把组件加进来报 51.5%；
 > 第三次报 84.5% 但 `include` 里漏了 `App.tsx`；第四次是发布说明把测试条数写错；
 > 第五次是 `version.ts` 只测不统计；第六次是 `api.ts`（57 个命令封装）不在分母里，
@@ -451,6 +455,18 @@ npm run verify:bundle        # 打包产物校验（6 项）
 > 断言是逐字节的：`raw[0..3] === ef bb bf`，再对 BOM 之后的内容查裸 LF 残留。
 
 另有 `.shots/verify-round.mjs`（11 条）专验交互细节，不混进主套件：侧栏颜色行与底部「新建」的对齐、拖动排序并按精确顺序断言 + 刷新后落库、`Del` 在正文内不触发删除、空白草稿切走后不留残余。
+
+**release 版也要跑一遍，但不该靠人眼。** 三个断言脚本都支持 `--exe <path>`
+（或环境变量 `NOTESBOOK_E2E_EXE`），指过去即可：
+
+```bash
+npx tauri build --no-bundle -c .shots/tauri.e2e.conf.json   # release + 调试端口
+node .shots/e2e.mjs --exe src-tauri/target/release/notes-book.exe
+node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
+```
+
+用 e2e 专用配置构建是为了拿到调试端口；正式发布包**没有**也不该有调试端口，
+所以「安装后的程序」只能人工验或截图 —— 这是设计上的边界，不是偷懒。
 
 数据校验走**前端自己的 IPC 通道**（`window.__TAURI__.core.invoke`），不直读 SQLite —— 零外部依赖（CI 的 Windows runner 没有 Python），且顺带验证了命令层真能调通。
 
