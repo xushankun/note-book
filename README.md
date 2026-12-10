@@ -544,12 +544,34 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 | 产物校验 | 6 / 6 | ✅ |
 | Release 资产名为纯 ASCII + `.sig` 同名配对 | ✅ | ✅ |
 | 端到端（release exe） | 68 / 68（`--exe` 驱动） | 手动 |
-| 端到端（NSIS 安装后的程序） | 待手动 | 手动 |
+| 端到端（NSIS 安装后的程序） | 装后能启动并渲染（见下） | 手动 |
 
 > 上表是本地实跑的结果（`npm run regress` 与两层探针，release 那次用 `--exe` 指向
-> `target/release` 的产物）。**安装后的程序**仍需人工验：正式包没有调试端口，
-> CDP 连不上，这是设计上的边界。它没进流水线，也不该进 —— 装包会动用户的
+> `target/release` 的产物）。它没进流水线，也不该进 —— 装包会动用户的
 > `%LOCALAPPDATA%\便笺`。
+
+**安装版怎么验的（2026-12-10，v0.3.6）**：正式配置打包 `便笺_0.3.6_x64-setup.exe`
+（2.79 MiB，`createUpdaterArtifacts` 关掉才不用签名密钥），`/S` 静默装，然后
+
+| 检查 | 结果 |
+|---|---|
+| 安装器退出码 | 0，装上 `%LOCALAPPDATA%\便笺\notes-book.exe`（7,362,560 字节） |
+| 文件版本 / 产品名 | 0.3.6 / 便笺 / shankun |
+| 卸载项 | `便笺` 0.3.6，`UninstallString` 指向 `uninstall.exe` |
+| 启动 | 进程存活，可见窗口标题「便笺」，外框 916×629（客户区 900×620） |
+| 渲染 | `PrintWindow(hwnd, hdc, 2)` 截图 415 种颜色、主色占比 64% —— 空白页只会有一两种颜色 |
+| 后端 | 新建数据目录里 `notes.db` / `-wal` / `backups` 齐全，WAL 里能查到 6 条示例便笺 |
+
+两条边界，写清楚：
+
+1. **DOM 级行为在安装版上验不了**。正式包不带调试端口（`additionalBrowserArgs` 只有
+   `--no-sandbox` 那几个），而一旦应用自己传了浏览器参数，WebView2 就不再读
+   `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` —— 所以 `.shots/check_installed.mjs` 那条
+   CDP 路子对现在的正式包是失效的。窗口化、键盘导航、拖动这些由 release 产物的
+   e2e（68/68）保证：装进包里的前端与 Rust 代码和那份产物同源，安装器只做复制与快捷方式。
+2. **验证不碰真实便笺**。启动装好的程序时把 `NOTESBOOK_DATA_DIR` 指到
+   `.shots/.tmp/data-run-*`，安装器勾子里拉起的那个实例也继承了这个变量；
+   跑完 `%LOCALAPPDATA%\NotesBook\notes.db` 的大小与修改时间一字未变。
 
 ### 性能基线
 
