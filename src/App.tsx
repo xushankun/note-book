@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { api } from './lib/api'
 import { extractTitle } from './lib/text'
@@ -18,6 +17,7 @@ import type { ColorKey, Note } from './types'
 import { useStore } from './hooks/useStore'
 import { useAutosave } from './hooks/useAutosave'
 import { useActiveNoteSync } from './hooks/useActiveNoteSync'
+import { useImportDrop } from './hooks/useImportDrop'
 import { useReminders } from './hooks/useReminders'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar } from './components/Sidebar'
@@ -54,7 +54,6 @@ export default function App() {
   const [ctx, setCtx] = useState<{ id: string; x: number; y: number } | null>(null)
   const [remindAnchor, setRemindAnchor] = useState<{ x: number; y: number; w: number } | null>(null)
   const [confirmDel, setConfirmDel] = useState<{ id: string; title: string } | null>(null)
-  const [dragOver, setDragOver] = useState(false)
 
   const [draft, setDraft] = useState('')
   const draftRef = useRef('')
@@ -331,47 +330,9 @@ export default function App() {
     [actions, currentId],
   )
 
-  /* ---------- 拖放导入的执行 ---------- */
-  const importDropped = useCallback(
-    async (paths: string[]) => {
-      // 先在本地按扩展名过一遍，把明显不收的先摘出去。
-      // 全交给后端也能work，但"拖了 3 个文件、只有 1 个是 txt"这种情况
-      // 后端返回一堆错误串，提示会很长；能提前说清就说清。
-      const ok = paths.filter((p) => /\.(txt|md)$/i.test(p))
-      const skipped = paths.length - ok.length
-
-      if (ok.length === 0) {
-        actions.toast('没有可导入的文件', '只支持 .txt 和 .md')
-        return
-      }
-
-      try {
-        const rep = await api.importFiles(ok)
-        await actions.reload()
-
-        // 导入完直接打开最后一条 —— 用户拖文件的目的是看内容，
-        // 让他再去列表里找一遍是多余的一步。
-        const last = rep.imported[rep.imported.length - 1]
-        if (last) {
-          const full = await api.getNote(last.id)
-          actions.setCurrent(full)
-        }
-
-        // 提示分三种情况，别让用户从"什么都没发生"里猜结果
-        const n = rep.imported.length
-        if (n > 0 && rep.errors.length === 0 && skipped === 0) {
-          actions.toast(`已导入 ${n} 条`)
-        } else if (n > 0) {
-          actions.toast(`已导入 ${n} 条`, [...rep.errors, skipped > 0 ? `跳过 ${skipped} 个非 txt/md 文件` : ''].filter(Boolean).join('；'))
-        } else {
-          actions.toast('没有导入成功', [...rep.errors, skipped > 0 ? `跳过 ${skipped} 个非 txt/md 文件` : ''].filter(Boolean).join('；'))
-        }
-      } catch (e) {
-        actions.toast('导入失败', String(e))
-      }
-    },
-    [actions],
-  )
+  /* ---------- 拖放导入 ---------- */
+  // 逻辑全在 useImportDrop 里（有单测）：遮罩的亮/灭、扩展名分拣、导入后的提示。
+  const dragOver = useImportDrop(store)
 
   /* ---------- 键盘 ---------- */
   useEffect(() => {
@@ -574,55 +535,6 @@ export default function App() {
       void un.then((f) => f())
     }
   }, [])
-
-  /* ---------- 拖放导入 txt / md ----------
-   *
-   * 用 Tauri 的原生 DragDropEvent 而不是 HTML5 的 ondrop：Tauri 窗口默认
-   * 由系统接管拖放，HTML5 那套 DataTransfer 拿不到真实文件路径（而且
-   * 为了拿到路径得关掉原生拖放，连标题栏拖拽都会受影响）。
-   *
-   * 三个状态对应三件事：
-   *   enter → 亮遮罩，告诉用户"松手就导入"
-   *   leave → 收起遮罩（拖到窗口外又回来了，不能一直亮着）
-   *   drop  → 收起遮罩，交给后端
-   */
-  useEffect(() => {
-    let alive = true
-    let un: (() => void) | null = null
-
-    void (async () => {
-      const stop = await getCurrentWebview().onDragDropEvent((e) => {
-        if (!alive) return
-        const p = e.payload
-        if (p.type === 'enter') {
-          setDragOver(true)
-          return
-        }
-        if (p.type === 'leave') {
-          setDragOver(false)
-          return
-        }
-        if (p.type !== 'drop') return
-
-        setDragOver(false)
-        // 先按扩展名分拣：拖进来一个文件夹/图片时，让用户当场看到
-        // "这个不会被导入"，而不是等后端逐个报错。
-        const files = p.paths
-        if (files.length === 0) return
-        void importDropped(files)
-      })
-      if (!alive) {
-        stop()
-        return
-      }
-      un = stop
-    })()
-
-    return () => {
-      alive = false
-      un?.()
-    }
-  }, [importDropped])
 
   /* ---------- 提醒轮询 ---------- */
   useReminders(store, (id) => void select(id))
