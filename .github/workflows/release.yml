@@ -112,7 +112,7 @@ jobs:
         run: npx tauri build --debug --no-bundle -c .shots/tauri.e2e.conf.json
 
       - name: 端到端测试
-        # 32 条，CDP 驱动真实 WebView2：渲染、自动保存、防串稿、搜索、
+        # 68 条，CDP 驱动真实 WebView2：渲染、自动保存、防串稿、搜索、
         # 快捷键浮层、主题、颜色、置顶、删除撤销、回收站、数据一致性。
         run: node .shots/e2e.mjs
 
@@ -121,7 +121,7 @@ jobs:
         run: node .shots/backup_test.mjs
 
       - name: 视觉与交互核对
-        # 20 条，专测 jsdom 测不出来的东西（没有布局引擎、没有真实字体解码）：
+        # 52 条，专测 jsdom 测不出来的东西（没有布局引擎、没有真实字体解码）：
         #   - 空状态图标是否与文字水平居中（曾因全局 svg{display:block} 而靠左）
         #   - 待办徽标是否贴在图标右上角、数字是否与 tooltip 一致
         #   - 待办抽屉的结构、排序、进度条
@@ -132,7 +132,7 @@ jobs:
         run: node .shots/verify-v032.mjs
 
       - name: 桌面贴纸窗验收
-        # 22 条，多窗口**只能**在这一层验：jsdom 里没有第二个窗口，
+        # 30 条，多窗口**只能**在这一层验：jsdom 里没有第二个窗口，
         # 单测再全也证明不了贴纸窗真的开出来、真的能勾、关掉真的少一个。
         # 覆盖：独立 CDP target、只读态、跨窗口同步、位置落盘且不动主窗记录、
         # 点 × 真的销毁（不是变隐藏）、回收站联动。
