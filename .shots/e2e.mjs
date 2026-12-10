@@ -994,6 +994,57 @@ async function main() {
       return { ms: Math.round(performance.now() - t), top: last, h: Math.round(box.scrollHeight) }
     })()`)
     if (scroll) console.log(`  滚动到底              ${scroll.ms} ms（内容高 ${scroll.h}px）`)
+
+    /* ---------- 结构性断言（不是性能断言）----------
+     *
+     * 只断「窗口化还在生效」，不断耗时：耗时跟机器强相关，断言它会把 e2e
+     * 变成会随机变红的性能测试 —— 这个仓库明确不干那种事。
+     * 能挡住的是真会把功能弄坏的回归：全量渲染回来（节点数暴涨）、
+     * 占位高度算错（拖到底落不到底）、最后一行被裁。
+     */
+    const st = await cdp.eval(`(async () => {
+      const box = document.querySelector('.list')
+      const rows = () => [...document.querySelectorAll('.item')]
+      const raf = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+      const cs = getComputedStyle(box)
+      const pad = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom)
+      box.scrollTop = 0
+      await raf()
+      const top = rows().map((el) => el.getBoundingClientRect())
+      const rowH = top.length ? top[0].height : 0
+      box.scrollTop = box.scrollHeight
+      await raf()
+      const br = box.getBoundingClientRect()
+      const all = rows().map((el) => el.getBoundingClientRect())
+      const shown = all.filter((r) => r.bottom > br.top && r.top < br.bottom)
+      const last = shown[shown.length - 1]
+      return {
+        topRows: top.length,
+        rowH: Math.round(rowH * 100) / 100,
+        content: Math.round(box.scrollHeight - pad),
+        scrollTop: Math.round(box.scrollTop),
+        maxScroll: Math.round(box.scrollHeight - box.clientHeight),
+        lastBottom: last ? Math.round(last.bottom) : null,
+        boxBottom: Math.round(br.bottom),
+        notes: Number((document.querySelector('.foot-count')?.textContent || '').replace(/[^0-9]/g, '')),
+      }
+    })()`)
+    if (st) {
+      console.log(`  结构断言             顶部挂 ${st.topRows} 行、行高 ${st.rowH}px、内容高 ${st.content}px、共 ${st.notes} 条`)
+      log(st.topRows > 4 && st.topRows <= 60, '顶部只挂一屏的行（窗口化生效）', `${st.topRows} 行 / 共 ${st.notes} 条`)
+      const expect = st.notes * st.rowH
+      log(
+        expect > 0 && Math.abs(st.content - expect) / expect < 0.01,
+        '占位高度 ≈ 条数 × 均行高',
+        `${st.content} vs ${Math.round(expect)}（容差 1%）`,
+      )
+      log(Math.abs(st.scrollTop - st.maxScroll) <= 2, '滚动条能到底', `${st.scrollTop} / ${st.maxScroll}`)
+      log(
+        st.lastBottom !== null && st.lastBottom <= st.boxBottom + 1,
+        '最后一行完整可见（没被裁）',
+        `底 ${st.lastBottom} / 视口 ${st.boxBottom}`,
+      )
+    }
   }
 
   await cdp.shot('11-最终')

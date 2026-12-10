@@ -39,6 +39,7 @@
  *   npm run regress -- --fast     # 只单元（改前端/组件时）
  *   npm run regress -- --no-e2e   # 单元 + Rust（改后端时）
  *   npm run regress -- --no-multi # 跳过两层探针（少等一两分钟）
+ *   npm run regress -- --scale   # 额外灌 5000 条，验窗口化的结构性不变量（多约 90s）
  */
 
 import { spawn, execSync } from 'node:child_process'
@@ -53,6 +54,8 @@ const FAST = args.includes('--fast')
 const NO_E2E = args.includes('--no-e2e')
 /** 跳过两层探针。它们依赖 e2e 建出来的 debug exe，所以 --no-e2e 时也跳过。 */
 const NO_MULTI = args.includes('--no-multi')
+/** 把 --scale 透传给 e2e：多灌 5000 条，外加窗口化的结构性断言（多花约 90s）。 */
+const SCALE = args.includes('--scale')
 
 /** 每一层的结果：status = pass | fail | skip */
 const layers = []
@@ -235,7 +238,10 @@ async function main() {
   // 又被 test 挤掉，e2e 再编一遍」—— 实测多花 2 分钟。
   if (!NO_E2E) {
     process.stdout.write('e2e   真实 WebView2 … ')
-    const e = await run('e2e', process.execPath, ['scripts/e2e-dev.mjs'])
+    const e = await run('e2e', process.execPath, [
+      'scripts/e2e-dev.mjs',
+      ...(SCALE ? ['--scale'] : []),
+    ])
     s = summarize(e.out, 'e2e')
     const e2eOk = e.code === 0
     layers.push({ name: 'e2e', status: e2eOk ? 'pass' : 'fail', ...s, ms: e.ms })
