@@ -174,7 +174,7 @@ strings node_modules/@tauri-apps/cli-win32-x64-msvc/cli.win32-x64-msvc.node \
 src/                      前端
   components/             TitleBar / Sidebar / Editor / 浮层 / 抽屉 / StickerBody
   hooks/                  useStore（全局状态）、useAutosave、useReminders、useActiveNoteSync、
-                          useStickerWindow、useStickerAppearance
+                          useStickerWindow、useStickerAppearance、useImportDrop
   lib/api.ts              所有 invoke 调用集中处（57 个命令封装）
   lib/text.ts             纯函数（标题提取、待办解析与编辑、时间格式、高亮切分）
   lib/remind.ts           提醒到点判定与正文拼装
@@ -257,13 +257,13 @@ npm run regress -- --no-multi # 跳过两层探针（少等一分钟）
 
 ```
 ════════════════════════════════════════
- 回归结果  通过   5/5 层   207s
+ 回归结果  通过   5/5 层   193s
 ════════════════════════════════════════
- ✓ 单元     831 条通过      覆盖 96.95%    22.3s
- ✓ e2e    68/68 通过                  95.0s
- ✓ 多窗口    30/30 通过                  38.9s
- ✓ 视觉     52/52 通过                  19.5s
- ✓ Rust   195 条通过                   31.6s
+ ✓ 单元     837 条通过      覆盖 97.01%    24.9s
+ ✓ e2e    68/68 通过                  89.6s
+ ✓ 多窗口    30/30 通过                  39.2s
+ ✓ 视觉     52/52 通过                  19.6s
+ ✓ Rust   195 条通过                   19.5s
 ════════════════════════════════════════
 ```
 
@@ -323,7 +323,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 前端测试
 
-831 条，分三类（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写）：
+837 条，分三类（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写）：
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
@@ -357,6 +357,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `src/components/TitleBar.test.tsx` | 9 | 关闭是 hide 到托盘而非 close；隐藏走 `hide_main_window` |
 | `src/hooks/useStickerAppearance.test.tsx` | 9 | 外观三项到手前不显示窗口、热更新跟随主窗主题 |
 | `src/lib/version.test.ts` | 9 | 版本号解析与比较，带 `v` 前缀与预发布后缀；单段 `"1"`、`"0.1.x"` 等非法输入一律判「没有更新」 |
+| `src/hooks/useImportDrop.test.tsx` | 6 | 拖放三态（enter 亮遮罩 / leave 收起 / drop 先收再导）、扩展名分拣、三种结论文案、卸载时注销监听 |
 | `src/lib/stickerLabel.test.ts` | 5 | label 编解码；非法 label 返回 null 而不是去查一条不存在的便笺 |
 
 ### 覆盖率怎么说才诚实
@@ -369,9 +370,9 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 | 指标 | 数字 |
 |---|---|
-| 语句 / 行 | 96.95% |
-| 分支 | 92.06% |
-| 函数 | 91.64% |
+| 语句 / 行 | 97.01% |
+| 分支 | 92.15% |
+| 函数 | 91.66% |
 | `src/lib/*`（12 个文件） | **语句 / 行 / 函数 100%，分支 98.49%**（硬门槛） |
 | `lib` 分支最低的两个 | `text.ts` 97.14%、`fontLoader.ts` 95.34%（门槛 95%，都踩线达标） |
 | 行 100% 的组件 | `CaptureOverlay` / `HistoryDrawer` / `TitleBar` / `TodoDrawer` / `StickerBody` / `Sidebar` / `Overlays` / `TrashDrawer` |
@@ -381,7 +382,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `useStore` / `useReminders` / `useActiveNoteSync` / `useStickerAppearance` | 93.53%（函数 86.36%）/ 100% / 100% / 100% |
 | `useAutosave` | 94.91%，函数 75% |
 | `useStickerWindow` | 98.21%，分支 77.08%，函数 50% |
-| `App.tsx` | 92.07%，分支 84.58%，函数 **61.9%**（最弱一环） |
+| `App.tsx` | 92.08%，分支 84.64%，函数 **61.9%**（最弱一环；拖放导入已搬出，剩内联箭头） |
 
 **门槛只卡 `src/lib/` 十二个文件**（语句 / 行 / 函数 100%，分支 95%），从 `vitest.config.ts` 的 glob 阈值生效。其余只统计、不设门槛，理由：
 
@@ -390,10 +391,10 @@ npm run verify:bundle        # 打包产物校验（6 项）
 - 这些归 e2e（68 条）+ 两层探针（多窗口 30 条、视觉 52 条）+ Rust 命令层测试保证。
 
 所以不要再写「前端覆盖率 100%」—— 那只是十二个纯逻辑文件的数字。
-要说「lib 层 100%，全 src 96.95%，端到端另算」。
+要说「lib 层 100%，全 src 97.01%，端到端另算」。
 
 > 这个数字有约 ±0.05 的采样噪声（少量异步分支是否被执行随定时器抖动），
-> 实测见过 96.94 / 96.95 / 96.99 几个值，都属正常，不必怀疑自己改坏了什么。
+> 实测见过 96.94 / 96.95 / 96.99 / 97.01 几个值，都属正常，不必怀疑自己改坏了什么。
 
 > **口径这件事踩过六次**：第一次只统计 5 个文件就报「100%」；第二次把组件加进来报 51.5%；
 > 第三次报 84.5% 但 `include` 里漏了 `App.tsx`；第四次是发布说明把测试条数写错；
@@ -518,9 +519,9 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 
 | 层面 | 结果 | 是否在 CI |
 |---|---|---|
-| 前端单元测试 | 831 / 831 | ✅ |
+| 前端单元测试 | 837 / 837 | ✅ |
 | lib 层覆盖率 | 语句/行/函数 100%，分支 98.49%（门槛 ≥95%） | ✅ 硬门槛 |
-| 全 src 覆盖率 | 96.95% | ✅ 仅统计 |
+| 全 src 覆盖率 | 97.01% | ✅ 仅统计 |
 | Rust 测试 | 195 / 195（含 2 条联网空跑） | ✅ |
 | 端到端（debug 版） | 68 / 68 | ✅ |
 | 多窗口验收 | 30 / 30 | ✅ |
