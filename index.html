@@ -4,25 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>便笺</title>
-  <script>
-    /* 首帧主题。
-     *
-     * 这里曾经写死 data-theme="dark"：浅色用户每次启动都先看到一块深色，
-     * 直到设置从 Rust 返回才被 useStore 改写。深色用户看不出问题，
-     * 所以它藏了很久 —— 同类问题在贴纸窗上更明显（见 v0.3.6 发布说明）。
-     *
-     * 真实主题要等后端返回设置才知道，这里只用系统偏好做一次兜底：
-     * 它至少在「跟随系统」时是对的；手动指定深浅的用户会被启动流程在
-     * 窗口显示之前改回来（窗口是 visible:false，等 frontend_ready 才 show）。
-     *
-     * 用内联脚本而不是干脆删掉属性：删掉会先按浅色画一帧，深色用户反而
-     * 会闪。代价是内联脚本需要 CSP 放行 —— 当前 security.csp 为 null，
-     * 将来若收紧，这条要一起处理。
-     */
-    document.documentElement.dataset.theme = matchMedia('(prefers-color-scheme: dark)').matches
-      ? 'dark'
-      : 'light'
-  </script>
+  <script type="module" src="/src/boot-theme.ts"></script>
 </head>
 <body>
   <div id="root"></div>

@@ -190,6 +190,7 @@ src/                      前端
   lib/perf.ts             启动与切换的耗时打点（只打印，不做断言）
   index.css               设计令牌 + 全部样式，深浅主题只换 CSS 变量
   main.tsx / sticker.tsx  两个入口：主窗、贴纸窗（各自只做挂载）
+  boot-theme.ts           首帧主题：在设置到手之前先按系统偏好定一次（外部模块，不是内联脚本）
 
 src-tauri/                Rust 后端
   src/core/db.rs          SQLite：CRUD、历史版本、手动排序、VACUUM INTO 备份、恢复、迁移
@@ -239,6 +240,7 @@ WAL 模式。**不要直接复制 `notes.db`** —— 最近写入可能还在 `
 | 恢复用 SQLite Backup API | 不依赖替换文件句柄，Windows 上更可靠 |
 | 备份失败不阻塞设置保存 | 自启被组策略拦截时，主题字号仍要生效 |
 | 前端资源走相对路径 | Tauri 用 `tauri://localhost`，绝对路径 `/assets/x.js` 会 404 白屏 |
+| CSP 收到 `script-src 'self'` | 前提是入口页不再有内联脚本：首帧主题搬进 `src/boot-theme.ts`。`devCsp` 单独放行 HMR 的 ws，正式策略里没有 ws |
 
 ## 测试
 
@@ -323,10 +325,11 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 前端测试
 
-850 条，分三类（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写）：
+853 条，分三类（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写）：
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
+| `src/lib/csp.test.ts` | 3 | 入口页不许有内联脚本、首帧主题必须走外部模块、`csp` 不能为空且不许放行 `unsafe-inline` |
 | `src/lib/text.test.ts` | 92 | 标题提取、待办解析与时间格式化、搜索高亮、导出文件名、**待办增删改（Ctrl+Enter 插入 / 行尾续写 / 空待办删除 / 行首自动补全）的四类边界** |
 | `src/App.test.tsx` | 77 | 快捷键分发、**Ctrl+Z 在正文框里不抢编辑器撤销**、**Ctrl+N 传 allowEmpty=true**、删除→撤销、搜索后编辑区跟随、托盘事件、关窗前落盘、右键改色、抽屉回滚后刷新、**切走时丢弃空白草稿（开关关闭则不丢）** |
 | `src/components/SettingsDrawer.test.tsx` | 64 | 恢复必二次确认且提示自动备份、自启失败如实回填、备份校验失败额外警告、**「关于与更新」只有一个标题且版本号不重复**、字体导入与删除、下拉分组 |
@@ -525,7 +528,7 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 
 | 层面 | 结果 | 是否在 CI |
 |---|---|---|
-| 前端单元测试 | 850 / 850 | ✅ |
+| 前端单元测试 | 853 / 853 | ✅ |
 | lib 层覆盖率 | 语句/行/函数 100%，分支 98.49%（门槛 ≥95%） | ✅ 硬门槛 |
 | 全 src 覆盖率 | 97.03% | ✅ 仅统计 |
 | Rust 测试 | 195 / 195（含 2 条联网空跑） | ✅ |
@@ -632,8 +635,6 @@ git push origin main --tags
   两个窗口同时写同一条，主窗的自动保存会用它的旧文本静默覆盖贴纸的改动，而且两边都不报错。
 - **贴纸窗没有阴影**。圆角已经生效（透明窗口 + body 透明 + radius 三件齐全），
   但无边框窗的阴影要逐像素透明加系统合成，得单独验核显，暂不做。
-- **CSP 未启用**（`security.csp` 为 null）。没有远程内容，但内联脚本与 XSS 的门是开着的；
-  收紧时要同时处理两个入口页里那段首帧主题的内联脚本。
 
 ## 许可
 

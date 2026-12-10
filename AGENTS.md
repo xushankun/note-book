@@ -27,7 +27,9 @@ node .shots/e2e.mjs --exe <exe> # 指定任意带调试端口的产物（release
   否则建窗直接失败（`0x8007139F`，报错完全不提参数）。
 - **同一条便笺同一时刻只能有一个可写窗口**：主窗开着时贴纸降为只读；
   隐藏主窗必须走 `hide_main_window` 命令，不能直接 `win.hide()`（贴纸永远等不到解锁）。
-- **CSP 目前是 null**，两个入口页各有一段首帧主题的内联脚本；收紧 CSP 要一起改。
+- **CSP 是 `script-src 'self'`**：入口页只能引用外部模块，内联脚本会被拦掉（症状是白屏，
+  不报错）。首帧主题在 `src/boot-theme.ts`；`devCsp` 单独放行热更新的 ws。
+  护栏测试：`src/lib/csp.test.ts`。
 
 ## 约定
 
