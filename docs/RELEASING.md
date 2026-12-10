@@ -103,12 +103,17 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 # 4. 写发布说明（可选，不写则按提交记录自动生成）
 #    docs/release-notes/v0.1.1.md
 
-# 5. 提交并打标签
+# 5. 先预演一遍（不建 Release）
+#    Actions → Release → Run workflow，dry_run 保持勾选。
+#    跑的质量门、打包、签名校验与正式发版一模一样，唯一区别是不创建 Release。
 git add -A   # 注意把 Cargo.lock 一起加上
-git commit -m "chore: 发布 v0.1.1"
+git commit -m "chore: 发布 前调整"
+git push origin main
+
+# 6. 预演绿了再打标签
 git tag v0.1.1
 
-# 6. 一起推上去
+# 7. 推标签触发正式发版
 git push origin main --tags
 ```
 
@@ -147,8 +152,12 @@ git push origin main --tags
 ## 流水线在做什么
 
 ```
-tag 推送
-  ├─ 校验 tag 与三处版本号一致          ← 不一致就停在这里
+两种触发，质量门与打包是同一套：
+  tag 推送 ────────────────→ 质量门 + 打包 + 创建 Release
+  手动 workflow_dispatch ──→ 质量门 + 打包（dry_run=true 时不创建 Release）
+
+  质量门与打包（两种触发共用）：
+  ├─ 校验三处版本号一致（推 tag 时还要与 tag 相同）  ← 不一致就停在这里
   ├─ npm ci
   ├─ npm run check（类型检查 + 全部单元测试 + 覆盖率门槛）
   ├─ cargo check --locked
@@ -158,11 +167,11 @@ tag 推送
   ├─ e2e.mjs（真实 WebView2）
   ├─ backup_test.mjs（WAL 陷阱 / 损坏备份拒绝）
   ├─ 组装 Release 说明（手写文件优先，否则 git log）
-  ├─ tauri-action：构建 NSIS 安装包 + 签名 + 创建 Release
+  ├─ tauri-action：构建 NSIS 安装包 + 签名 + 创建 Release（仅发版；预演用 npx tauri build 打同一个包）
   ├─ 校验更新签名产物（.sig 存在、格式对、公钥对得上）
-  ├─ gh release edit：用仓库文件覆盖正文，保证逐字一致
+  ├─ gh release edit：用仓库文件覆盖正文，保证逐字一致（仅发版）
   ├─ verify:bundle（体积、图标、前端资源相对路径）
-  └─ 规范化资产名为纯 ASCII
+  └─ 规范化资产名为纯 ASCII（仅发版）
 ```
 
 > 具体条数不写在这里 —— 手写数字必然漂移（这个位置曾长期写着「152 条」而实际是 415）。

@@ -1,11 +1,22 @@
 name: Release
 
-# 只在推送 tag 时触发。日常提交、合并到 main 都不会跑这里。
+# 推 tag 时发版；手动触发只做预演（跑完所有质量门与打包，不创建 Release）。
+#
+# 为什么要有预演：tag 一推上去，CI 第一次跑就是真发版 —— 环境差异
+# （npm ci 冷装、runner 上的 NSIS、签名密钥是否配好）只能在那一次暴露，
+# 失败就是「发了一半的 Release」。先在 Actions 页面手动跑一遍，绿了再打 tag。
+#
 # 版本口径：tag 形如 v1.2.3，必须与 package.json / tauri.conf.json / Cargo.toml 三处完全一致。
 on:
   push:
     tags:
       - 'v[0-9]*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 只预演（跑完质量门与打包，不创建 GitHub Release）
+        type: boolean
+        default: true
 
 # 同一 tag 重复推送不并发，也不打断已开始的构建
 concurrency:
@@ -49,16 +60,11 @@ jobs:
 
       # ---------- 质量门：任何一步失败都不会产出 release ----------
 
-      - name: 校验 tag 与三处版本号一致
+      - name: 校验三处版本号一致（推 tag 时还要与 tag 相同）
         id: version
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = '${{ github.ref_name }}'
-          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
-            throw "tag '$tag' 不是 vMAJOR.MINOR.PATCH 形式，拒绝发版"
-          }
-          $expected = $Matches[1]
 
           $pkg   = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $tauri = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
@@ -70,14 +76,33 @@ jobs:
             @{ File = 'src-tauri/tauri.conf.json'; Ver = $tauri },
             @{ File = 'src-tauri/Cargo.toml';      Ver = $cargo }
           )
+          foreach ($r in $rows) { Write-Output ('{0,-34} {1}' -f $r.File, $r.Ver) }
           foreach ($r in $rows) {
-            Write-Output ('{0,-34} {1}' -f $r.File, $r.Ver)
-            if ($r.Ver -ne $expected) {
-              throw "$($r.File) 版本是 $($r.Ver)，与 tag v$expected 不一致，发版前先统一版本号"
+            if ($r.Ver -ne $pkg) {
+              throw "$($r.File) 版本是 $($r.Ver)，与 package.json 的 $pkg 不一致，发版前先统一版本号"
             }
           }
+
+          # 两条口径分开算：
+          #   推 tag 发版 —— tag 必须是 vX.Y.Z，且与版本号逐字相同
+          #   手动预演   —— 没有 tag，只要三处彼此一致（上面那段已经覆盖）
+          # 原先这段把两者写死在一起，手动触发时会因为 ref_name 是分支名而直接抛错。
+          $expected = $pkg
+          if ('${{ github.ref_type }}' -eq 'tag') {
+            $tag = '${{ github.ref_name }}'
+            if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+              throw "tag '$tag' 不是 vMAJOR.MINOR.PATCH 形式，拒绝发版"
+            }
+            if ($Matches[1] -ne $expected) {
+              throw "tag v$($Matches[1]) 与版本号 $expected 不一致，发版前先统一"
+            }
+            Write-Output "tag 与版本号一致：v$expected"
+          }
+          else {
+            Write-Output "手动预演：跳过 tag 校验，当前版本 $expected"
+          }
+
           'version=' + $expected | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Output "版本一致：$expected"
 
       - name: 安装依赖
         run: npm ci
@@ -197,7 +222,19 @@ jobs:
 
       # ---------- 打包并发布 ----------
 
+      - name: 预演：本地打包并签名（不发布）
+        # 手动触发走这里：与 tauri-action 打同一个包、用同一把签名私钥，
+        # 只是不上传、不建 Release。目的就是让「CI 能不能打出合格的包」
+        # 在推 tag 之前有答案，而不是等真正发版那次才第一次知道。
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build --bundles nsis
+
       - name: 构建安装包并创建 Release
+        # 手动预演时不执行（dry_run 的默认值就是 true，想真发版得显式关掉）。
+        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
         # 同时产出更新签名：createUpdaterArtifacts 已开（tauri.conf.json），
         # 私钥通过 TAURI_SIGNING_PRIVATE_KEY 注入，tauri 会为 NSIS 包生成
         # `note-book_<版本>_x64-setup.exe.sig`，客户端内置公钥校验该签名。
@@ -267,6 +304,7 @@ jobs:
           Write-Output "  签名 $($raw.Length) 字符，版本 $ver"
 
       - name: 写入完整 Release 说明
+        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
         # Release 正文以仓库内的 Markdown 为准，保证线上文案与版本库逐字一致。
         shell: pwsh
         env:
@@ -280,6 +318,7 @@ jobs:
         run: npm run verify:bundle
 
       - name: 规范资产名为纯 ASCII
+        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
         # GitHub 的 Release 资产名只允许 [A-Za-z0-9._-]，中文会被静默剥离：
         # 本地产物 `便笺_0.1.0_x64-setup.exe` 上传后变成 `_0.1.0_x64-setup.exe`，
         # 前面那个下划线就是被吃掉的中文。
@@ -360,6 +399,13 @@ jobs:
           gh release view $tag --json assets --jq '.assets[] | "\(.name)  \(.size) bytes"'
           Write-Output ''
           Write-Output "配对检查通过：$($sigNames.Count) 个签名与安装包一一对应"
+
+      - name: 预演结论
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        shell: pwsh
+        run: |
+          Write-Output '预演通过：质量门 + 打包 + 签名校验全绿，没有创建 Release。'
+          Write-Output '下一步：统一三处版本号 -> 写 docs/release-notes/vX.Y.Z.md -> 打 tag 推送。'
 
       - name: 汇总产物
         shell: pwsh

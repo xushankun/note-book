@@ -641,7 +641,13 @@ git tag v0.2.0
 git push origin main --tags
 ```
 
-流水线会先校验 tag 与 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 三处版本号完全一致，不一致直接失败，不会产出半成品 Release。
+流水线会先校验 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 三处版本号互相一致
+（推 tag 时还要求与 tag 逐字相同），不一致直接失败，不会产出半成品 Release。
+
+**先预演，再打 tag。** Actions → Release → Run workflow，`dry_run` 保持勾选：
+它跑的质量门、打包与签名校验跟正式发版完全一样，只是不创建 Release。
+理由是 tag 一推上去，CI 第一次跑就是真发版 —— 环境差异（`npm ci` 冷装、
+runner 上的 NSIS、签名密钥）只能在那一次暴露，失败就是「发了一半的 Release」。
 
 日常提交、合并到 main **不触发任何 CI** —— 见 [.github/workflows/release.yml](.github/workflows/release.yml)。详细流程与发布说明写法在 [docs/RELEASING.md](docs/RELEASING.md)。
 
