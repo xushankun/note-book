@@ -67,7 +67,11 @@ function run(name, cmd, cmdArgs, opts = {}) {
     // external command" —— 与代码无关，但会让 e2e 层直接变红。process.execPath
     // 正好命中这种情况（Node 装在 Program Files 下），三处 node 调用都会中。
     const cmdline = /\s/.test(cmd) ? `"${cmd}"` : cmd
-    const p = spawn(cmdline, cmdArgs, {
+    // 参数同理：shell:true 下 Node 只是把数组用空格拼成一条命令行，不会替你加引号。
+    // 现在所有参数都是不含空格的相对路径，但仓库挪到带空格的目录、或将来传绝对
+    // 路径时，同一个坑会以另一种形式复发 —— 一次加到位，省得下次再查一遍。
+    const argv = cmdArgs.map((a) => (/\s/.test(a) ? `"${a}"` : a))
+    const p = spawn(cmdline, argv, {
       cwd: ROOT,
       shell: true,
       stdio: ['ignore', 'pipe', 'pipe'],
