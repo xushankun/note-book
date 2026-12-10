@@ -21,7 +21,7 @@ import { useNoteDeletion } from './hooks/useNoteDeletion'
 import { useNoteColor } from './hooks/useNoteColor'
 import { useReminders } from './hooks/useReminders'
 import { TitleBar } from './components/TitleBar'
-import { Sidebar } from './components/Sidebar'
+import { Sidebar, type SidebarControl } from './components/Sidebar'
 import { Editor } from './components/Editor'
 import { CaptureOverlay } from './components/CaptureOverlay'
 import { SettingsDrawer } from './components/SettingsDrawer'
@@ -41,6 +41,9 @@ import {
 export default function App() {
   const store = useStore()
   const { state, actions } = store
+  /* 列表的命令式入口。键盘导航要把目标行滚进视野并聚焦，而窗口化之后
+   * 那一行可能还没有 DOM —— 只能交给列表自己处理（见 SidebarControl）。 */
+  const listCtl = useRef<SidebarControl | null>(null)
 
   const [capture, setCapture] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -358,36 +361,40 @@ export default function App() {
         // 注意这里没有 todosOpen：待办抽屉是侧栏不是模态层，见上面的说明
         if (capture || confirmDel || ctx || settingsOpen || trashOpen || historyOpen) return
 
-        const items = Array.from(document.querySelectorAll<HTMLElement>('.list .item'))
+        /* 顺序以 state.notes 为准，不再从 DOM 里刮出来。
+         *
+         * 列表窗口化之后 DOM 里只有视口附近的行，按 DOM 顺序找「下一行」
+         * 会在窗口边界处停住 —— 下面明明还有几百条，方向键却说「到底了」。
+         * 数据顺序就是用户看到的顺序，而且与渲染与否无关。 */
+        const list = state.notes
 
         if (e.key === 'Enter') {
-          if (!inSearch && !items.includes(ae as HTMLElement)) return
+          if (!inSearch && !ae?.closest('.list')) return
           e.preventDefault()
           // 搜索框里回车 = 选中第一条并开始编辑，这是最常见的动作
-          if (inSearch && items.length) {
-            const id = items[0]?.dataset.id
-            if (id && id !== currentId) void select(id)
+          if (inSearch && list.length) {
+            const id = list[0]!.id
+            if (id !== currentId) void select(id)
           }
           document.querySelector<HTMLTextAreaElement>('.ed-body')?.focus()
           return
         }
 
-        if (!items.length) return
+        if (!list.length) return
         e.preventDefault()
 
-        const cur = items.indexOf(ae as HTMLElement)
+        const cur = list.findIndex((n) => n.id === ae?.dataset.id)
         const step = e.key === 'ArrowDown' ? 1 : -1
-        const next =
+        const nextIndex =
           cur === -1
-            ? items[step === 1 ? 0 : items.length - 1]
-            : items[Math.min(items.length - 1, Math.max(0, cur + step))]
-        if (!next) return
-
-        next.focus()
-        // block: 'nearest' —— 只在看不见时才滚，不会每次移动都把列表拽到中间
-        next.scrollIntoView({ block: 'nearest' })
-        const id = next.dataset.id
-        if (id && id !== currentId) void select(id)
+            ? (step === 1 ? 0 : list.length - 1)
+            : Math.min(list.length - 1, Math.max(0, cur + step))
+        const nextId = list[nextIndex]!.id
+        if (nextId !== currentId) void select(nextId)
+        /* 焦点交给列表自己去处理：目标行可能还在窗口之外、根本没有 DOM。
+         * 它会先把那一行滚进来，等渲染出来之后再聚焦 —— 比在外面轮询
+         * 「等元素出现」可靠得多。 */
+        listCtl.current?.reveal(nextId, true)
         return
       }
 
@@ -584,6 +591,7 @@ export default function App() {
 
       <Sidebar
         store={store}
+        control={listCtl}
         onSelect={(id) => void select(id)}
         onCapture={() => setCapture(true)}
         onSettings={() => setSettingsOpen(true)}

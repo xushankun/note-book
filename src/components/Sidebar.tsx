@@ -5,12 +5,13 @@
  *  - 新建入口在顶部操作区（与快速记录、设置同一行）
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
 import type { ColorKey } from '../types'
 import { COLORS, COLOR_LABEL } from '../types'
 import { splitHighlight } from '../lib/text'
 import { subLine } from '../lib/sublabel'
+import { ESTIMATED_ROW_H, indexAtOffset, offsetsOf, totalOf, windowOf } from '../lib/listWindow'
 import {
   IconBolt,
   IconInbox,
@@ -23,8 +24,30 @@ import {
 } from './icons'
 import type { Store } from '../hooks/useStore'
 
+/* 视口高度还没量到时（首帧、jsdom 里没有布局）先按这个排窗口。
+ * 不拿 0 当哨兵：0 会让首帧退化成「整份列表全量渲染」，正好是要避免的那件事。 */
+const DEFAULT_VIEW_H = 720
+
+/* 上下各多渲染几行，滚动时先有内容再补。
+ * 0 的话快速拖动滚动条会看到一片空白，8 行大约 350px，够一次惯性滚动。 */
+const OVERSCAN = 8
+
+/** 交给上层（App 的键盘导航）的命令式入口。
+ *
+ *  为什么要暴露它：窗口化之后屏外的行根本没有 DOM，方向键要切到的那一行
+ *  可能不在文档里，`focus()` 无处可调。让列表自己「滚到那儿 + 聚焦」是唯一
+ *  不依赖渲染时序的做法 —— 在外面用 requestAnimationFrame 碰运气，
+ *  会在慢机器上偶尔失效，而这种偶发失效最难查。
+ */
+export interface SidebarControl {
+  /** 把 id 那一行滚进视野；focus 为真时顺带聚焦（键盘上下移动靠它）。 */
+  reveal: (id: string, focus?: boolean) => void
+}
+
 interface Props {
   store: Store
+  /** 上层拿到的命令式入口。不传就只是一个纯展示列表。 */
+  control?: { current: SidebarControl | null }
   onSelect: (id: string) => void
   onCapture: () => void
   onSettings: () => void
@@ -46,6 +69,7 @@ function Highlight({ text, query }: { text: string; query: string }) {
 
 export function Sidebar({
   store,
+  control,
   onSelect,
   onCapture,
   onSettings,
@@ -58,6 +82,61 @@ export function Sidebar({
   const searchRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
 
+  /* 列表就是「后端已经筛好的结果」：搜索、颜色、有提醒都在查询里做掉了，
+   * 这里不再过滤 —— 所以它同时也是拖动排序和键盘导航的顺序依据。 */
+  const filtered = notes
+
+  /* ---------- 窗口化渲染：只挂视口附近的行 ----------
+   *
+   * 为什么做：几千条时一次性建几千个 DOM 节点，清空搜索重建列表要六百多
+   * 毫秒，大半花在建节点和给屏外行算布局上。行身上的
+   * `content-visibility: auto` 只挡得住绘制，挡不住节点本身和 React 的协调。
+   * 只渲染视口附近的行之后，节点数就与总条数无关了。
+   *
+   * 三个必须自己维护的量：
+   *   heights   每行的实测高度。行高不是常量（标题可以折行、副行可能带
+   *             「置顶 · / 已错过 ·」前缀，字号设置也会变），按常量算位置
+   *             会越往下越偏，拖到列表底部时落点完全不对。
+   *   viewH     视口高度，0 表示还没量到。
+   *   scrollTop 滚动位置，决定渲染哪一段。
+   */
+  const heightsRef = useRef(new Map<string, number>())
+  /* 还没量过的行用「已测行的平均值」估，而不是固定的 44。
+   *
+   * 固定值会让未测量部分的累积高度整体偏短：实测行高约 55px，比 44 大
+   * 四分之一，五千条时内容总高会少报五万像素 —— 表现是拖滚动条到最底
+   * 落不到底（最后一行被裁掉一截），以及千万行里「停在第几条」和缩略图
+   * 对不上。用平均值估算时，量完第一屏就基本精确，因为同一字号下所有行
+   * 一样高。 */
+  const avgH = useRef(ESTIMATED_ROW_H)
+  const measureKey = useRef('')
+  const [viewH, setViewH] = useState(0)
+  const [scrollTop, setScrollTop] = useState(0)
+  /* heightsRef 是 ref，改了不触发渲染，而 offsets 必须跟着重算 ——
+   * 用这个计数推一把。解构留空位是刻意的：它本身没人读。 */
+  const [, setHeightVersion] = useState(0)
+  /* 聚焦请求同理：pendingFocus 改了不会渲染，靠计数把「该聚焦了」传下去。 */
+  const pendingFocus = useRef<string | null>(null)
+  const [focusTick, setFocusTick] = useState(0)
+
+  const heights = filtered.map((n) => heightsRef.current.get(n.id) ?? avgH.current)
+  const offsets = offsetsOf(heights)
+  const total = totalOf(offsets)
+  const viewport = viewH || DEFAULT_VIEW_H
+  const win = windowOf(scrollTop, viewport, offsets, OVERSCAN)
+
+  /* 这一段该渲染哪些行。除了窗口本身，还额外钉住「选中那一行」——
+   * 它可能已经滚到屏外（被裁掉，看不见），但焦点可能正落在它身上：
+   * 卸载它会把焦点丢给 body，之后按方向键就会从第一条重新开始，
+   * 用户会觉得「方向键乱了」。多一个不可见的节点，换掉这个坑很划算。 */
+  const visible = filtered
+    .slice(win.start, win.end)
+    .map((note, k) => ({ note, index: win.start + k }))
+  const currentIndex = current ? filtered.findIndex((n) => n.id === current.id) : -1
+  if (currentIndex >= 0 && (currentIndex < win.start || currentIndex >= win.end)) {
+    visible.push({ note: filtered[currentIndex]!, index: currentIndex })
+  }
+
   const dragging = useRef(false)
   const startX = useRef(0)
   const startW = useRef(0)
@@ -68,7 +147,13 @@ export function Sidebar({
   const dragId = useRef<string | null>(null)
   const dragStartY = useRef(0)
   const dragOffsetY = useRef(0)
-  const rowRects = useRef<Array<{ top: number; bottom: number }>>([])
+  /* 按下那一刻的列表几何快照：容器顶部、当时的滚动位置、全部行的 offsets。
+   *
+   * 为什么快照而不是每次现算：拖动全程列表不滚动（没做边缘自动滚），
+   * 快照就是一致的坐标系；现算会读到「正在被 translateY 挪动」的行位置，
+   * 落点在拖动中会自己漂。窗口化之后屏外的行没有 DOM，
+   * 命中判定也只能靠 offsets 而不是 getBoundingClientRect。 */
+  const dragGeom = useRef<{ listTop: number; scrollTop: number; offsets: number[] } | null>(null)
   const dropIndex = useRef<number | null>(null)
   /* 「这次按下是否已经越过阈值」必须用 ref。
    * 原先读的是 state `draggingId`，而 onUp 的闭包是在事件订阅那一刻定住的：
@@ -136,7 +221,7 @@ export function Sidebar({
   const endDrag = () => {
     dragId.current = null
     dropIndex.current = null
-    rowRects.current = []
+    dragGeom.current = null
     hasDragged.current = false
     dragOffsetRef.current = 0
     setDraggingId(null)
@@ -145,14 +230,20 @@ export function Sidebar({
     document.body.classList.remove('reordering')
   }
 
-  /** 根据鼠标 Y 坐标算出「应该插到第几条之前」 */
+  /** 根据鼠标 Y 坐标算出「应该插到第几条之前」。
+   *
+   *  判定本身交给 lib/listWindow 的 indexAtOffset（按每行中线二分）。
+   *  这里只负责把视口坐标翻译成「相对第一行顶部的内容坐标」：
+   *  减去容器顶部，再把已滚过的距离加回来。
+   *
+   *  为什么不直接在渲染里用常量行高算：行高由内容决定，而拖动命中的精度
+   *  直接决定落点对不对。offsets 覆盖全部行（含屏外），所以窗口化之后
+   *  同一个函数照样准 —— 不存在「只有屏内能拖」的半个功能。
+   */
   const indexAt = (y: number): number => {
-    const rows = rowRects.current
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i]!
-      if (y < (r.top + r.bottom) / 2) return i
-    }
-    return rows.length
+    const g = dragGeom.current
+    if (!g) return 0
+    return indexAtOffset(y - g.listTop + g.scrollTop, g.offsets)
   }
 
   /** 把落点夹在被拖条目所属分组的范围内（置顶组 / 非置顶组）。
@@ -181,19 +272,24 @@ export function Sidebar({
     if (query.trim() || filterColor) return
 
     const container = listRef.current
-    const rows = container?.querySelectorAll<HTMLElement>('.item')
-    if (!container || !rows || rows.length === 0) return
+    if (!container || filtered.length === 0) return
 
-    rowRects.current = Array.from(rows).map((el) => {
-      const r = el.getBoundingClientRect()
-      return { top: r.top, bottom: r.bottom }
-    })
+    // 整份列表的几何在这里定格（含屏外的行，offsets 全都有）
+    const geom = {
+      listTop: container.getBoundingClientRect().top,
+      scrollTop: container.scrollTop,
+      offsets,
+    }
+    dragGeom.current = geom
+
+    const ownIndex = filtered.findIndex((n) => n.id === id)
+    if (ownIndex < 0) return
 
     // 记录按下点相对这一行顶部的偏移，拖动时用它让行跟住手指/鼠标原来的位置。
     // 不记录的话，行会「跳」到以按下点为中心的对称位置——按住标题上沿时尤其明显。
-    const own = e.currentTarget.getBoundingClientRect()
-    dragOffsetY.current = e.clientY - own.top
-    dragRowHeight.current = own.height
+    const ownTop = geom.listTop - geom.scrollTop + offsets[ownIndex]!
+    dragOffsetY.current = e.clientY - ownTop
+    dragRowHeight.current = offsets[ownIndex + 1]! - offsets[ownIndex]!
 
     dragId.current = id
     dragStartY.current = e.clientY
@@ -210,11 +306,11 @@ export function Sidebar({
    *  贴到边时这一行刚好完整落在列表区域内，不会半行被裁掉。
    *  ownTop 是被拖行当时的顶部坐标（按下时就固定了，拖动过程中列表并不重排）。 */
   const clampOffset = (dy: number, ownTop: number, ownHeight: number): number => {
-    const rows = rowRects.current
-    if (rows.length === 0) return dy
-    const firstTop = rows[0]!.top
-    const lastBottom = rows[rows.length - 1]!.bottom
+    const g = dragGeom.current
+    if (!g) return dy
     // 允许的顶部范围：不能高过列表顶部，也不能让底部超出列表底部
+    const firstTop = g.listTop - g.scrollTop
+    const lastBottom = firstTop + totalOf(g.offsets)
     const minTop = firstTop
     const maxTop = lastBottom - ownHeight
     const targetTop = ownTop + dy
@@ -238,10 +334,13 @@ export function Sidebar({
 
       // 跟手位移：让这一行的「按下点」始终贴着指针原来的相对位置。
       // 不加这一项，行会相对指针整体偏移一行的高度，拖起来像「鼠标和行脱节」。
+      const g = dragGeom.current
+      if (!g) return
       const ownIndex = notes.findIndex((n) => n.id === id)
-      const ownRect = rowRects.current[ownIndex]
-      const ownHeight = ownRect ? ownRect.bottom - ownRect.top : 44
-      const ownTop = ownRect ? ownRect.top : e.clientY - dragOffsetY.current
+      const ownHeight =
+        ownIndex >= 0 ? g.offsets[ownIndex + 1]! - g.offsets[ownIndex]! : ESTIMATED_ROW_H
+      const ownTop =
+        ownIndex >= 0 ? g.listTop - g.scrollTop + g.offsets[ownIndex]! : e.clientY - dragOffsetY.current
 
       const raw = e.clientY - dragOffsetY.current - ownTop
       const dy = clampOffset(raw, ownTop, ownHeight)
@@ -296,7 +395,118 @@ export function Sidebar({
   // 若仍监听它，越过阈值那一刻 effect 会重建监听器 —— 白白在拖动中途拆装一次。
   }, [actions, notes, query, filterColor])
 
-  const filtered = notes
+  /* ---------- 窗口化的三块副作用 ---------- */
+
+  /* 视口高度：ResizeObserver 管住「窗口变大变小、侧栏被拖宽变高」。
+   * 只读 clientHeight，不读 scrollHeight —— 后者依赖我们撑出来的占位高度，
+   * 会自己套自己。 */
+  useEffect(() => {
+    const el = listRef.current
+    if (!el) return
+    const sync = () => setViewH(el.clientHeight)
+    sync()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(sync)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  /* 行高测量。
+   *
+   * 只在「可能变了」的时候读布局：缓存里没有的行（刚滚进窗口）、或者
+   * 宽度/字号变了（折行与行高都会跟着变）。getBoundingClientRect 会强制
+   * 一次布局同步，每帧对三十来行全量读没必要 —— 而读来的值又是我们马上
+   * 要拿去算位置的，读错一次的位置会一直错下去，所以阈值给 0.5px，
+   * 亚像素抖动不至于把缓存推翻。
+   */
+  useLayoutEffect(() => {
+    const el = listRef.current
+    if (!el) return
+
+    /* 内容变短时浏览器会自己把 scrollTop 夹回去，而 state 里还是旧值。
+     * 不同步的话会拿「旧的滚动位置」去算窗口 —— 表现是筛选后列表一片空白。 */
+    if (el.scrollTop !== scrollTop) setScrollTop(el.scrollTop)
+
+    const key = `${el.clientWidth}x${settings.fontSize}`
+    const widthChanged = key !== measureKey.current
+    measureKey.current = key
+
+    let changed = false
+    for (const node of Array.from(el.querySelectorAll<HTMLElement>('.item'))) {
+      const id = node.dataset.id
+      if (!id) continue
+      const known = heightsRef.current.get(id)
+      if (known !== undefined && !widthChanged) continue
+      const h = node.getBoundingClientRect().height
+      // jsdom 里没有布局，高度恒为 0。0 会把整份列表压成一堆，宁可留着估计值。
+      if (h <= 0) continue
+      if (known === undefined || Math.abs(known - h) > 0.5) {
+        heightsRef.current.set(id, h)
+        changed = true
+      }
+    }
+    if (heightsRef.current.size) {
+      let sum = 0
+      for (const h of heightsRef.current.values()) sum += h
+      avgH.current = sum / heightsRef.current.size
+    }
+    if (changed) setHeightVersion((v) => v + 1)
+  }, [filtered, query, scrollTop, win.start, win.end, viewH, settings.fontSize])
+
+  /* 命令式 reveal：把某一行滚进视野，必要时再聚焦。
+   *
+   * 每次渲染重建闭包（无依赖），这样它永远读到最新的 offsets 与顺序，
+   * 而外层拿到的那个函数不必随列表变化重建。
+   */
+  const revealRef = useRef<(id: string, focus?: boolean) => void>(() => {})
+  useLayoutEffect(() => {
+    revealRef.current = (id, focus = true) => {
+      const el = listRef.current
+      if (!el) return
+      const idx = filtered.findIndex((n) => n.id === id)
+      if (idx < 0) return
+      const view = el.clientHeight || DEFAULT_VIEW_H
+      const top = offsets[idx]!
+      const bottom = offsets[idx + 1]!
+      if (top < el.scrollTop) el.scrollTop = top
+      else if (bottom > el.scrollTop + view) el.scrollTop = bottom - view
+      pendingFocus.current = focus ? id : null
+      if (focus) setFocusTick((v) => v + 1)
+    }
+  })
+
+  useEffect(() => {
+    if (!control) return
+    control.current = { reveal: (id, focus) => revealRef.current(id, focus) }
+    return () => {
+      control.current = null
+    }
+  }, [control])
+
+  /* 该聚焦的那一行聚焦。
+   *
+   * 分两次跑是必要的：reveal 可能刚把列表滚过去，那一行的 DOM 要等这次
+   * 渲染完才存在。找不到就先留着，滚动触发的下一次渲染会再进这里 ——
+   * 比在外面轮询说明「等到出现为止」可靠。 */
+  useLayoutEffect(() => {
+    const id = pendingFocus.current
+    if (!id) return
+    const el = listRef.current
+    if (!el) return
+    for (const node of Array.from(el.querySelectorAll<HTMLElement>('.item'))) {
+      if (node.dataset.id !== id) continue
+      pendingFocus.current = null
+      node.focus({ preventScroll: true })
+      return
+    }
+  }, [focusTick, win.start, win.end])
+
+  /* 选中项可能在窗口之外：提醒弹窗、全局快捷键、撤销删除都会「在列表外」
+   * 选中一条。不把它滚过来，用户看到的是一份没有任何一行高亮的列表。 */
+  useEffect(() => {
+    if (current?.id) revealRef.current(current.id, false)
+  }, [current?.id])
+
   const emptyText =
     notes.length === 0
       ? query
@@ -385,14 +595,21 @@ export function Sidebar({
         </button>
       </div>
 
-      <div className="list" ref={listRef}>
+      <div
+        className="list"
+        ref={listRef}
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+      >
         {emptyText ? (
           <div className="list-empty">
             <IconInbox />
             <div style={{ marginTop: 8 }}>{emptyText}</div>
           </div>
         ) : (
-          filtered.map((n, i) => {
+          /* .list-body 只干一件事：把总高度撑出来，让滚动条长度是对的。
+             行本身绝对定位在各自的 offset 上，所以屏外的行不需要存在。 */
+          <div className="list-body" style={{ height: total }}>
+            {visible.map(({ note: n, index: i }) => {
             const isDragged = draggingId === n.id
             // 插入线画在「第 i 条的上沿」；dropAt === 长度 时画在最后一条下沿
             const markBefore = dropAt === i && !isDragged
@@ -417,7 +634,7 @@ export function Sidebar({
             } else if (draggingId && dropAt !== null) {
               const srcIndex = filtered.findIndex((x) => x.id === draggingId)
               if (srcIndex >= 0) {
-                const draggedH = dragRowHeight.current || 44
+                const draggedH = dragRowHeight.current || ESTIMATED_ROW_H
                 if (srcIndex < dropAt && i >= srcIndex && i < dropAt) shift = -draggedH
                 else if (srcIndex > dropAt && i >= dropAt && i < srcIndex) shift = draggedH
               }
@@ -433,6 +650,12 @@ export function Sidebar({
                   shift !== 0 ? ' shifting' : ''
                 }`}
                 style={{
+                  /* 绝对定位是窗口化的前提：中间那些屏外的行没有 DOM，
+                     交给文档流排版的话下面的行会被顶上来，位置全错。 */
+                  position: 'absolute',
+                  left: 0,
+                  right: 0,
+                  top: offsets[i],
                   transform: shift !== 0 ? `translateY(${shift}px)` : undefined,
                   // 被拖的行要压在其他行上面，否则移到某一行上方时会被那行盖住
                   zIndex: isDragged ? 2 : undefined,
@@ -467,7 +690,8 @@ export function Sidebar({
                 </span>
               </button>
             )
-          })
+            })}
+          </div>
         )}
       </div>
 

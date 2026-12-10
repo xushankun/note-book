@@ -510,19 +510,15 @@ summary:focus-visible {
   transition: background var(--dur-1) var(--ease-std);
   text-align: left;
   width: 100%;
-  /* 几千条时的渲染优化：让浏览器跳过视口外条目的布局与绘制。
+  /* 这里原来有 content-visibility: auto + contain-intrinsic-size: auto 44px，
+   * 靠浏览器跳过屏外行的布局与绘制。列表改成窗口化渲染之后它必须去掉：
    *
-   * 实测 5009 条时，清空搜索重建整个列表 624ms —— 其中大部分花在给
-   * 屏幕外的行算布局。content-visibility: auto 让屏幕外的行"先不算"，
-   * 滚动到附近才现算；contain-intrinsic-size 只是给个占位高度，
-   * 避免滚动条长度跳变。
-   *
-   * 44px 是按下行内容的典型高度估的：标题一行 + 副行一行 + 上下 padding。
-   * 估小了滚动条会短暂偏长，估大了会偏短 —— 用 auto 关键字让浏览器
-   * 记住真实测量值，第一次滚动后就准了。
+   *  1. 屏外的行压根不渲染，这条规则已经没有对象；
+   *  2. 更麻烦的是它会误导测量 —— 带着它时 getBoundingClientRect 对
+   *     屏外/待渲染的行会返回 contain-intrinsic-size 的占位值（44px），
+   *     而我们的行高缓存正是靠这个读数建的。一旦把占位值当成实测值存进
+   *     缓存，滚动条长度和拖动落点会一直错下去，且看不出原因。
    */
-  content-visibility: auto;
-  contain-intrinsic-size: auto 44px;
 }
 
 .item:hover { background: var(--hover); }
@@ -577,6 +573,10 @@ summary:focus-visible {
 
 /* 列表整体：拖动时把移到外面的部分裁掉，避免被拖的行溢出到搜索框/底栏上。
    overflow-y 已经是 auto，这里只补 overflow-x。 */
+/* 窗口化的占位层：高度等于全部行的总高，滚动条长度才对。
+   行是绝对定位的，位置由 JS 给的 offset 决定，不参与这里的排版。 */
+.list-body { position: relative; }
+
 .list { overflow-x: hidden; }
 
 .item.drop-before::after,

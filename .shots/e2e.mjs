@@ -252,9 +252,13 @@ async function main() {
 
   /* ---------- 1. 首屏 ----------
    * 全部改成「等到条件成立再断言」。这里的四条断言原本紧跟在固定
-   * sleep(1600) 之后，在慢一拍的 runner 上必然假失败。 */
-  const ok0 = await waitFor(cdp, "document.querySelectorAll('.list > button').length === 6")
-  const n0 = await cdp.eval("document.querySelectorAll('.list > button').length")
+   * sleep(1600) 之后，在慢一拍的 runner 上必然假失败。
+   *
+   * 行用 '.list .item' 而不是 '.list > button'：列表窗口化之后多了一层
+   * 撑高度的占位容器，行不再是 .list 的直接子元素。别改回 '> button'，
+   * 那会让所有计数断言恒为 0。 */
+  const ok0 = await waitFor(cdp, "document.querySelectorAll('.list .item').length === 6")
+  const n0 = await cdp.eval("document.querySelectorAll('.list .item').length")
   log(ok0 === true, '首屏渲染 6 条示例便笺', `实际 ${n0}`)
 
   const title0 = await waitFor(cdp, "document.querySelector('.item-title')?.textContent || ''", 5000)
@@ -270,7 +274,7 @@ async function main() {
 
   /* ---------- 2. 待办 ---------- */
   await cdp.clickExpr(`(() => {
-    const b=[...document.querySelectorAll('.list > button')].find(x=>(x.textContent||'').includes('PPT'));
+    const b=[...document.querySelectorAll('.list .item')].find(x=>(x.textContent||'').includes('PPT'));
     if(!b) return false; b.click(); return true;
   })()`)
   await sleep(900)
@@ -311,7 +315,7 @@ async function main() {
 
   /* ---------- 3. 自动保存 ---------- */
   await cdp.clickExpr(`(() => {
-    const b=[...document.querySelectorAll('.list > button')].find(x=>(x.textContent||'').includes('会议纪要'));
+    const b=[...document.querySelectorAll('.list .item')].find(x=>(x.textContent||'').includes('会议纪要'));
     if(!b) return false; b.click(); return true;
   })()`)
   await sleep(900)
@@ -339,7 +343,7 @@ async function main() {
    * 切换便笺后 idRef 已指向新便笺，600ms 防抖到点时把 A 的字写进了 B。
    * 这里刻意在防抖窗口内切走，逼出这条路径。 */
   await cdp.clickExpr(`(() => {
-    const b=[...document.querySelectorAll('.list > button')].find(x=>(x.textContent||'').includes('会议纪要'));
+    const b=[...document.querySelectorAll('.list .item')].find(x=>(x.textContent||'').includes('会议纪要'));
     if(!b) return false; b.click(); return true;
   })()`)
   await sleep(900)
@@ -352,7 +356,7 @@ async function main() {
     setter.call(el, el.value + '\\n${RACE}');
     el.dispatchEvent(new Event('input',{bubbles:true}));
     // 不留任何间隔，立刻切到另一条（仍在 600ms 防抖窗口内）
-    const b=[...document.querySelectorAll('.list > button')].find(x=>(x.textContent||'').includes('客户地址'));
+    const b=[...document.querySelectorAll('.list .item')].find(x=>(x.textContent||'').includes('客户地址'));
     if(b) b.click();
     return true;
   })()`)
@@ -381,7 +385,7 @@ async function main() {
   await cdp.eval("(()=>{const el=document.querySelector('.search-wrap input');el.focus();el.select();})()")
   await cdp.typeText('金桥')
   await sleep(1000)
-  const hit = await cdp.eval("document.querySelectorAll('.list > button').length")
+  const hit = await cdp.eval("document.querySelectorAll('.list .item').length")
   log(hit === 1, '搜索「金桥」（仅正文含此词）命中 1 条', `实际 ${hit}`)
 
   const marks = await cdp.eval("document.querySelectorAll('.list mark').length")
@@ -398,7 +402,7 @@ async function main() {
     setter.call(el,''); el.dispatchEvent(new Event('input',{bubbles:true}));
   })()`)
   await sleep(900)
-  const back = await cdp.eval("document.querySelectorAll('.list > button').length")
+  const back = await cdp.eval("document.querySelectorAll('.list .item').length")
   log(back >= 6, '清空搜索后列表恢复', `${back} 条`)
 
   /* ---------- 5. Ctrl K 浮层 ---------- */
@@ -424,12 +428,12 @@ async function main() {
   }
 
   /* ---------- 6. 空内容不产生便笺 ---------- */
-  const before6 = await cdp.eval("document.querySelectorAll('.list > button').length")
+  const before6 = await cdp.eval("document.querySelectorAll('.list .item').length")
   await cdp.press('k', 'KeyK', 0x4b, 2)
   await sleep(600)
   await cdp.press('Enter', 'Enter', 0x0d)
   await sleep(1000)
-  const after6 = await cdp.eval("document.querySelectorAll('.list > button').length")
+  const after6 = await cdp.eval("document.querySelectorAll('.list .item').length")
   log(before6 === after6, '空内容 Enter 不新增便笺', `${before6} -> ${after6}`)
 
   /* ---------- 7. 设置 + 主题 ---------- */
@@ -483,7 +487,7 @@ async function main() {
   }
 
   /* ---------- 8. 颜色标签 ---------- */
-  await cdp.eval("document.querySelectorAll('.list > button')[0]?.click()")
+  await cdp.eval("document.querySelectorAll('.list .item')[0]?.click()")
   await sleep(800)
   await cdp.eval("document.querySelectorAll('.ed-dot')[2]?.click()")
   await sleep(1100)
@@ -502,13 +506,13 @@ async function main() {
   })()`)
   await sleep(1100)
   const pinnedFirst = await cdp.eval(`(()=>{
-    const f=document.querySelector('.list > button');
+    const f=document.querySelector('.list .item');
     return !!f && f.classList.contains('active');
   })()`)
   log(pinnedFirst, '置顶后条目上浮到列表最前')
 
   /* ---------- 10. 删除 + 撤销 ---------- */
-  const cnt0 = await cdp.eval("document.querySelectorAll('.list > button').length")
+  const cnt0 = await cdp.eval("document.querySelectorAll('.list .item').length")
   // 按 title 找删除按钮，不用序号。原来写的是 `icon-btn[3]`，
   // 而 v0.3.2 在工具条里插入了「待办」按钮，序号整体后移一位 ——
   // 那次改动之后这里实际点到了「历史版本」，测试报的是「删除弹二次确认 失败」，
@@ -528,7 +532,7 @@ async function main() {
   if (hasConfirm) {
     await cdp.eval("[...document.querySelectorAll('.confirm .cf button')].pop()?.click()")
     await sleep(1400)
-    const cnt1 = await cdp.eval("document.querySelectorAll('.list > button').length")
+    const cnt1 = await cdp.eval("document.querySelectorAll('.list .item').length")
     log(cnt1 === cnt0 - 1, '删除后列表少一条', `${cnt0} -> ${cnt1}`)
 
     const undoBar = await cdp.eval("!!document.querySelector('.undo-bar')")
@@ -538,7 +542,7 @@ async function main() {
     if (undoBar) {
       await cdp.eval("document.querySelector('.undo-bar button')?.click()")
       await sleep(1400)
-      const cnt2 = await cdp.eval("document.querySelectorAll('.list > button').length")
+      const cnt2 = await cdp.eval("document.querySelectorAll('.list .item').length")
       log(cnt2 === cnt0, '撤销后条数恢复', `${cnt1} -> ${cnt2}`)
     }
   }
@@ -766,7 +770,7 @@ async function main() {
     return { ok: true, count: dots.length };
   })()`)
   await sleep(1000)
-  const filtered = await cdp.eval("document.querySelectorAll('.list > button').length")
+  const filtered = await cdp.eval("document.querySelectorAll('.list .item').length")
   log(
     colorFilter.ok && filtered >= 0 && filtered <= 7,
     '按颜色筛选后列表可用',

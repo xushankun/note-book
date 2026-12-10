@@ -10,9 +10,10 @@
  *  jsdom 没有真实布局；后者是纯坐标计算，交给 e2e 更合适。
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { Sidebar } from './Sidebar'
+import { Sidebar, type SidebarControl } from './Sidebar'
+import { ESTIMATED_ROW_H } from '../lib/listWindow'
 import type { Store } from '../hooks/useStore'
 import type { AppInfo, NoteSummary, Settings } from '../types'
 
@@ -90,10 +91,15 @@ function fakeStore(
 
 const noop = () => {}
 
-function renderSidebar(store: Store, onNew: () => void = noop) {
+function renderSidebar(
+  store: Store,
+  onNew: () => void = noop,
+  control?: { current: SidebarControl | null },
+) {
   return render(
     <Sidebar
       store={store}
+      control={control}
       onSelect={noop}
       onCapture={noop}
       onSettings={noop}
@@ -359,21 +365,32 @@ describe('Sidebar 新建', () => {
 /* ---------- 拖动排序 ----------
  *
  * jsdom 没有真实布局，getBoundingClientRect 全返回 0，
- * 所以这里给 .item 手工打桩，让 indexAt() 有可用的坐标。
+ * 所以这里给 .list 桩一个顶部坐标，让 indexAt() 有可用的坐标。
+ * 行高不用桩：jsdom 里量出来是 0，列表会当成「量不到」而退回估计值。
  * 事件顺序必须写全（down → move… → up），且中间不留 await ——
  * 这一组的第一条用例专门复现「同步事件序列里闭包里的 state 还没更新」
  * 这个真实踩过的坑：原先 onUp 读闭包里的 draggingId 判断有没有在拖，
  * 若松手发生在 React 重渲染之前就会被判为「没在拖」，整个拖动被丢弃。
  */
+/* 命中几何现在由「容器顶部 + 每行 offsets」算出来 —— 窗口化之后屏外的行
+ * 没有 DOM，本来也只能这么算。所以桩打在容器上：列表顶部放在 y=100，
+ * 每行的高度走 ESTIMATED_ROW_H（jsdom 量不出高度，测到的 0 会被忽略，
+ * 列表退回估计值 44px）。 */
 function stubRows(container: HTMLElement) {
-  const items = Array.from(container.querySelectorAll<HTMLElement>('.item'))
-  items.forEach((el, i) => {
-    // 每行 40px，第 i 行占 [100+40i, 140+40i)
-    const top = 100 + i * 40
-    el.getBoundingClientRect = () =>
-      ({ top, bottom: top + 40, height: 40, left: 0, right: 200, width: 200, x: 0, y: top, toJSON: () => ({}) }) as DOMRect
-  })
-  return items
+  const list = container.querySelector<HTMLElement>('.list')!
+  list.getBoundingClientRect = () =>
+    ({
+      top: 100,
+      bottom: 100,
+      height: 0,
+      left: 0,
+      right: 200,
+      width: 200,
+      x: 0,
+      y: 100,
+      toJSON: () => ({}),
+    }) as DOMRect
+  return Array.from(container.querySelectorAll<HTMLElement>('.item'))
 }
 
 const threeNotes = () => [
@@ -624,3 +641,124 @@ describe('Sidebar 拖拽调宽', () => {
     expect(document.documentElement.style.getPropertyValue('--sidebar-w')).toBe('300px')
   })
 })
+
+
+/* ---------- 窗口化渲染 ----------
+ *
+ * 这一组守的是「几千条时只挂一屏」这件事本身：节点数、占位高度、
+ * 滚动后渲染的段落、以及键盘导航要用的 reveal。
+ *
+ * jsdom 里 scrollTop 设了不保留、也没有布局，所以要自己桩一个可读写的
+ * scrollTop 再手动派发 scroll 事件 —— 否则测出来永远是「没滚动」。
+ */
+function stubScroll(el: HTMLElement) {
+  let top = 0
+  Object.defineProperty(el, 'scrollTop', {
+    configurable: true,
+    get: () => top,
+    set: (v: number) => {
+      top = v
+    },
+  })
+  return () => top
+}
+
+const manyNotes = (n: number) =>
+  Array.from({ length: n }, (_, i) => summary(`n${i}`, { title: `第 ${i} 条` }))
+
+describe('Sidebar 窗口化渲染', () => {
+  it('几百条时只挂视口附近的行，节点数不随条数涨', () => {
+    const { container } = renderSidebar(fakeStore({ notes: manyNotes(500) }))
+    const rows = container.querySelectorAll('.item')
+    // 一屏 720px / 每行 44px ≈ 17 行，加上下 overscan 也就三十来行
+    expect(rows.length).toBeGreaterThan(5)
+    expect(rows.length).toBeLessThan(40)
+  })
+
+  it('屏外的行确实不在文档里（不是靠 CSS 藏起来）', () => {
+    const { container } = renderSidebar(fakeStore({ notes: manyNotes(300) }))
+    expect(container.querySelector('[data-id="n0"]')).not.toBeNull()
+    expect(container.querySelector('[data-id="n299"]')).toBeNull()
+  })
+
+  it('占位层高度等于全部行的总高，滚动条长度才是对的', () => {
+    const { container } = renderSidebar(fakeStore({ notes: manyNotes(100) }))
+    const body = container.querySelector<HTMLElement>('.list-body')!
+    // jsdom 量不出行高，全部按估计值算
+    expect(body.style.height).toBe(`${100 * ESTIMATED_ROW_H}px`)
+  })
+
+  it('滚动后渲染的是那一段，而不是永远从头开始', () => {
+    const { container } = renderSidebar(fakeStore({ notes: manyNotes(200) }))
+    const list = container.querySelector<HTMLElement>('.list')!
+    stubScroll(list)
+    list.scrollTop = ESTIMATED_ROW_H * 100
+    fireEvent.scroll(list)
+
+    expect(container.textContent).toContain('第 100 条')
+    expect(container.textContent).not.toContain('第 0 条')
+  })
+
+  /* 选中行被钉在窗口里。看着奇怪（明明滚到很远的地方了），
+   * 但它是「焦点不丢」的唯一办法：焦点所在的行一旦被卸载，
+   * 焦点就掉到 body 上，之后按方向键会从第一条重新开始。 */
+  it('选中行即使滚到屏外也留在 DOM 里', () => {
+    const store = fakeStore({
+      notes: manyNotes(300),
+      current: {
+        id: 'n200',
+        title: '第 200 条',
+        content: '',
+        color: null,
+        pinned: false,
+        remindAt: null,
+        remindState: 'none',
+        createdAt: 1,
+        updatedAt: 1,
+        deletedAt: null,
+      },
+    })
+    const { container } = renderSidebar(store)
+    expect(container.querySelector('[data-id="n200"]')).not.toBeNull()
+  })
+
+  it('reveal 把屏外的那一行滚进视野（键盘导航靠它定位）', () => {
+    const control: { current: SidebarControl | null } = { current: null }
+    const { container } = renderSidebar(fakeStore({ notes: manyNotes(300) }), noop, control)
+    const list = container.querySelector<HTMLElement>('.list')!
+    const readTop = stubScroll(list)
+
+    control.current!.reveal('n100', false)
+
+    // 目标是「刚好露出来」，不是「滚到最上面」，所以位置一定大于 0
+    expect(readTop()).toBeGreaterThan(0)
+
+    // 真的滚过去之后，那一段就该渲染出来了
+    fireEvent.scroll(list)
+    expect(container.textContent).toContain('第 100 条')
+  })
+
+  it('reveal(…, true) 会把焦点放到那一行上', () => {
+    const control: { current: SidebarControl | null } = { current: null }
+    const { container } = renderSidebar(fakeStore({ notes: manyNotes(300) }), noop, control)
+    stubScroll(container.querySelector<HTMLElement>('.list')!)
+
+    // 聚焦是「下一次渲染之后」发生的，必须包在 act 里等它落定
+    act(() => control.current!.reveal('n5', true))
+
+    expect(document.activeElement?.getAttribute('data-id')).toBe('n5')
+  })
+
+  it('reveal 一个不存在的 id 不会炸（刚被删掉的那条）', () => {
+    const control: { current: SidebarControl | null } = { current: null }
+    renderSidebar(fakeStore({ notes: manyNotes(5) }), noop, control)
+    expect(() => control.current!.reveal('不存在', true)).not.toThrow()
+  })
+
+  it('列表为空时不渲染占位层，空状态照旧', () => {
+    const { container } = renderSidebar(fakeStore({ notes: [] }))
+    expect(container.querySelector('.list-body')).toBeNull()
+    expect(container.querySelector('.list-empty')).not.toBeNull()
+  })
+})
+

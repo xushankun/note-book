@@ -134,7 +134,7 @@ async function main() {
   if (!ids) throw new Error('建便笺失败')
 
   const menuOk = await main.eval(`(() => {
-    const rows = [...document.querySelectorAll('.list > button')];
+    const rows = [...document.querySelectorAll('.list .item')];
     const row = rows.find(r => (r.textContent || '').includes('ZZ待办甲')) || rows[0];
     if (!row) return 'no row';
     const b = row.getBoundingClientRect();
@@ -183,7 +183,7 @@ async function main() {
 
   console.log('\n--- 3. 主窗切走 → 可写，并能勾 ---')
   await main.eval(`(() => {
-    const rows = [...document.querySelectorAll('.list > button')];
+    const rows = [...document.querySelectorAll('.list .item')];
     const other = rows.find(r => !(r.textContent || '').includes('ZZ待办甲'));
     if (other) other.click();
   })()`)
@@ -257,7 +257,7 @@ async function main() {
   // 所以「藏起来了」只能由后端发事件 —— 这里验的就是那条链路真的通了。
   await main.eval(`(async () => {
     // 先把主窗切回这条便笺，制造「主窗正在编辑」的局面
-    const rows = [...document.querySelectorAll('.list > button')];
+    const rows = [...document.querySelectorAll('.list .item')];
     const hit = rows.find(r => (r.textContent || '').includes('ZZ待办甲'));
     if (hit) hit.click();
   })()`)
