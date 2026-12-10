@@ -584,7 +584,8 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 | boot → ready | **101 ms** | 依赖与 CSS 加载完 → 界面可用（窗口随即显示） |
 | 切换便笺 | 6 次，**均值 22 ms，最大 27 ms** | 点列表到正文就位、遮罩撤掉 |
 
-复现：`npm run e2e:dev`，看输出末尾的「性能基线」块。
+复现：`npm run e2e:dev`，看输出末尾的「性能基线」块。规模那一组用
+`node .shots/e2e.mjs --scale` 或 `npm run regress -- --scale`。
 
 > v0.1.9 时这两项是 207 ms / 24 ms。启动变快主要来自 v0.3.6：贴纸恢复挪到后台线程，
 > 不再在启动路径上串行建 WebView2（见发布说明「启动时串行建 8 个贴纸窗会拖慢首屏」）。
@@ -612,6 +613,11 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
   量完第一屏就基本精确。写死 44px 时 5000 条会少报五万像素 —— 表现是拖到
   最底落不到底、最后一行被裁掉一截。
 
+`--scale` 除了打印数字，还断言 4 条**结构性不变量**（不是耗时）：顶部只挂一屏的行、
+占位高度 ≈ 条数 × 均行高（容差 1%）、滚动条能滚到真正的底部、最后一行完整可见。
+它们与机器快慢无关，所以敢放进回归：`npm run regress -- --scale` 会把断言总数从 68 变成 72。
+护栏做过负向验证 —— 临时把窗口化关掉，第一条立刻红（5010 行 → 71/72，退出码 1）。
+
 > 「搜索到出结果」这一项本次没有改动。`--scale` 打出来的 5014ms 是探针
 > 自己卡在 5 秒采样上限（它要等连续 3 帧行数不变）：同一份代码用逐帧序列
 > 测，输入后 221ms 就落定，后端 `list_notes` 带查询只要 4ms。这个读数与
@@ -638,6 +644,76 @@ git push origin main --tags
 流水线会先校验 tag 与 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 三处版本号完全一致，不一致直接失败，不会产出半成品 Release。
 
 日常提交、合并到 main **不触发任何 CI** —— 见 [.github/workflows/release.yml](.github/workflows/release.yml)。详细流程与发布说明写法在 [docs/RELEASING.md](docs/RELEASING.md)。
+
+## 安全
+
+这一节写清楚：哪些面是关着的、哪些是有意留开的、留开的那部分靠什么兜住。
+只写有代码依据的；没做的加固会明说是缺口。
+
+### 威胁面只有一条：WebView 里的脚本
+
+便笺不联网（唯一出站是用户主动点「检查更新」），没有服务端，也没有账号。
+所以真正要防的不是远处的攻击者，而是**把不受信任的内容当成代码执行**。三道闸：
+
+1. **CSP**（`src-tauri/tauri.conf.json` 的 `csp`）：
+
+   ```
+   default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
+   img-src 'self' data: blob:; font-src 'self' data: blob:;
+   connect-src 'self' ipc: http://ipc.localhost;
+   object-src 'none'; base-uri 'self'; form-action 'none'
+   ```
+
+   `script-src` 只有 `'self'` —— 内联脚本、`eval`、远程脚本全被拦。这条能成立的前提，
+   是把首帧主题那段内联脚本搬成了外部模块 `src/boot-theme.ts`（`8a8499d`）。
+   护栏测试 `src/lib/csp.test.ts` 钉住三件事：入口页不许有内联脚本、首帧主题必须走外部模块、
+   `csp` 不能为空且不许放行 `unsafe-inline`。
+
+   `style-src` 保留 `'unsafe-inline'` 是有意的：组件大量用 `style` 属性，而样式面执行不了代码；
+   真正的执行面（script）是关的。`connect-src` 只放 `ipc:` 与 Tauri 的 `http://ipc.localhost`，
+   所以即使有人往页面里塞了 `fetch('https://…')`，浏览器层面直接拒绝。
+   `devCsp` 单独放行 HMR 的 `ws://localhost:1420/1421` 与脚本 `'unsafe-inline'`，
+   它只在 `npm run dev` 生效，不进正式包。
+
+2. **没有远程内容入口**。标题、正文、待办、搜索高亮全部按文本渲染（React 转义），
+   正文是 `textarea`，里面就算写了 `<script>` 也只是字。
+   唯一能加载外部字节的路径是「检查更新」：`core/update.rs` 里只有那一处 `ureq` 出站
+   （`api.github.com` + 安装包下载），并沿用系统代理设置。
+   没有 `fs` / `shell` / `http` 这三个插件，前端碰不到任意文件与任意 URL。
+
+3. **能力清单是最小的**。`capabilities/default.json`（主窗）只给 `core:default`
+   加一串具体的窗口操作（hide/show/focus/set-size/start-dragging 等）、`notification:default`、
+   `dialog:allow-open` 与 `allow-save` 两条；`capabilities/sticker.json`（贴纸窗）连 dialog
+   和通知都没有，只有窗口操作。换句话说：前端能做的事，只有我们自己写在 `commands.rs` 里的那些。
+
+### 更新链路是唯一对外的信任边界
+
+- 安装包用 minisign 公钥（`plugins.updater.pubkey`）验签，验不过就删包不装
+  （`update.rs` 的 `verify_signature`，有「拒绝被篡改的包」的用例）。
+  这是唯一不依赖「传输通道可信」的一层 —— 用户可能挂着代理、也可能被人换了 hosts。
+- **exe 本身没有 Authenticode 签名**，所以首次运行有 SmartScreen 提示，更新时可能被
+  360/火绒判成「安装包替换程序自身」而拦截。被拦时应用不退出，停在「安装没能开始」并允许重试；
+  代码层面消不掉这个判定，根治只有买证书。
+- 本地验安装版时要关掉 `createUpdaterArtifacts`（没有签名私钥构建会失败），
+  所以那种包只适合自测，不能当发布资产。
+
+### `--no-sandbox`：已知的、有意保留的让步
+
+WebView2 的渲染进程沙箱在本机起不来：去掉这个参数后渲染进程根本不创建，
+窗口标题退化成 `com.shankun.notesbook-siw`、前端 JS 一行不跑（多次实测复现）。
+于是 `additionalBrowserArgs` 里带了 `--no-sandbox` —— **渲染进程没有沙箱隔离**，
+在安全软件眼里也多一条可疑特征。
+
+它的风险被上面三道闸压着：页面只加载打包进 exe 的本地资源、脚本面只有 `'self'`、
+没有网络出口、没有 fs/shell 能力。但这不等于安全：哪天引入远程内容或第三方脚本，
+这一条会立刻从「让步」变成「真问题」。
+
+### 还没做的加固（缺口，不掩饰）
+
+- **没有显式禁用外部导航**。没有挂 `on_navigation` 钩子，也就是「跳到别的 origin」
+  目前靠 CSP 和「页面里没有可点的东西」兜，而不是靠代码禁止。要加固就在建窗时拦 `navigation`。
+- **正文里的链接不可点**（不是出于安全考虑，是没做）。所以暂时也没有「点了就去开浏览器」
+  这条需要审核的路径 —— 一旦加上，必须只允许 `http/https` 并交给系统默认浏览器。
 
 ## 已知限制
 
@@ -668,7 +744,7 @@ git push origin main --tags
 - **`--no-sandbox` 是硬依赖**。本机 WebView2 沙箱环境异常，去掉后渲染进程
   根本不创建（窗口标题退化成 `com.shankun.notesbook-siw`，前端 JS 一行不跑）。
   多次实测均复现，见 `.workbuddy/memory/2026-12-08.md` 与 `2026-12-09.md`。
-  副作用是渲染进程没有沙箱隔离，且多一条被安全软件盯上的特征。
+  副作用（渲染进程没有沙箱隔离）与兜底手段见上面的 [安全](#安全) 一节。
 - **只支持 Windows**。`platform.rs` 是 Win32 实现，跨平台需要重写。
 - **贴纸窗最多 8 个**。每个贴纸窗是一个独立 WebView2 进程（约 50–80 MB），上限存在的
   意义是让「贴太多」变成一句明确提示，而不是慢慢吃掉内存。
