@@ -115,8 +115,10 @@ export function Sidebar({
   /* heightsRef 是 ref，改了不触发渲染，而 offsets 必须跟着重算 ——
    * 用这个计数推一把。解构留空位是刻意的：它本身没人读。 */
   const [, setHeightVersion] = useState(0)
-  /* 聚焦请求同理：pendingFocus 改了不会渲染，靠计数把「该聚焦了」传下去。 */
-  const pendingFocus = useRef<string | null>(null)
+  /* 聚焦请求同理：pendingFocus 改了不会渲染，靠计数把「该聚焦了」传下去。
+   * 带 tries 是因为它可能永远找不到目标：reveal 之后那一行又被搜索/筛选排除，
+   * 请求就会挂在那里，等用户下一次随手滚动时把焦点突然抢走。 */
+  const pendingFocus = useRef<{ id: string; tries: number } | null>(null)
   const [focusTick, setFocusTick] = useState(0)
 
   const heights = filtered.map((n) => heightsRef.current.get(n.id) ?? avgH.current)
@@ -470,7 +472,7 @@ export function Sidebar({
       const bottom = offsets[idx + 1]!
       if (top < el.scrollTop) el.scrollTop = top
       else if (bottom > el.scrollTop + view) el.scrollTop = bottom - view
-      pendingFocus.current = focus ? id : null
+      pendingFocus.current = focus ? { id, tries: 3 } : null
       if (focus) setFocusTick((v) => v + 1)
     }
   })
@@ -489,16 +491,19 @@ export function Sidebar({
    * 渲染完才存在。找不到就先留着，滚动触发的下一次渲染会再进这里 ——
    * 比在外面轮询说明「等到出现为止」可靠。 */
   useLayoutEffect(() => {
-    const id = pendingFocus.current
-    if (!id) return
+    const req = pendingFocus.current
+    if (!req) return
     const el = listRef.current
     if (!el) return
     for (const node of Array.from(el.querySelectorAll<HTMLElement>('.item'))) {
-      if (node.dataset.id !== id) continue
+      if (node.dataset.id !== req.id) continue
       pendingFocus.current = null
       node.focus({ preventScroll: true })
       return
     }
+    // 三次渲染还没找到就放弃：目标行可能已经被筛掉，或者根本滚不到。
+    // 留着它会变成「过一会儿焦点自己跳走」，比不聚焦更让人困惑。
+    if (--req.tries <= 0) pendingFocus.current = null
   }, [focusTick, win.start, win.end])
 
   /* 选中项可能在窗口之外：提醒弹窗、全局快捷键、撤销删除都会「在列表外」
