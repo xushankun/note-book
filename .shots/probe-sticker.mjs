@@ -27,8 +27,9 @@
 import { spawn } from 'node:child_process'
 import { resetTestDataDir, childEnv, ROOT, prepareTestApp, killTestApp } from './lib/testenv.mjs'
 import { pickMainTarget, pickStickerTarget, countStickerTargets } from './lib/cdp-targets.mjs'
+import { resolveExe } from './lib/exe.mjs'
 
-const EXE = ROOT + '/src-tauri/target/debug/notes-book.exe'
+const EXE = resolveExe()
 const PORT = 9222
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 

@@ -37,11 +37,12 @@ import net from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resetTestDataDir, childEnv, ROOT, prepareTestApp, killTestApp } from '../.shots/lib/testenv.mjs'
+import { resolveExe } from '../.shots/lib/exe.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const E2E = path.join(ROOT, '.shots', 'e2e.mjs')
 const E2E_CONF = path.join(ROOT, '.shots', 'tauri.e2e.conf.json')
-const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
+const EXE = resolveExe()
 const CDP_PORT = 9222
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -238,7 +239,12 @@ async function main() {
 
   try {
     // 2. 按需构建
-    const decision = noBuild ? { need: false, why: '--no-build' } : needsBuild()
+    // 指定了 --exe / NOTESBOOK_E2E_EXE 就不再构建：那个产物不是本脚本能编出来的
+    // （比如 release 版，或安装目录里的程序）。只负责驱动与断言。
+    const given = process.argv.includes('--exe') || Boolean(process.env.NOTESBOOK_E2E_EXE)
+    const decision = noBuild || given
+      ? { need: false, why: given ? '指定了被测程序' : '--no-build' }
+      : needsBuild()
     const shouldBuild = forceBuild || decision.need
 
     if (shouldBuild) {

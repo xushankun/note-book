@@ -22,9 +22,10 @@ import net from 'node:net'
 import { fileURLToPath } from 'node:url'
 import { resetTestDataDir, childEnv, ROOT, prepareTestApp, killTestApp } from './lib/testenv.mjs'
 import { pickMainTarget } from './lib/cdp-targets.mjs'
+import { resolveExe } from './lib/exe.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
+const EXE = resolveExe()
 const OUT = path.join(__dirname, 'e2e')
 const PORT = 9222
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))

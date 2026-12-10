@@ -15,10 +15,11 @@ import http from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { resetTestDataDir, childEnv, prepareTestApp, killTestApp } from './lib/testenv.mjs'
 import { pickMainTarget } from './lib/cdp-targets.mjs'
+import { resolveExe } from './lib/exe.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
-const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
+const EXE = resolveExe()
 const OUT = path.join(ROOT, '.shots', 'e2e')
 // 导出测试的落盘位置。放在测试临时目录里，跟着 .shots/.tmp 一起被忽略，
 // 不污染工作区，也不会和用户的真实导出文件混在一起。
