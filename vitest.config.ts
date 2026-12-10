@@ -65,6 +65,10 @@ export default defineConfig({
          * 判错的表现是「浅色用户贴出来是深色块」——只发生在另一个 document 上，
          * 主窗的测试永远看不出来，所以按 lib 层口径卡满。 */
         'src/lib/appearance.ts',
+        /* 变高列表的几何：前缀和 / 可视窗口 / 插入点反查。
+         * 纯函数，拖动命中与虚拟滚动共用一份，算错会让落点越拖越偏，
+         * 所以按 lib 层口径卡满。 */
+        'src/lib/listWindow.ts',
         'src/hooks/**/*.ts',
         'src/components/**/*.tsx',
         'src/App.tsx',
@@ -95,6 +99,7 @@ export default defineConfig({
         'src/lib/api.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/stickerLabel.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
         'src/lib/appearance.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
+        'src/lib/listWindow.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
       },
     },
   },
