@@ -40,7 +40,7 @@ Tauri v2 + React 19 + SQLite，全部数据留在本机 —— 不联网、不�
 | **拖放导入** | 把 `.txt` / `.md` 拖进窗口即导入，一个文件一条便笺；自动识别 UTF-8 / GBK / UTF-16（带 BOM） |
 | **置顶** | 右键置顶，排序时永远在最前；右键还可复制正文、删除 |
 | **手动排序** | 按住列表项上下拖动调整顺序，顺序持久化（筛选中拖动只调整可见项） |
-| **定时提醒** | 单次提醒，系统通知 + 错过补偿（休眠唤醒后补发） |
+| **定时提醒** | 单次提醒，系统通知 + 错过补偿（休眠唤醒后补发）；到点时托盘图标闪烁约 5 秒 —— 通知被安全软件拦掉时还有第二个可见信号 |
 | **历史版本** | 每次覆盖前留旧版，最近 5 版可回滚 |
 | **回收站** | 删除进回收站，可恢复；30 天自动彻底删除，也可手动清理 |
 | **颜色标签** | 6 色单选 + 「未分类」筛选 |
@@ -257,13 +257,13 @@ npm run regress -- --no-multi # 跳过两层探针（少等一分钟）
 
 ```
 ════════════════════════════════════════
- 回归结果  通过   5/5 层   192s
+ 回归结果  通过   5/5 层   207s
 ════════════════════════════════════════
- ✓ 单元     830 条通过      覆盖 96.95%    21.4s
- ✓ e2e    68/68 通过                  90.0s
- ✓ 多窗口    30/30 通过                  39.1s
- ✓ 视觉     52/52 通过                  19.8s
- ✓ Rust   191 条通过                   22.1s
+ ✓ 单元     831 条通过      覆盖 96.95%    22.3s
+ ✓ e2e    68/68 通过                  95.0s
+ ✓ 多窗口    30/30 通过                  38.9s
+ ✓ 视觉     52/52 通过                  19.5s
+ ✓ Rust   195 条通过                   31.6s
 ════════════════════════════════════════
 ```
 
@@ -303,7 +303,7 @@ npm run e2e:dev              # 端到端（自动按需构建，35~90s）
 node .shots/probe-sticker.mjs # 多窗口验收（30 条），需先有 debug exe
 node .shots/verify-v032.mjs   # 视觉与交互核对（52 条），同上
 node .shots/e2e.mjs --exe <path>  # 换成任意带调试端口的产物（release 版也行）
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（191 条）
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（195 条）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（6 项）
 ```
@@ -323,14 +323,14 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 前端测试
 
-830 条，分三类（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写）：
+831 条，分三类（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写）：
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
 | `src/lib/text.test.ts` | 92 | 标题提取、待办解析与时间格式化、搜索高亮、导出文件名、**待办增删改（Ctrl+Enter 插入 / 行尾续写 / 空待办删除 / 行首自动补全）的四类边界** |
 | `src/App.test.tsx` | 77 | 快捷键分发、**Ctrl+Z 在正文框里不抢编辑器撤销**、**Ctrl+N 传 allowEmpty=true**、删除→撤销、搜索后编辑区跟随、托盘事件、关窗前落盘、右键改色、抽屉回滚后刷新、**切走时丢弃空白草稿（开关关闭则不丢）** |
 | `src/components/SettingsDrawer.test.tsx` | 64 | 恢复必二次确认且提示自动备份、自启失败如实回填、备份校验失败额外警告、**「关于与更新」只有一个标题且版本号不重复**、字体导入与删除、下拉分组 |
-| `src/lib/api.test.ts` | 62 | 57 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
+| `src/lib/api.test.ts` | 63 | 57 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
 | `src/components/Sidebar.test.tsx` | 43 | 三种空状态文案、搜索高亮、颜色筛选、统计与徽标、拖拽调宽的 200/420 夹紧、**拖动排序（合成分组的落点夹紧、阈值、失败回读）** |
 | `src/components/Overlays.test.tsx` | 40 | **Confirm 的 Esc/遮罩/Enter**、Drawer、右键菜单贴边与外部关闭、提醒浮层、Toast、撤销条、**Row 的 row-main 结构** |
 | `src/lib/remindQuick.test.ts` | 39 | 快捷时间（今晚 20 点 / 明早 9 点 / 下周同一时间）跨天、月末、年末、闰年 |
@@ -371,7 +371,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 |---|---|
 | 语句 / 行 | 96.95% |
 | 分支 | 92.06% |
-| 函数 | 91.62% |
+| 函数 | 91.64% |
 | `src/lib/*`（12 个文件） | **语句 / 行 / 函数 100%，分支 98.49%**（硬门槛） |
 | `lib` 分支最低的两个 | `text.ts` 97.14%、`fontLoader.ts` 95.34%（门槛 95%，都踩线达标） |
 | 行 100% 的组件 | `CaptureOverlay` / `HistoryDrawer` / `TitleBar` / `TodoDrawer` / `StickerBody` / `Sidebar` / `Overlays` / `TrashDrawer` |
@@ -413,13 +413,13 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### Rust 测试
 
-191 条，分两层（`cargo test --lib -- --list` 汇总）。
+195 条，分两层（`cargo test --lib -- --list` 汇总）。
 
 > **有两条的「通过」可能是空跑，别被 187 这个数字骗了。**
 > `core/update.rs` 的 `check_live_release` 与 `download_live_installer` 要真连 GitHub，
 > 没设 `NOTESBOOK_NET_TEST=1` 时直接 `eprintln! + return` —— 它们**不会失败，也不会
-> 标 ignored**，所以汇总里永远显示 `191 passed, 0 ignored`。
-> 也就是说默认环境下真正验证过的只有 189 条。
+> 标 ignored**，所以汇总里永远显示 `195 passed, 0 ignored`。
+> 也就是说默认环境下真正验证过的只有 193 条。
 > 要真验：`NOTESBOOK_NET_TEST=1 cargo test --lib`（网络不可达时会打印「跳过：网络不可用」）。
 
 | 位置 | 条数 | 覆盖什么 |
@@ -434,6 +434,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `core/autobackup.rs` | 7 | 到期判定（无备份必须备份、24 小时内不重复）、**按文件名保留最近 7 份**、`latest()` 取 mtime 最新、目录缺失不报错、文件名定长可排序 |
 | `commands.rs` 内联 `txt_tests` | 6 | `render_txt` 的三个易错判断：**标题是否重复**、**换行归一（CRLF 输入不能变成 `\r\r\n`）**、**BOM 必带**；外加空标题、尾随空白折叠、中文 + emoji 往返 |
 | `core/hotkey.rs` | 4 | 快捷键别名归一（control/option/win）、空串=关闭、拒绝纯修饰键、只认按下不认松开 |
+| `tray.rs` | 4 | 提醒闪烁的图标生成：尺寸与像素格式、中心实心红、外圈白色描边、四角透明（否则托盘上是个方块） |
 | `sticker_window.rs` | 4 | 贴纸默认落点：跟随主窗所在显示器（含副屏原点偏移）、错开堆叠不越界、屏幕比贴纸还窄时不产生负偏移 |
 
 `commands_test.rs` 放在 `src/` 下而不是 `tests/` 目录，因为 `core` / `error` 是私有模块，外部集成测试访问不到。
@@ -517,10 +518,10 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 
 | 层面 | 结果 | 是否在 CI |
 |---|---|---|
-| 前端单元测试 | 830 / 830 | ✅ |
+| 前端单元测试 | 831 / 831 | ✅ |
 | lib 层覆盖率 | 语句/行/函数 100%，分支 98.49%（门槛 ≥95%） | ✅ 硬门槛 |
 | 全 src 覆盖率 | 96.95% | ✅ 仅统计 |
-| Rust 测试 | 191 / 191（含 2 条联网空跑） | ✅ |
+| Rust 测试 | 195 / 195（含 2 条联网空跑） | ✅ |
 | 端到端（debug 版） | 68 / 68 | ✅ |
 | 多窗口验收 | 30 / 30 | ✅ |
 | 视觉与交互核对 | 52 / 52 | ✅ |
@@ -601,7 +602,6 @@ git push origin main --tags
 - **导出全部只有 Markdown**。设置 → 数据 → 「导出全部便笺」输出一个文件夹，
   每条一个 `.md`（文件名带 `{更新时间}` 前缀防重名），没有「全部导出为 .txt」的选项。
   整库备份走 `.nbbackup`（zip 封装），可用。
-- **托盘图标不闪烁**。PRD FR-09.4 要求提醒时闪烁 5 秒，未实现。
 - **退出时若落盘失败，会被拦住**。托盘「退出应用」先让前端 `flush()` 再退；
   flush 抛错（磁盘满、文件被锁）就不退出，窗口回到前台并提示「内容还没写进磁盘」。
   后端另有 3 秒兜底，前端卡死时仍会退出。更新流程的取舍不同：安装器已开始覆盖 exe，

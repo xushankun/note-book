@@ -62,6 +62,7 @@ const cases: Case[] = [
   { name: 'dueReminders', args: [1700000000000], cmd: 'due_reminders', params: { now: 1700000000000 } },
   { name: 'markReminderFired', args: ['n1'], cmd: 'mark_reminder_fired', params: { id: 'n1' } },
   { name: 'markReminderMissed', args: ['n1'], cmd: 'mark_reminder_missed', params: { id: 'n1' } },
+  { name: 'blinkTray', args: [], cmd: 'blink_tray', params: null },
 
   // ---------- 历史 ----------
   { name: 'listVersions', args: ['n1'], cmd: 'list_versions', params: { id: 'n1' } },

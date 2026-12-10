@@ -270,6 +270,7 @@ pub fn run() {
             commands::due_reminders,
             commands::mark_reminder_fired,
             commands::mark_reminder_missed,
+            commands::blink_tray,
             commands::list_versions,
             commands::restore_version,
             commands::list_trash,

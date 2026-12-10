@@ -21,6 +21,7 @@ import type { Note } from '../types'
 const dueReminders = vi.fn()
 const markReminderFired = vi.fn()
 const markReminderMissed = vi.fn()
+const blinkTray = vi.fn()
 const getNote = vi.fn()
 
 vi.mock('../lib/api', () => ({
@@ -28,6 +29,7 @@ vi.mock('../lib/api', () => ({
     dueReminders: (...a: unknown[]) => dueReminders(...a),
     markReminderFired: (...a: unknown[]) => markReminderFired(...a),
     markReminderMissed: (...a: unknown[]) => markReminderMissed(...a),
+    blinkTray: () => blinkTray(),
     getNote: (...a: unknown[]) => getNote(...a),
   },
 }))
@@ -89,6 +91,7 @@ beforeEach(() => {
   vi.useFakeTimers()
   dueReminders.mockReset().mockResolvedValue([])
   markReminderFired.mockReset().mockResolvedValue(undefined)
+  blinkTray.mockReset().mockResolvedValue(undefined)
   markReminderMissed.mockReset().mockResolvedValue(undefined)
   getNote.mockReset().mockResolvedValue(null)
   isPermissionGranted.mockReset().mockResolvedValue(false)
@@ -125,12 +128,16 @@ describe('useReminders', () => {
 
     expect(markReminderFired).toHaveBeenCalledWith('n1')
     expect(markReminderMissed).not.toHaveBeenCalled()
+    // 通知可能被静默拦截，托盘闪烁是第二条可见信号 —— 这条路径必须有人触发
+    expect(blinkTray).toHaveBeenCalled()
   })
 
   it('超时超过 30 分钟的提醒只标错过，不弹窗打扰', async () => {
     const { store, toasts } = fakeStore()
     const n = note({ remindAt: Date.now() - LATE_OK_MS - 60_000 })
     dueReminders.mockResolvedValue([n])
+    // 错过的不闪：用户没被提醒过，红色闪一下只会让他以为「刚才怎么了」
+    blinkTray.mockClear()
 
     renderHook(() => useReminders(store, () => {}))
     await tick(3100)
@@ -141,6 +148,7 @@ describe('useReminders', () => {
     // 仍然要给一个 toast 告知，但文案是「已错过」而不是弹提醒
     expect(toasts.some((t) => String(t[0]).includes('错过'))).toBe(true)
     expect(sendNotification).not.toHaveBeenCalled()
+    expect(blinkTray).not.toHaveBeenCalled()
   })
 
   it('系统通知无权限时降级成应用内 toast，不能静默', async () => {

@@ -68,6 +68,9 @@ export function useReminders(store: Store, onOpenNote: (id: string) => void) {
               actions.toast(`提醒：${note.title || '未命名'}`, `${body}　点此打开`)
             }
             await api.markReminderFired(note.id)
+            // 系统通知可能被静默拦截（未签名应用常见），托盘闪烁是第二条可见信号。
+            // 失败不影响提醒本身：图标闪不了，通知与列表状态仍然是对的。
+            void api.blinkTray().catch(() => {})
           }
           actions.setUndo({ id: note.id, title: note.title || '未命名' })
         }

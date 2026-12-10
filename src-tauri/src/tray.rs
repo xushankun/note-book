@@ -2,6 +2,10 @@
 //!
 //! 关窗不退出是本产品的基本体验：便笺要随时待命，但不能占任务栏。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
@@ -113,6 +117,124 @@ pub fn toggle_main_window(app: &AppHandle) {
 
     let _ = w.show();
     let _ = w.set_focus();
+}
+
+/// 提醒闪烁是否正在进行。
+///
+/// 同一时刻只允许一次：两个提醒接连到点时，后一个不该把前一个的闪烁截断，
+/// 否则看起来像「闪了一下就没了」。
+static BLINKING: AtomicBool = AtomicBool::new(false);
+
+/// 提醒用的高亮图标：红底白圈、透明背景，32×32。
+///
+/// 为什么现画而不是再放一张 png：只有一个用途、只有一个尺寸，加一张图就要
+/// 多维护一份图标生成脚本和打包清单。算法十行，还能被单测钉住。
+fn alert_icon(size: u32) -> Vec<u8> {
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let c = (size as f32 - 1.0) / 2.0;
+    let outer = size as f32 / 2.0;
+    let ring_inner = outer - size as f32 * 0.12;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - c;
+            let dy = y as f32 - c;
+            let d = (dx * dx + dy * dy).sqrt();
+            let i = ((y * size + x) * 4) as usize;
+            if d <= ring_inner {
+                rgba[i] = 220;
+                rgba[i + 1] = 38;
+                rgba[i + 2] = 38;
+                rgba[i + 3] = 255;
+            } else if d <= outer {
+                rgba[i] = 255;
+                rgba[i + 1] = 255;
+                rgba[i + 2] = 255;
+                rgba[i + 3] = 255;
+            }
+        }
+    }
+    rgba
+}
+
+/// 让托盘图标闪几下（约 5 秒）后恢复原图标。
+///
+/// 放后台线程：命令本身必须立刻返回，否则前端那次 IPC 会被 sleep 住 5 秒。
+/// 每帧都用 `tray_by_id` 重新取图标，而不是把 TrayIcon 移进闭包 ——
+/// 它不保证 Send，而 AppHandle 是。
+pub fn blink(app: &AppHandle) {
+    if BLINKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // 必须复制成自有字节：default_window_icon() 返回的是借用数据，
+    // 直接 clon 进线程会因为生命周期逃逸编译不过（E0521）。
+    let Some(base) = app
+        .default_window_icon()
+        .map(|i| (i.rgba().to_vec(), i.width(), i.height()))
+    else {
+        BLINKING.store(false, Ordering::SeqCst);
+        return;
+    };
+    // move：把字节所有 move 进闭包，否则闭包借的是局部变量，进不了线程（E0373）
+    let restore = move || Image::new_owned(base.0.clone(), base.1, base.2);
+
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        const PERIOD: Duration = Duration::from_millis(400);
+        const FRAMES: usize = 6; // 亮 6 次 × 400ms，总时长约 4.8 秒
+        for _ in 0..FRAMES {
+            if let Some(t) = handle.tray_by_id("main-tray") {
+                let _ = t.set_icon(Some(Image::new_owned(alert_icon(32), 32, 32)));
+            }
+            std::thread::sleep(PERIOD);
+            if let Some(t) = handle.tray_by_id("main-tray") {
+                let _ = t.set_icon(Some(restore()));
+            }
+            std::thread::sleep(PERIOD);
+        }
+        // 兜底恢复：中间某次 set_icon 失败也不该把图标留在红色上
+        if let Some(t) = handle.tray_by_id("main-tray") {
+            let _ = t.set_icon(Some(restore()));
+        }
+        BLINKING.store(false, Ordering::SeqCst);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 4 字节/像素，尺寸必须与托盘图标一致（32×32）。
+    #[test]
+    fn alert_icon_has_expected_shape() {
+        let rgba = alert_icon(32);
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+    }
+
+    /// 中心是实心红：这就是"看得见"的部分，透明或浅色会让闪烁不明显。
+    #[test]
+    fn alert_icon_center_is_opaque_red() {
+        let rgba = alert_icon(32);
+        let i = ((16 * 32 + 16) * 4) as usize;
+        assert_eq!(&rgba[i..i + 4], &[220, 38, 38, 255]);
+    }
+
+    /// 外圈是白色描边：深色任务栏上红点才不至于糊成一团。
+    #[test]
+    fn alert_icon_has_white_ring() {
+        let rgba = alert_icon(32);
+        let i = ((1 * 32 + 16) * 4) as usize; // 上边缘内侧
+        assert_eq!(&rgba[i..i + 4], &[255, 255, 255, 255]);
+    }
+
+    /// 四角必须透明，否则托盘上会出现一个方块。
+    #[test]
+    fn alert_icon_corners_are_transparent() {
+        let rgba = alert_icon(32);
+        for (x, y) in [(0u32, 0u32), (31, 0), (0, 31), (31, 31)] {
+            let i = ((y * 32 + x) * 4) as usize;
+            assert_eq!(rgba[i + 3], 0, "角 ({x},{y}) 必须透明");
+        }
+    }
 }
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {

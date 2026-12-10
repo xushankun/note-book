@@ -177,6 +177,17 @@ pub fn mark_reminder_missed(state: State<'_, AppState>, id: String) -> Result<()
     with_db(&state, |db| db.mark_reminder(&id, RemindState::Missed))
 }
 
+/// 提醒到点时让托盘图标闪几下（约 5 秒）。
+///
+/// 为什么由前端触发而不是后端自己定时：提醒的「到点」判定在前端
+/// （useReminders 每 20 秒轮询 due_reminders），后端不知道用户这一刻
+/// 是否真的收到了提醒。命令只负责闪，去重与通知都在前端那侧。
+#[tauri::command]
+pub fn blink_tray(app: AppHandle) -> Result<(), String> {
+    crate::tray::blink(&app);
+    Ok(())
+}
+
 // ---------- 历史版本 ----------
 
 #[tauri::command]

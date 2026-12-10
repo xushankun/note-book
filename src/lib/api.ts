@@ -86,6 +86,9 @@ export const api = {
 
   markReminderMissed: (id: string) => invoke<void>('mark_reminder_missed', { id }),
 
+  /** 提醒到点：让托盘图标闪几下（约 5 秒）。只负责闪，去重与通知在前端。 */
+  blinkTray: () => invoke<void>('blink_tray'),
+
   // 历史
   listVersions: (id: string) => invoke<VersionItem[]>('list_versions', { id }),
 
