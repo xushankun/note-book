@@ -23,7 +23,12 @@ export interface StickerState {
   onClose: () => void
 }
 
-export function useStickerWindow(label: string, noteId: string | null): StickerState {
+export function useStickerWindow(
+  label: string,
+  noteId: string | null,
+  /** 外观是否已就位。窗口要等它和正文都好了才显示。 */
+  readyGate = true,
+): StickerState {
   const [note, setNote] = useState<Note | null>(null)
   const [canWrite, setCanWrite] = useState(false)
   const [pinned, setPinned] = useState(true)
@@ -58,12 +63,22 @@ export function useStickerWindow(label: string, noteId: string | null): StickerS
   useEffect(() => {
     alive.current = true
     void reload()
-    // 首次渲染完再显示窗口（建窗时 visible:false，防白屏）
-    if (noteId) void api.stickerReady(noteId)
     return () => {
       alive.current = false
     }
   }, [reload, noteId])
+
+  /* 首次渲染完再显示窗口（建窗时 visible:false，防白屏）。
+   *
+   * 触发条件有三个，缺一个都会露出一次不该看见的中间态：
+   *   1. 正文已到手    —— 否则先显示一个空的贴纸，内容再跳进来
+   *   2. 外观已到手    —— 否则先按系统偏好画一帧，再刷成设置里的主题
+   *   3. readyGate     —— 由入口决定（见 sticker.tsx）
+   * 后端另有 2.5 秒强制显示兜底，所以这里等太久也不会让窗口消失。 */
+  useEffect(() => {
+    if (!noteId || !readyGate || !note) return
+    void api.stickerReady(noteId)
+  }, [noteId, readyGate, note])
 
   useEffect(() => {
     const uns: Array<() => void> = []

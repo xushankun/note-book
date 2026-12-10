@@ -987,11 +987,22 @@ impl Db {
     /// 变成一句明确的提示，而不是让应用慢慢吃掉用户的物理内存。
     pub const MAX_STICKERS: i64 = 8;
 
-    /// 当前贴纸数量（给上限判断用）。
+    /// 桌面**上**实际贴着几张（给上限判断用）。
+    ///
+    /// 必须排除「便笺已在回收站」的记录：软删时贴纸行是**故意**保留的
+    /// （恢复后能自动贴回来），窗口却已经关掉。若把这类行也算进配额，
+    /// 用户会遇到一句自相矛盾的提示：桌面上明明一张贴纸都没有，
+    /// 再贴却报「最多同时贴 8 个，先关掉几个」—— 而他找不到任何可关的东西。
+    ///
+    /// 用 EXISTS 而不是 JOIN + COUNT(*) 的写法差别只在可读性；这里选 JOIN，
+    /// 因为贴在桌面上的定义就是「便笺还在」。
     pub fn count_stickers(&self) -> AppResult<i64> {
-        let n = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM stickers", [], |r| r.get::<_, i64>(0))?;
+        let n = self.conn.query_row(
+            "SELECT COUNT(*) FROM stickers s JOIN notes n ON n.id = s.note_id
+             WHERE n.deleted_at IS NULL",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?;
         Ok(n)
     }
 
@@ -2337,6 +2348,35 @@ mod tests {
         // 重复删除不报错（关闭窗口的路径可能被触发两次）
         db.remove_sticker(&a.id).unwrap();
         assert_eq!(db.count_stickers().unwrap(), 1);
+    }
+
+    /// 配额只数「桌面上真贴着的那几张」。
+    ///
+    /// 软删的便笺会保留贴纸行（等恢复后自动贴回来），窗口却是关着的。
+    /// 那些行若也算进配额，用户会遇到一句自相矛盾的提示：桌面上明明
+    /// 一张贴纸都没有，再贴却报「最多同时贴 8 个，先关掉几个」——
+    /// 而他能看到的窗口里没有任何东西可关。
+    #[test]
+    fn trashed_notes_do_not_occupy_sticker_quota() {
+        let mut db = tmp_db();
+        let live = db.create("还开着的一条", None, false).unwrap();
+        let gone = db.create("要进回收站的一条", None, false).unwrap();
+        db.add_sticker(&live.id, Some(0), Some(0), 260, 300).unwrap();
+        db.add_sticker(&gone.id, Some(0), Some(0), 260, 300).unwrap();
+        assert_eq!(db.count_stickers().unwrap(), 2);
+
+        db.trash(&gone.id).unwrap();
+
+        // 记录还在（恢复后要贴回来），但不该占配额
+        assert_eq!(
+            db.list_stickers().unwrap().len(),
+            2,
+            "记录本身必须保留，否则恢复后不会自动贴回来"
+        );
+        assert_eq!(db.count_stickers().unwrap(), 1, "回收站里的不该占配额");
+
+        db.restore(&gone.id).unwrap();
+        assert_eq!(db.count_stickers().unwrap(), 2, "恢复后又回到桌面上，重新占配额");
     }
 
     /// 软删除的便笺要保留贴纸记录，但把 `deleted_at` 透出来。

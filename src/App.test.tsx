@@ -70,6 +70,9 @@ const api = vi.hoisted(() => ({
   // 桌面贴纸窗。App 挂载报告「正在看哪条」（setActiveNote）会立刻调用它，
   // 缺了会在**每一个**用例里抛 not a function —— 这也是它必须在这里的原因。
   setActiveNote: vi.fn(async () => undefined),
+  // 关窗到托盘走命令而不是 window.hide()：只有后端能通知贴纸「主窗藏了」。
+  // 缺了它，每一个触发关窗的用例都会抛 not a function。
+  hideMainWindow: vi.fn(async () => undefined),
   listStickers: vi.fn(async () => []),
   openSticker: vi.fn(async () => undefined),
   closeSticker: vi.fn(async () => undefined),
@@ -100,6 +103,8 @@ const tauri = vi.hoisted(() => ({
   handlers: {} as Record<string, () => void>,
   onCloseRequested: vi.fn(),
   closeHandler: null as null | ((e: { preventDefault: () => void }) => void),
+  /** 焦点回调：主窗回到前台时用（见 useActiveNoteSync） */
+  focusHandler: null as null | ((e: { payload: boolean }) => void),
   hide: vi.fn(),
   show: vi.fn(),
   setFocus: vi.fn(),
@@ -129,6 +134,12 @@ vi.mock('@tauri-apps/api/window', () => ({
     onCloseRequested: (cb: (e: { preventDefault: () => void }) => void) => {
       tauri.closeHandler = cb
       return tauri.onCloseRequested()
+    },
+    // 主窗「重新在前台」靠焦点判断（唤出路径太多，后端覆盖不全）。
+    // 没有它，App 一挂载就抛 not a function —— 每个用例都会红。
+    onFocusChanged: (cb: (e: { payload: boolean }) => void) => {
+      tauri.focusHandler = cb
+      return Promise.resolve(() => {})
     },
   }),
 }))
@@ -265,6 +276,7 @@ beforeEach(() => {
   tauri.captured = null
   tauri.handlers = {}
   tauri.closeHandler = null
+  tauri.focusHandler = null
   // webview.fire 必须清掉：它是模块级变量，不清的话下个用例
   // 的 waitWebview 会立刻通过，然后拿上个用例已卸载实例的回调去 fire，
   // 表现是「单独跑过、全量跑失败」。
@@ -1209,7 +1221,10 @@ describe('App 托盘与关窗', () => {
     // 必须拦住默认的「真关窗」，否则后台提醒就停了
     expect(prevented).toHaveBeenCalled()
     expect(h.autosave.flush).toHaveBeenCalled()
-    expect(tauri.hide).toHaveBeenCalled()
+    // 走命令而不是 window.hide()：后端才知道主窗不在屏幕上了，
+    // 只有它能通知贴纸解锁。这条是「贴纸永远只读」那个 bug 的回归钉子。
+    expect(api.hideMainWindow).toHaveBeenCalled()
+    expect(tauri.hide).not.toHaveBeenCalled()
   })
 })
 

@@ -15,6 +15,15 @@ const MENU_QUIT: &str = "quit";
 
 pub const EVENT_CAPTURE: &str = "tray://capture";
 
+/// 主窗被藏起来了（点托盘、按热键、点 × ）。载荷为空。
+///
+/// 为什么由后端发而不是前端自己监听 `visibilitychange`：
+/// **实测 WebView2 在 `hide()` 之后 `document.visibilityState` 仍然是 `visible`，
+/// 也不会触发 `visibilitychange`。** 前端根本无从得知自己已经不在屏幕上。
+/// 这条路走错过一次，症状是「主窗收进托盘了，那张贴纸却一直显示
+/// 主窗正在编辑、此处只读」—— 用户面对一张锁死的贴纸，而主窗里什么都没在写。
+pub const EVENT_MAIN_HIDDEN: &str = "app://main-hidden";
+
 /// 托盘点了「退出应用」。
 ///
 /// 后端不直接 `exit`，而是先请前端把防抖队列冲出去（`autosave.flush()`），
@@ -37,7 +46,38 @@ pub fn show_main_window(app: &AppHandle) {
         }
         let _ = w.show();
         let _ = w.set_focus();
+        // 不在这里 emit「已显示」：唤出主窗的路径太多（托盘、热键、单实例、
+        // Alt+Tab、点任务栏图标），后端只覆盖得到自己处理的那几条 ——
+        // 点任务栏图标根本不过 Rust。前端改用窗口焦点变化判断，
+        // 那是所有路径的共同终点。见 useActiveNoteSync。
     }
+}
+
+/// 把主窗藏起来，并**先**请前端落盘、**再**放开贴纸的写入权。
+///
+/// 顺序是这个函数存在的全部理由。反过来（先放开、后落盘）就等于新开一个
+/// 覆盖窗口：贴纸勾一下，主窗那条迟到的保存把改动盖回去，两边都不报错 ——
+/// 正是这个功能一开始要防的事。
+///
+/// 为什么握手走事件而不是在这里直接清 `active_note`：
+/// 落盘是**前端**的事（正文在它的 React state 里，后端手上只有库里那份旧文本）。
+/// 后端能做的只是「请它落盘」。所以前端收到 EVENT_MAIN_HIDDEN 后
+/// `await flush()`，再调 `set_active_note(null)`。
+/// 兜底：前端若卡死没回应，2 秒后强制释放 —— 一张锁死的贴纸比一次
+/// 极低概率的覆盖更让人难受，而且真卡死时主窗本来也存不进东西。
+pub fn hide_main_window(app: &AppHandle) {
+    let Some(w) = app.get_webview_window("main") else { return };
+    let _ = w.hide();
+    let _ = app.emit(EVENT_MAIN_HIDDEN, ());
+
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        // 前端已经处理过的话这里什么都不会变（set_active_note_inner 会提前 return）
+        if let Some(state) = handle.try_state::<AppState>() {
+            crate::commands::set_active_note_inner(&handle, &state, None);
+        }
+    });
 }
 
 /// 全局快捷键专用：窗口可见且在前台时隐藏，否则显示并提到前面。
@@ -65,7 +105,9 @@ pub fn toggle_main_window(app: &AppHandle) {
     // 隐藏态：is_visible() 为 false，直接走「显示」分支
     let visible = w.is_visible().unwrap_or(false);
     if visible && w.is_focused().unwrap_or(false) {
-        let _ = w.hide();
+        // 走统一的隐藏路径：它会先让前端落盘、再放开贴纸的写入权。
+        // 直接 w.hide() 会留下「贴纸永远只读」的坑（见 hide_main_window）。
+        hide_main_window(app);
         return;
     }
 
@@ -121,7 +163,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     let visible = w.is_visible().unwrap_or(false);
                     let focused = w.is_focused().unwrap_or(false);
                     if visible && focused {
-                        let _ = w.hide();
+                        hide_main_window(app);
                     } else {
                         show_main_window(app);
                     }
@@ -347,11 +389,10 @@ pub fn flush_sticker_geometry(app: &AppHandle, label: &str) {
     if let Ok(db) = state.db.lock() {
         let _ = db.save_sticker_geometry(note_id, x as i64, y as i64, width as i64, height as i64);
     };
-    match state.sticker_flush.lock() {
-        Ok(mut last) => {
-            last.remove(note_id);
-        }
-        // 锁坏了不影响已经写进库的几何；这里只是清理节流状态
-        Err(_) => {}
+    // 锁坏了不影响已经写进库的几何；这里只是清理节流状态。
+    // 末尾这个分号不能省：`if let` 作末句时 Result 临时值活到函数结尾，
+    // 而 `state` 会比它先 drop，撞 E0597。同上面第 358 行注释是同一回事。
+    if let Ok(mut last) = state.sticker_flush.lock() {
+        last.remove(note_id);
     };
 }

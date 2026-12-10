@@ -17,6 +17,7 @@ import {
 import type { ColorKey, Note } from './types'
 import { useStore } from './hooks/useStore'
 import { useAutosave } from './hooks/useAutosave'
+import { useActiveNoteSync } from './hooks/useActiveNoteSync'
 import { useReminders } from './hooks/useReminders'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar } from './components/Sidebar'
@@ -164,13 +165,21 @@ export default function App() {
 
   /* ---------- 告诉后端「主窗正在看哪条」 ----------
    *
-   * 贴纸窗据此在只读 / 可写之间切换。放在这里（而不是塞进 select）是因为
-   * currentId 会因为删除、撤销、恢复、启动时自动选中等等多条路径变化 ——
-   * 盯着 currentId 才能一处覆盖全部，塞进 select 一定会漏掉几条。
+   * 贴纸窗据此在只读 / 可写之间切换。逻辑全在 useActiveNoteSync 里（有单测），
+   * 因为「主窗被收进托盘后要解锁」这件事比看上去麻烦：WebView2 藏起来时
+   * 不触发 visibilitychange，只能由后端发事件通知。详见那个文件的注释。
    */
-  useEffect(() => {
-    void api.setActiveNote(currentId ?? null)
-  }, [currentId])
+  useActiveNoteSync({
+    currentId,
+    flush: autosave.flush,
+    getDraft: () => draftRef.current,
+    // 藏起来/被盖住期间贴纸可能改过这条，回来时以库里的为准。
+    // 走 patchCurrent 而不是 setDraft：编辑器与 store 一起更新，
+    // 否则下一次自动保存会用旧的 draft 把贴纸的改动盖回去。
+    onExternalChange: (content) => {
+      actions.patchCurrent({ content, updatedAt: Date.now() })
+    },
+  })
 
   /* ---------- 贴纸要求「在主窗打开这条」 ---------- */
   useEffect(() => {
@@ -626,7 +635,10 @@ export default function App() {
     const un = win.onCloseRequested(async (e) => {
       e.preventDefault()
       await autosave.flush()
-      await win.hide()
+      // 走命令而不是 win.hide()：隐藏之后要让贴纸知道「主窗不在了」。
+      // 直接 hide 的话，WebView2 不会触发 visibilitychange，
+      // 贴纸会永远停在「主窗正在编辑」的只读态。见 api.hideMainWindow 的注释。
+      await api.hideMainWindow()
     })
     return () => {
       void un.then((f) => f())

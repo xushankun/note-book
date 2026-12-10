@@ -103,6 +103,10 @@ pub fn open(app: &AppHandle, note_id: &str) -> Result<(), String> {
         .min_inner_size(MIN_W, MIN_H)
         .decorations(false)
         .resizable(true)
+        // 透明：圆角靠 CSS 的 border-radius 切出来（body 与 .sticker 都配合好了）。
+        // 不开这个开关，窗口底色是实心的，radius 会被填成直角。
+        // 阴影交给 CSS（WebView2 的窗口合成不给无边框窗加阴影）。
+        .transparent(true)
         .always_on_top(saved.as_ref().map(|s| s.always_on_top).unwrap_or(true))
         // 不占任务栏、不进 Alt+Tab —— 贴纸是「贴在桌面上」的，不是一个应用窗口
         .skip_taskbar(true)
@@ -169,6 +173,25 @@ pub fn open(app: &AppHandle, note_id: &str) -> Result<(), String> {
 ///
 /// 只恢复「便笺还在」的：软删的跳过（记录留着，从回收站恢复后会自动回来），
 /// 孤儿记录顺手清掉。
+///
+/// **必须放到后台线程**：每个贴纸窗是一个独立 WebView2，建一个要几百毫秒，
+/// 8 个串行挂在启动路径上就是两三秒 —— 主窗早就画好了，桌面上的贴纸却
+/// 一张一张慢慢冒出来。挪到后台后主窗照常显示，贴纸在零点几秒内陆续贴回，
+/// 用户感知是「一起出现」。
+///
+/// 不在工作线程里持锁：`open()` 内部要建窗、会回调主线程，全程握着
+/// `Mutex<Db>` 会把主窗的首屏查询一起堵住。
+pub fn restore_all_in_background(app: &AppHandle) {
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        // 让主窗先完成首帧再开始建窗：建 WebView2 是重活，
+        // 和首屏渲染抢 CPU 会让「打开变慢」变得肉眼可见。
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        restore_all(&handle);
+    });
+}
+
+/// 恢复贴纸窗的实际工作。假定调用方已在后台线程。
 pub fn restore_all(app: &AppHandle) {
     let list = {
         let Some(state) = app.try_state::<AppState>() else { return };

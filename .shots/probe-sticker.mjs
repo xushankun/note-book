@@ -4,17 +4,22 @@
  * 这是「多窗口」这件事唯一能自动验证的地方：jsdom 里没有第二个窗口，
  * 单测再全也证明不了贴纸窗真的开出来了、真的能勾、关掉真的少一个。
  *
- * 验七件事：
+ * 验十件事：
  *   1. 贴纸窗作为独立 CDP target 出现，尺寸与内容都对
  *   2. 主窗开着同一条 → 贴纸只读，点不动
  *   3. 主窗切走 → 贴纸转为可写，勾一下真的写进正文
  *   4. 勾选结果对主窗可见（跨窗口同步）
  *   5. 移动贴纸后位置落盘，且**主窗自己的窗口记录没被改动**
- *   6. 点贴纸的 × → target 数真的少一个（不是变隐藏）
- *   7. 便笺进回收站 → 贴纸窗消失，记录留下（恢复后能贴回来）
+ *   6. 主窗收进托盘 → 贴纸解锁且真能写；叫回来后重新只读
+ *      （这条防的是 WebView2 隐藏时不发 visibilitychange 导致的「永久只读」）
+ *   7. 贴纸跟随主题变浅变深，且圆角真的生效（body 透明 + radius 非 0）
+ *   8. 点贴纸的 × → target 数真的少一个（不是变隐藏）
+ *   9. 便笺进回收站 → 贴纸窗消失，记录留下（恢复后能贴回来）
+ *  10. 重启后贴纸连同位置一起贴回来
  *
  * Alt+Tab 是否出现、置顶的 z-order、无边框拖拽手感这三项 CDP 读不到，
- * 只能人工确认，不在这里假装覆盖。
+ * 只能人工确认，不在这里假装覆盖。同理「圆角在桌面上看起来对不对」
+ * 也只能读配置到位，真实观感要人眼确认。
  *
  * 用法：node .shots/probe-sticker.mjs
  */
@@ -245,7 +250,96 @@ async function main() {
     JSON.stringify(mainGeomBefore) === JSON.stringify(mainGeomAfter),
     `${JSON.stringify(mainGeomBefore)} → ${JSON.stringify(mainGeomAfter)}`)
 
-  console.log('\n--- 5. 点 × 撕掉：target 真的少一个 ---')
+  console.log('\n--- 5. 主窗收进托盘 → 贴纸必须解锁 ---')
+  // 这一段防的是「主窗藏起来了，贴纸却永远显示主窗正在编辑」。
+  // 真实原因是 WebView2 在 hide() 之后不触发 visibilitychange，
+  // 所以「藏起来了」只能由后端发事件 —— 这里验的就是那条链路真的通了。
+  await main.eval(`(async () => {
+    // 先把主窗切回这条便笺，制造「主窗正在编辑」的局面
+    const rows = [...document.querySelectorAll('.list > button')];
+    const hit = rows.find(r => (r.textContent || '').includes('ZZ待办甲'));
+    if (hit) hit.click();
+  })()`)
+  await sleep(1500)
+  const lockedBeforeHide = await sticker.eval(`!!document.querySelector('.sk-lock')`)
+  check('前提：主窗正看着这条时贴纸是只读的', lockedBeforeHide === true)
+
+  await main.eval(`(async () => {
+    // 必须走命令，不能 window.hide()：后者绕过后端，
+    // 贴纸收不到「主窗藏了」的通知 —— 那正是这条验收要防的 bug。
+    await ${INVOKE}('hide_main_window');
+  })()`)
+  await sleep(3000)
+
+  const unlockedAfterHide = await sticker.eval(`!document.querySelector('.sk-lock')`)
+  check('主窗收进托盘后贴纸转为可写（不是永远锁死）', unlockedAfterHide === true)
+
+  // 真的能勾 —— 「看起来解锁了」和「实际能写」是两件事
+  const writeAfterHide = await sticker.eval(`(async () => {
+    const row = document.querySelector('.sk-todo');
+    const before = row.className;
+    row.click();
+    await new Promise(r => setTimeout(r, 1200));
+    return { changed: row.className !== before };
+  })()`)
+  check('解锁后勾选真的写进去了', writeAfterHide.changed === true)
+
+  // 叫回主窗：它重新获得焦点时必须重新声明，贴纸重新变只读。
+  // 用 show + set_focus 走真实唤出路径 —— 与托盘、Alt+Tab、点任务栏图标
+  // 殊途同归（前端就是靠焦点判断「我又在前台了」）。
+  await main.eval(`(async () => {
+    const w = window.__TAURI__.window.getCurrentWindow();
+    await w.show();
+    await w.setFocus();
+  })()`)
+  await sleep(3000)
+  const backToLocked = await sticker.eval(`!!document.querySelector('.sk-lock')`)
+  check('主窗重新显示后贴纸恢复只读', backToLocked === true)
+
+  console.log('\n--- 6. 贴纸跟随主题，且圆角真的生效 ---')
+  // 浅色用户贴出来是一块深色板子 —— 那是贴纸窗完全没应用主题。
+  // 这里直接切到浅色再看根节点的 data-theme 与背景色。
+  await main.eval(`(async () => {
+    const s = await ${INVOKE}('get_settings');
+    s.theme = 'light';
+    await ${INVOKE}('update_settings', { settings: s });
+  })()`)
+  await sleep(1200)
+
+  const lightLook = await sticker.eval(`(() => {
+    const cs = getComputedStyle(document.body);
+    const card = getComputedStyle(document.querySelector('.sticker'));
+    return {
+      theme: document.documentElement.dataset.theme,
+      bodyBg: cs.backgroundColor,
+      radius: card.borderTopLeftRadius,
+      transparentBody: cs.backgroundColor === 'rgba(0, 0, 0, 0)',
+    };
+  })()`)
+  check('主窗切成浅色后贴纸跟随变浅', lightLook.theme === 'light', JSON.stringify(lightLook))
+  check('贴纸 body 透明（圆角要能露出来）', lightLook.transparentBody === true)
+
+  // 圆角只在 body 透明 + 窗口 transparent 时才有视觉效果。
+  // CDP 读不到「桌面透出来」这件事，但能确认两处配置都到位：
+  // border-radius 非 0，且 body 确实透明。
+  check('贴纸圆角已生效（radius 非 0 且 body 透明）',
+    lightLook.radius !== '0px' && lightLook.transparentBody === true,
+    `radius=${lightLook.radius}`)
+
+  // 切回深色，确认也是双向跟随而不是只认一边
+  await main.eval(`(async () => {
+    const s = await ${INVOKE}('get_settings');
+    s.theme = 'dark';
+    await ${INVOKE}('update_settings', { settings: s });
+  })()`)
+  await sleep(1200)
+  const darkLook = await sticker.eval(`(() => ({
+    theme: document.documentElement.dataset.theme,
+    bg: getComputedStyle(document.querySelector('.sticker')).backgroundColor,
+  }))()`)
+  check('切回深色贴纸也跟着变深', darkLook.theme === 'dark', JSON.stringify(darkLook))
+
+  console.log('\n--- 7. 点 × 撕掉：target 真的少一个 ---')
   const beforeCount = countStickerTargets(await listTargets())
   await sticker.eval(`(() => {
     const b = [...document.querySelectorAll('.sk-act')].find(e => (e.getAttribute('aria-label') || '').includes('撕掉'));
@@ -258,7 +352,7 @@ async function main() {
   const rowsLeft = await main.eval(`(async () => (await ${INVOKE}('list_stickers')).length)()`)
   check('撕掉后记录也删了（不是只关窗）', rowsLeft === 0, `剩 ${rowsLeft} 条`)
 
-  console.log('\n--- 6. 回收站联动 ---')
+  console.log('\n--- 8. 回收站联动 ---')
   await main.eval(`(async () => { await ${INVOKE}('open_sticker', { noteId: ${JSON.stringify(ids.id)} }) })()`)
   const reopenedList = await waitFor((l) => (countStickerTargets(l) > 0 ? l : null), 10000)
   check('再次贴同一条能开出来', !!reopenedList)
@@ -274,7 +368,7 @@ async function main() {
   const back = await waitFor((l) => (countStickerTargets(l) > 0 ? l : null), 10000)
   check('从回收站恢复后贴纸自动贴回来', !!back)
 
-  console.log('\n--- 7. 重启后贴纸自动贴回来（落盘的核心承诺）---')
+  console.log('\n--- 9. 重启后贴纸自动贴回来（落盘的核心承诺）---')
   // 先把这一张贴纸挪到一个可辨认的位置，重启后用它验证「位置也记住了」
   await sleep(600)
   const stNow = pickStickerTarget(await listTargets(), ids.id) || pickStickerTarget(await listTargets())

@@ -13,13 +13,17 @@ import { StrictMode, useMemo } from 'react'
 import { createRoot } from 'react-dom/client'
 import { StickerBody } from './components/StickerBody'
 import { stickerColor, useStickerWindow } from './hooks/useStickerWindow'
+import { useStickerAppearance } from './hooks/useStickerAppearance'
 import { noteIdFromLabel } from './lib/stickerLabel'
 import './index.css'
 
 function StickerApp() {
   const label = useMemo(() => getCurrentWindow().label, [])
   const noteId = useMemo(() => noteIdFromLabel(label), [label])
-  const s = useStickerWindow(label, noteId)
+  // 外观先挂：主题/字号/字体要在窗口显示之前就位，否则会看到一次闪色。
+  // 返回值是「设置已经到手」，拿去当显示窗口的闸门之一。
+  const appearanceReady = useStickerAppearance()
+  const s = useStickerWindow(label, noteId, appearanceReady)
 
   if (!noteId) {
     return <div className="sk-fatal">窗口标识不对：{label}</div>

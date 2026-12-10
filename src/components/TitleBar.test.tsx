@@ -6,11 +6,18 @@
  *  「错了就等于应用不能用」的地方，值得盯。
  *
  *  同时验证「关闭」是 hide 到托盘而不是 close，这是 PRD 明确的产品决策。
+ *
+ *  **必须是「走命令」而不是直接 `win.hide()`**：隐藏之后要让贴纸知道主窗不在了，
+ *  而 WebView2 在 hide() 时不触发 visibilitychange（实测），只有后端能通知。
+ *  直接调 window.hide 的写法看起来一样能关窗，却会让贴纸永久停在只读态。
  */
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { TitleBar } from './TitleBar'
+
+const api = vi.hoisted(() => ({ hideMainWindow: vi.fn().mockResolvedValue(undefined) }))
+vi.mock('../lib/api', () => ({ api }))
 
 const win = vi.hoisted(() => ({
   isMaximized: vi.fn(),
@@ -33,6 +40,7 @@ beforeEach(() => {
   win.toggleMaximize.mockClear()
   win.hide.mockClear()
   win.close.mockClear()
+  api.hideMainWindow.mockClear()
   resizeHandler = null
   win.onResized.mockReset().mockImplementation((cb: () => void) => {
     resizeHandler = cb
@@ -80,9 +88,18 @@ describe('TitleBar', () => {
   it('点关闭是隐藏到托盘，不是真的关窗口', () => {
     render(<TitleBar />)
     fireEvent.click(screen.getByTitle('关闭到托盘'))
-    expect(win.hide).toHaveBeenCalledTimes(1)
+    // 必须走后端命令：只有它能通知贴纸「主窗不在了」
+    expect(api.hideMainWindow).toHaveBeenCalledTimes(1)
     // 关键：绝不能调 close，否则后台的提醒轮询会一起停掉
     expect(win.close).not.toHaveBeenCalled()
+  })
+
+  it('不直接调 window.hide（否则贴纸永远等不到解锁）', () => {
+    render(<TitleBar />)
+    fireEvent.click(screen.getByTitle('关闭到托盘'))
+    // 这条是这个 bug 的回归钉子：WebView2 在 hide() 之后不触发
+    // visibilitychange，绕过命令就等于没人告诉贴纸「主窗藏了」。
+    expect(win.hide).not.toHaveBeenCalled()
   })
 
   it('挂载时读一次最大化状态', async () => {

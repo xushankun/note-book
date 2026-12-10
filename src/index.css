@@ -2005,6 +2005,10 @@ body.reordering .item { cursor: grabbing; }
 body.sticker-page {
   /* 贴纸很小，滚动条会显得很粗 */
   scrollbar-width: thin;
+  /* 必须透明：窗口本身开了 transparent，四角由 .sticker 的 border-radius 切出来。
+     这一行不写，body 会铺满 --bg，圆角就被同色背景填成直角 ——
+     那正是「加了 border-radius 但看不出圆角」的成因。 */
+  background: transparent;
 }
 
 .sticker {
@@ -2014,7 +2018,9 @@ body.sticker-page {
   background: var(--bg);
   /* 无边框窗口在 Windows 上没有系统描边，靠这一圈把边缘和桌面分开 */
   border: 1px solid var(--border);
-  border-radius: 6px;
+  /* 圆角要真能看见，必须同时具备三件事：窗口 transparent、
+     body 透明（见上）、以及这里的 radius。缺任何一条都会退化成直角。 */
+  border-radius: 8px;
   overflow: hidden;
 }
 

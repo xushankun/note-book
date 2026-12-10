@@ -209,6 +209,20 @@ export const api = {
   /** 这条便笺此刻能不能写（主窗正在看它时为 false）。 */
   stickerCanWrite: (noteId: string) => invoke<boolean>('sticker_can_write', { noteId }),
 
+  /** 把主窗藏起来（关到托盘）。
+   *
+   *  **不要用 `getCurrentWindow().hide()` 代替。** 隐藏后 WebView2 不会触发
+   *  visibilitychange（实测），只有后端知道主窗不在屏幕上了；
+   * 绕过这条命令，贴纸就永远等不到「可以写了」的通知。 */
+  hideMainWindow: () => invoke<void>('hide_main_window'),
+
+  /** 贴纸窗启动时读外部观（主题 / 字号 / 字体标识）。
+   *
+   *  单独一个命令而不是 getSettings：贴纸窗只要这三项，
+   *  拿到整份 Settings 会让它对着不该关心的字段写代码。 */
+  stickerAppearance: () =>
+    invoke<{ theme: string; fontSize: string; fontFamily: string }>('sticker_appearance'),
+
   /**
    * 告诉后端「主窗正在看哪条」。切走时传 null。
    *

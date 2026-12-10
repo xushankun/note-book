@@ -61,6 +61,10 @@ export default defineConfig({
          * 编错会让贴纸去查一条不存在的便笺（表现为整窗空白），
          * 所以按 lib 层口径卡满。 */
         'src/lib/stickerLabel.ts',
+        /* 跨窗口外观换算。两个窗口必须对「system 折算成什么」给出同一答案，
+         * 判错的表现是「浅色用户贴出来是深色块」——只发生在另一个 document 上，
+         * 主窗的测试永远看不出来，所以按 lib 层口径卡满。 */
+        'src/lib/appearance.ts',
         'src/hooks/**/*.ts',
         'src/components/**/*.tsx',
         'src/App.tsx',
@@ -90,6 +94,7 @@ export default defineConfig({
         'src/lib/fontLoader.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/api.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/stickerLabel.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
+        'src/lib/appearance.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
       },
     },
   },

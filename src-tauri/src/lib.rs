@@ -161,7 +161,9 @@ pub fn run() {
             // 恢复上次贴在桌面上的便笺。
             // 放在 restore_window 之后：主窗已经就位，贴纸相对它的布局才稳定。
             // 内部会跳过软删的、清掉孤儿记录，并遵守数量上限。
-            crate::sticker_window::restore_all(&handle);
+            //
+            // 建窗放后台：每个贴纸是独立 WebView2，串行建 8 个能把启动拖长两秒多。
+            crate::sticker_window::restore_all_in_background(&handle);
 
             // 注册全局快捷键。放在 restore_window 之后：此时已有主窗，
             // 万一用户第一时间按下热键也能正确唤出。
@@ -206,7 +208,10 @@ pub fn run() {
                     match crate::core::window_policy::close_action(window.label()) {
                         crate::core::window_policy::CloseAction::Hide => {
                             api.prevent_close();
-                            let _ = window.hide();
+                            // 走统一路径：先请前端落盘，再放开贴纸的写入权。
+                            // 不能只 hide() —— 主窗藏起来后贴纸必须能写，
+                            // 否则关掉窗口那一刻起，那张贴纸就永远只读了。
+                            crate::tray::hide_main_window(window.app_handle());
                         }
                         crate::core::window_policy::CloseAction::Destroy => {
                             // 先补写几何（节流可能漏掉最后一次拖动），
@@ -294,6 +299,8 @@ pub fn run() {
             commands::set_sticker_pinned,
             commands::sticker_ready,
             commands::sticker_can_write,
+            commands::sticker_appearance,
+            commands::hide_main_window,
             commands::set_active_note,
             commands::toggle_sticker_todo,
             commands::show_note_in_main,

@@ -4,6 +4,7 @@
 
 import { useEffect, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
+import { api } from '../lib/api'
 import {
   IconClose,
   IconMaximize,
@@ -110,7 +111,9 @@ export function TitleBar() {
         <button
           className="win-btn close"
           title="关闭到托盘"
-          onClick={() => void win.hide()}
+          // 走命令而不是 win.hide()：只有后端能通知贴纸「主窗不在了」。
+          // 直接 hide 会让贴纸永远停在只读态（WebView2 隐藏时不发 visibilitychange）。
+          onClick={() => void api.hideMainWindow()}
         >
           <IconClose />
         </button>

@@ -12,6 +12,7 @@ import type {
   ThemeMode,
 } from '../types'
 import { api } from '../lib/api'
+import { prefersDarkNow, resolveTheme } from '../lib/appearance'
 import { fontStackFor } from '../lib/fonts'
 import { useFontLoader } from '../lib/fontLoader'
 
@@ -218,14 +219,16 @@ export function useStore() {
     return () => clearTimeout(t)
   }, [reload, state.loading, state.fatal, state.query])
 
-  /* ---------- 主题 ---------- */
+  /* ---------- 主题 ----------
+   *
+   * 亮暗的判定走 lib/appearance.ts 的 resolveAppearance，与贴纸窗共用一份规则。
+   * 各写一份的下场是真实的：贴纸窗原来根本没有这段逻辑，`sticker.html` 里
+   * 写死 `data-theme="dark"`，浅色用户每贴一张就得到一块深色板子。
+   */
   useEffect(() => {
     const root = document.documentElement
     const apply = (mode: ThemeMode) => {
-      const dark =
-        mode === 'dark' ||
-        (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
-      root.dataset.theme = dark ? 'dark' : 'light'
+      root.dataset.theme = resolveTheme(mode, prefersDarkNow())
     }
     apply(state.settings.theme)
 

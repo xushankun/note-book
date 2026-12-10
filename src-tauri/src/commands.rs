@@ -217,6 +217,20 @@ pub fn update_settings(
     // 不能因为「开机自启写注册表失败」而被整体回滚。
     with_db(&state, |db| db.save_settings(&settings))?;
 
+    // 通知所有贴纸窗：外观可能变了。
+    //
+    // 只传这三项而不是整份 Settings —— 贴纸窗只关心它们，多传业务配置
+    // 只会诱使以后有人在那里读不该读的东西。前端负责把标识解析成字体栈
+    // （见 lib/appearance.ts），后端不参与 CSS 的细节。
+    let _ = app.emit(
+        "app://appearance",
+        serde_json::json!({
+            "theme": settings.theme,
+            "fontSize": settings.font_size,
+            "fontFamily": settings.font_family,
+        }),
+    );
+
     // 自启需要动注册表，可能被组策略/安全软件拦截。
     // 失败只记警告、**不 return**：原来的写法一遇到自启失败就提前返回，
     // 后面的全局快捷键注册被整段跳过，用户看到「有一项没生效」，
@@ -596,6 +610,34 @@ pub fn list_stickers(state: State<'_, AppState>) -> Result<Vec<crate::model::Sti
     with_db(&state, |db| db.list_stickers())
 }
 
+/// 把主窗藏起来（关到托盘）。
+///
+/// **前端所有「隐藏主窗」都必须走这个命令，不能直接 `getCurrentWindow().hide()`。**
+/// 原因：`hide()` 之后 WebView2 的 `document.visibilityState` 仍是 `visible`，
+/// 也不触发 `visibilitychange`（实测），所以只有后端知道「主窗不在屏幕上了」。
+/// 绕过这里直接 hide，贴纸就永远等不到解锁通知 —— 表现为主窗收进托盘后，
+/// 那张贴纸一直显示「主窗正在编辑这条，此处只读」，而主窗里什么都没在写。
+#[tauri::command]
+pub async fn hide_main_window(app: AppHandle) -> Result<(), String> {
+    crate::tray::hide_main_window(&app);
+    Ok(())
+}
+
+/// 贴纸窗启动时读一次外观设置（主题 / 字号 / 字体）。
+///
+/// 单独开一个命令而不是让贴纸调 `get_settings`：那个命令返回整份 Settings，
+/// 贴纸窗只需要三项。少给的字段不只是省流量 —— 以后往 Settings 里加
+/// 「备份目录」这类东西时，贴纸窗自动就看不到，不用每次重新审一遍权限。
+#[tauri::command]
+pub fn sticker_appearance(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let s = with_db(&state, |db| Ok(db.settings()))?;
+    Ok(serde_json::json!({
+        "theme": s.theme,
+        "fontSize": s.font_size,
+        "fontFamily": s.font_family,
+    }))
+}
+
 /// 把一条便笺贴到桌面。
 ///
 /// **必须是 async**：同步命令跑在主线程上，而建窗的 `build()` 需要回到
@@ -625,7 +667,18 @@ pub async fn open_sticker(
     })?;
 
     if !already {
-        let count = with_db(&state, |db| db.count_stickers())?;
+        // 配额只数「桌面上真贴着的那几张」。
+        //
+        // 判断口径必须与用户能看到的窗口一致：`count_stickers` 已经排除了
+        // 「便笺在回收站」（那类记录故意留着等恢复，窗口却是关着的）。
+        // 光靠库里计数还是可能和窗口对不上（例如启动恢复时某个窗建失败），
+        // 所以再按实际存在的窗口校正一次：库里的数是上限，窗口数是现状。
+        let by_db = with_db(&state, |db| db.count_stickers())?;
+        let by_window = app.webview_windows().keys()
+            .filter(|l| crate::core::window_policy::is_sticker_label(l))
+            .count() as i64;
+        let count = by_db.max(by_window);
+
         if count >= crate::core::db::Db::MAX_STICKERS {
             return Err(format!(
                 "最多同时贴 {} 个便笺。先在桌面上关掉几个再贴。",
@@ -704,16 +757,30 @@ pub fn sticker_can_write(state: State<'_, AppState>, note_id: String) -> Result<
 /// 只影响内存，不落库 —— 这是「此刻谁在看什么」。
 #[tauri::command]
 pub fn set_active_note(app: AppHandle, state: State<'_, AppState>, note_id: Option<String>) -> Result<(), String> {
+    set_active_note_inner(&app, &state, note_id);
+    Ok(())
+}
+
+/// `set_active_note` 的实际实现，供命令层与托盘/窗口事件共用。
+///
+/// 抽出来是因为「释放声明」有三个触发源：前端的 currentId 变化、主窗被藏起来、
+/// 进程要退出。三处各写一遍加锁 + 广播，迟早会漏掉广播那一行 ——
+/// 而漏掉的表现是「贴纸永远只读」，从日志上完全看不出来。
+pub(crate) fn set_active_note_inner(app: &AppHandle, state: &AppState, note_id: Option<String>) {
     {
-        let mut active = state.active_note.lock().map_err(|e| e.to_string())?;
+        let Ok(mut active) = state.active_note.lock() else {
+            // 锁中毒时按「没人看」处理：宁可让贴纸可写一次（行级读改写本身是
+            // 原子的，最坏是一次多余的勾选），也不要把它永久锁死。
+            let _ = app.emit(EVENT_ACTIVE_CHANGED, serde_json::json!({ "noteId": null }));
+            return;
+        };
         if *active == note_id {
-            return Ok(());
+            return;
         }
         *active = note_id.clone();
     }
     // 广播出去，让贴纸窗重新判断自己的只读态
     let _ = app.emit(EVENT_ACTIVE_CHANGED, serde_json::json!({ "noteId": note_id }));
-    Ok(())
 }
 
 /// 贴纸窗「在主窗打开这条」。

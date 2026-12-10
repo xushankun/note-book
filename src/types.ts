@@ -211,5 +211,17 @@ export const EVENT_NOTE_CHANGED = 'note://changed'
 /** 主窗切换了「正在看哪条」。贴纸据此切换只读 / 可写。 */
 export const EVENT_ACTIVE_CHANGED = 'note://active'
 
+/**
+ * 主窗被藏起来了（托盘、热键、点 × ）。
+ *
+ * 必须由后端发：**实测 WebView2 在 `hide()` 之后 `visibilityState` 仍是
+ * `'visible'`，也不触发 `visibilitychange`**，前端自己没法知道。
+ *
+ * 「重新显示」没有对应的事件 —— 唤出路径太多（托盘、热键、单实例、
+ * Alt+Tab、点任务栏图标），后端只能覆盖它自己处理的那几条。
+ * 前端改用窗口焦点变化判断，那是所有路径的共同终点。
+ */
+export const EVENT_MAIN_HIDDEN = 'app://main-hidden'
+
 /** 贴纸要求在主窗打开某条。由后端 `show_note_in_main` 定向发给主窗。 */
 export const EVENT_OPEN_NOTE = 'app://open-note'

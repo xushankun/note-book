@@ -130,6 +130,8 @@ const cases: Case[] = [
   },
   { name: 'stickerReady', args: ['n1'], cmd: 'sticker_ready', params: { noteId: 'n1' } },
   { name: 'stickerCanWrite', args: ['n1'], cmd: 'sticker_can_write', params: { noteId: 'n1' } },
+  { name: 'stickerAppearance', args: [], cmd: 'sticker_appearance', params: null },
+  { name: 'hideMainWindow', args: [], cmd: 'hide_main_window', params: null },
   // 传 null 是「主窗切走了」，必须原样发出去而不是省略键 ——
   // 省略键后端会收到 None，虽然结果一样，但契约要显式
   { name: 'setActiveNote', args: ['n1'], cmd: 'set_active_note', params: { noteId: 'n1' } },
