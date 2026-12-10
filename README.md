@@ -256,13 +256,13 @@ npm run regress -- --no-multi # 跳过两层探针（少等一分钟）
 
 ```
 ════════════════════════════════════════
- 回归结果  通过   5/5 层   147s
+ 回归结果  通过   5/5 层   201s
 ════════════════════════════════════════
- ✓ 单元     825 条通过      覆盖 96.94%    30.2s
- ✓ e2e    68/68 通过                  59.5s
- ✓ 多窗口    30/30 通过                  36.0s
- ✓ 视觉     52/52 通过                  18.3s
- ✓ Rust   187 条通过                    3.6s
+ ✓ 单元     825 条通过      覆盖 96.94%    22.4s
+ ✓ e2e    68/68 通过                  94.5s
+ ✓ 多窗口    30/30 通过                  38.1s
+ ✓ 视觉     52/52 通过                  19.7s
+ ✓ Rust   191 条通过                   25.8s
 ════════════════════════════════════════
 ```
 
@@ -302,7 +302,7 @@ npm run e2e:dev              # 端到端（自动按需构建，35~90s）
 node .shots/probe-sticker.mjs # 多窗口验收（30 条），需先有 debug exe
 node .shots/verify-v032.mjs   # 视觉与交互核对（52 条），同上
 node .shots/e2e.mjs --exe <path>  # 换成任意带调试端口的产物（release 版也行）
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（187 条）
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（191 条）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（6 项）
 ```
@@ -412,13 +412,13 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### Rust 测试
 
-187 条，分两层（`cargo test --lib -- --list` 汇总）。
+191 条，分两层（`cargo test --lib -- --list` 汇总）。
 
 > **有两条的「通过」可能是空跑，别被 187 这个数字骗了。**
 > `core/update.rs` 的 `check_live_release` 与 `download_live_installer` 要真连 GitHub，
 > 没设 `NOTESBOOK_NET_TEST=1` 时直接 `eprintln! + return` —— 它们**不会失败，也不会
-> 标 ignored**，所以汇总里永远显示 `187 passed, 0 ignored`。
-> 也就是说默认环境下真正验证过的只有 185 条。
+> 标 ignored**，所以汇总里永远显示 `191 passed, 0 ignored`。
+> 也就是说默认环境下真正验证过的只有 189 条。
 > 要真验：`NOTESBOOK_NET_TEST=1 cargo test --lib`（网络不可达时会打印「跳过：网络不可用」）。
 
 | 位置 | 条数 | 覆盖什么 |
@@ -433,6 +433,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `core/autobackup.rs` | 7 | 到期判定（无备份必须备份、24 小时内不重复）、**按文件名保留最近 7 份**、`latest()` 取 mtime 最新、目录缺失不报错、文件名定长可排序 |
 | `commands.rs` 内联 `txt_tests` | 6 | `render_txt` 的三个易错判断：**标题是否重复**、**换行归一（CRLF 输入不能变成 `\r\r\n`）**、**BOM 必带**；外加空标题、尾随空白折叠、中文 + emoji 往返 |
 | `core/hotkey.rs` | 4 | 快捷键别名归一（control/option/win）、空串=关闭、拒绝纯修饰键、只认按下不认松开 |
+| `sticker_window.rs` | 4 | 贴纸默认落点：跟随主窗所在显示器（含副屏原点偏移）、错开堆叠不越界、屏幕比贴纸还窄时不产生负偏移 |
 
 `commands_test.rs` 放在 `src/` 下而不是 `tests/` 目录，因为 `core` / `error` 是私有模块，外部集成测试访问不到。
 `render_txt` 是私有函数，同模块的内联 `txt_tests` 才够得着 —— 所以单条 txt 导出的拼装逻辑测在那里，不在 `commands_test.rs`。
@@ -518,7 +519,7 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 | 前端单元测试 | 825 / 825 | ✅ |
 | lib 层覆盖率 | 语句/行/函数 100%，分支 98.49%（门槛 ≥95%） | ✅ 硬门槛 |
 | 全 src 覆盖率 | 96.94% | ✅ 仅统计 |
-| Rust 测试 | 187 / 187（含 2 条联网空跑） | ✅ |
+| Rust 测试 | 191 / 191（含 2 条联网空跑） | ✅ |
 | 端到端（debug 版） | 68 / 68 | ✅ |
 | 多窗口验收 | 30 / 30 | ✅ |
 | 视觉与交互核对 | 52 / 52 | ✅ |

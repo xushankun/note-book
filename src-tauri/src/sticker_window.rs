@@ -54,26 +54,72 @@ fn sticker_count(app: &AppHandle) -> i64 {
     db.count_stickers().unwrap_or(0)
 }
 
-/// 首个贴纸的落点：主屏右侧靠上，之后每个往下错开 40。
+/// 纯计算：在给定的显示器逻辑矩形里，算第 `index` 张贴纸的落点。
+///
+/// 抽出来是为了能测：带 AppHandle 的版本拿不到显示器就没法断言。
+/// `bounds` 是 (x, y, w, h)，逻辑像素，与窗口 builder 同一口径。
+fn place_in(bounds: (f64, f64, f64, f64), index: i64) -> (f64, f64) {
+    let (bx, by, bw, bh) = bounds;
+    let x = bx + (bw - DEFAULT_W - 48.0).max(0.0);
+    // 错开的下限留出窗口高度，避免第 8 个贴纸已经跑到屏幕下方之外
+    let y = by + (72.0 + index as f64 * 40.0).min((bh - DEFAULT_H - 24.0).max(72.0));
+    (x, y)
+}
+
+/// 首个贴纸的落点：**主窗所在显示器**的右侧靠上，之后每个往下错开 40。
+///
+/// 原来固定用 `primary_monitor()`：多屏机器上把主窗放在副屏，一贴却出现在
+/// 主屏，用户第一反应是「贴错地方了」。只有拿不到主窗（或它不在任何显示器上）
+/// 时才退回主屏。
 fn default_position(app: &AppHandle, index: i64) -> (f64, f64) {
-    let (screen_w, screen_h) = app
-        .primary_monitor()
-        .ok()
-        .flatten()
+    let bounds = app
+        .get_webview_window("main")
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten())
         .map(|m| {
-            let scale = m.scale_factor();
+            let s = m.scale_factor();
             (
-                m.size().width as f64 / scale,
-                m.size().height as f64 / scale,
+                m.position().x as f64 / s,
+                m.position().y as f64 / s,
+                m.size().width as f64 / s,
+                m.size().height as f64 / s,
             )
         })
         // 拿不到显示器信息就用保守值，别让窗口落在 (0,0) 盖住左上角
-        .unwrap_or((1280.0, 800.0));
+        .unwrap_or((0.0, 0.0, 1280.0, 800.0));
 
-    let x = (screen_w - DEFAULT_W - 48.0).max(0.0);
-    // 错开的下限留出窗口高度，避免第 8 个贴纸已经跑到屏幕下方之外
-    let y = (72.0 + index as f64 * 40.0).min((screen_h - DEFAULT_H - 24.0).max(72.0));
-    (x, y)
+    place_in(bounds, index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_sticker_sits_at_top_right_of_its_monitor() {
+        // 1280×800：右边缘留 48，顶部从 72 起
+        assert_eq!(place_in((0.0, 0.0, 1280.0, 800.0), 0), (972.0, 72.0));
+    }
+
+    #[test]
+    fn stickers_follow_the_monitor_origin() {
+        // 副屏在主屏右侧（逻辑 x 从 1920 起），落点必须跟着偏移 ——
+        // 偏移丢了就是「贴纸跑到主屏上」，正是固定用 primary_monitor 的症状。
+        assert_eq!(place_in((1920.0, 0.0, 1920.0, 1080.0), 0), (3532.0, 72.0));
+    }
+
+    #[test]
+    fn stacking_stops_before_running_off_screen() {
+        // 小屏 800×600：y 上限是 600-300-24=276，第 8 张也还在屏内
+        let (_, y) = place_in((0.0, 0.0, 800.0, 600.0), 7);
+        assert!(y <= 276.0, "第 8 张贴纸不能跑出屏幕：{y}");
+    }
+
+    #[test]
+    fn tiny_monitor_never_goes_negative() {
+        // 比贴纸还窄的屏：x 夹到显示器左边缘，不产生负偏移
+        assert_eq!(place_in((0.0, 0.0, 200.0, 200.0), 0).0, 0.0);
+    }
 }
 
 /// 打开（或聚焦）某条便笺的贴纸窗。
