@@ -150,6 +150,15 @@ export const IconCheck = ({ size = ICON.xs, sw = 3 }: P) => (
   </svg>
 )
 
+/** 圆形感叹号。用来挂「不那么重要的提示」—— 文案进气泡，界面只留一个符号。 */
+export const IconInfo = ({ size = ICON.sm, sw = 1.8 }: P) => (
+  <svg {...base(size)} strokeWidth={sw}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 11.2v5.3" />
+    <circle cx="12" cy="7.9" r="0.9" fill="currentColor" stroke="none" />
+  </svg>
+)
+
 export const IconChevronDown = ({ size = ICON.sm, sw = 2 }: P) => (
   <svg {...base(size)} strokeWidth={sw}>
     <path d="M6 9l6 6 6-6" />

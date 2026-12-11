@@ -55,7 +55,9 @@ export function TrashDrawer({ store, onClose, onChanged }: Props) {
         onClose={onClose}
         footer={
           items.length > 0 ? (
-            <button className="btn danger" style={{ width: '100%' }} onClick={() => setConfirm('empty')}>
+            // .btn.block 而不是内联 width:100% —— inline-flex 上 width:100%
+            // 会退化成内容宽度，文字就贴在左边。块级 flex + 居中才真的居中。
+            <button className="btn danger block" onClick={() => setConfirm('empty')}>
               清空回收站（{items.length} 条）
             </button>
           ) : null

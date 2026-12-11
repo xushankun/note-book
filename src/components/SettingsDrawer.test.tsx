@@ -1,14 +1,13 @@
 // @vitest-environment jsdom
 /** SettingsDrawer 设置抽屉。
  *
- *  这是唯一会「覆盖整个数据库」的入口（从备份恢复），也是唯一会
- *  「往系统里写东西」的入口（开机自启）。两类操作都不是普通界面交互：
+ *  这是唯一会「覆盖整个数据库」的入口（从备份恢复），所以二次确认与
+ *  「恢复前自动备份」的提示必须真的出现 —— 失败一次就可能让用户丢掉
+ *  全部便笺。
  *
- *   - 恢复：失败一次就可能让用户丢掉全部便笺，所以二次确认与
- *     「恢复前自动备份」的提示必须真的出现
- *   - 自启：写入可能被组策略拦截，此时必须如实告诉用户
- *     「设置存了但自启没生效」，并把开关回填成真实状态。
- *     假装成功是最糟的处理 —— 用户下次开机发现没启动，也不知道为什么。
+ *  v0.4.1 删掉了「行为」整组（开机自启 / 丢弃空白草稿）：前者不需要，
+ *  后者按默认值一直开着就是对的，不该让人去关它。它曾经是唯一
+ *  「往系统里写东西」的开关，相关断言随整组一起删除。
  */
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
@@ -80,10 +79,8 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
   fontSize: 'md',
   fontFamily: 'system',
   sidebarWidth: 258,
-  autostart: false,
   closeToTrayHintShown: false,
   globalShortcut: 'Ctrl+Alt+N',
-  dropEmptyDraft: true,
   ...over,
 })
 
@@ -232,54 +229,10 @@ describe('SettingsDrawer 外观', () => {
   })
 })
 
-describe('SettingsDrawer 开机自启', () => {
-  it('关闭时按钮显示「已关闭」并带 ghost 样式', () => {
-    const { container } = renderSettings(settings({ autostart: false }))
-    const btn = screen.getByText('已关闭')
-    expect(btn.className).toContain('ghost')
-    expect(container.textContent).toContain('已关闭')
-  })
-
-  it('点一下切换成开启', () => {
-    const { setSettings } = renderSettings(settings({ autostart: false }))
-    fireEvent.click(screen.getByText('已关闭'))
-
-    expect(setSettings).toHaveBeenCalledWith(expect.objectContaining({ autostart: true }))
-    expect(api.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ autostart: true }))
-  })
-
-  it('后端警告自启没写成时，如实提示并把开关回填成真实状态', async () => {
-    // 关键场景：设置本身存了，但写注册表被组策略拦了
-    api.updateSettings.mockResolvedValue('写入注册表被组策略阻止')
-    api.getSettings.mockResolvedValue(settings({ autostart: false }))
-    const { toasts, setSettings } = renderSettings()
-
-    fireEvent.click(screen.getByText('已关闭'))
-
-    await waitFor(() => expect(toasts.length).toBeGreaterThan(0))
-    // 文案从「自启未生效」改成「有一项未生效」：警告来源现在不止自启，
-    // 全局快捷键被占用也走这条路径，标题不该写死成自启
-    expect(String(toasts[0]?.[0])).toContain('未生效')
-    expect(String(toasts[0]?.[1])).toContain('组策略')
-
-    // 必须回读真实状态：开关不能停在用户点的「开启」，否则界面与系统不一致
-    await waitFor(() => expect(api.getSettings).toHaveBeenCalled())
-    const last = setSettings.mock.calls.at(-1)?.[0] as Settings
-    expect(last.autostart).toBe(false)
-  })
-
-  it('没有警告时不回读状态（省一次 IPC）', async () => {
-    renderSettings()
-    fireEvent.click(screen.getByText('已关闭'))
-    await waitFor(() => expect(api.updateSettings).toHaveBeenCalled())
-    expect(api.getSettings).not.toHaveBeenCalled()
-  })
-})
-
 describe('SettingsDrawer 导出', () => {
   it('选目录后导出，toast 带条数与目录', async () => {
     const { toasts } = renderSettings()
-    fireEvent.click(screen.getByText('导出为 Markdown'))
+    fireEvent.click(screen.getByText('导出为'))
 
     await waitFor(() => expect(api.exportAll).toHaveBeenCalledWith('D:/dir'))
     expect(String(toasts.at(-1)?.[0])).toContain('已导出 12 条')
@@ -289,7 +242,7 @@ describe('SettingsDrawer 导出', () => {
   it('用户取消选目录则什么都不做', async () => {
     dlg.open.mockResolvedValue(null)
     const { toasts } = renderSettings()
-    fireEvent.click(screen.getByText('导出为 Markdown'))
+    fireEvent.click(screen.getByText('导出为'))
 
     await waitFor(() => expect(dlg.open).toHaveBeenCalled())
     expect(api.exportAll).not.toHaveBeenCalled()
@@ -299,7 +252,7 @@ describe('SettingsDrawer 导出', () => {
   it('导出失败要报错', async () => {
     api.exportAll.mockRejectedValue(new Error('没有写权限'))
     const { toasts } = renderSettings()
-    fireEvent.click(screen.getByText('导出为 Markdown'))
+    fireEvent.click(screen.getByText('导出为'))
 
     await waitFor(() => expect(String(toasts.at(-1)?.[0])).toContain('导出失败'))
   })
@@ -319,53 +272,18 @@ describe('SettingsDrawer 自动备份可见性', () => {
     renderSettings()
     await waitFor(() => expect(api.backupStatus).toHaveBeenCalled())
     expect(screen.getByText(/启动后会自动备份一份/)).toBeTruthy()
-    expect(screen.queryByText('用最近备份恢复')).toBeNull()
   })
 
-  it('有备份时显示「多久以前 · 体积 · 份数」', async () => {
+  /* v0.4.1 撤掉了「用最近备份恢复」。一条理由：它拿的是用户从没见过的
+     一份文件，点一下就把整库换掉，连文件名都看不清。真要恢复，下面
+     「从备份恢复」会让人自己选文件 —— 看得见拿的是哪一份。 */
+  it('有备份时只显示「多久以前 · 体积 · 份数」，不再提供一键恢复', async () => {
     api.backupStatus.mockResolvedValue(withLatest)
     renderSettings()
-    await waitFor(() => expect(screen.getByText('用最近备份恢复')).toBeTruthy())
-    expect(screen.getByText(/2 小时前 · 20 KB · 共 3 份/)).toBeTruthy()
-  })
-
-  it('一键恢复：先落盘、再覆盖，并走同一个二次确认', async () => {
-    // 与「从备份恢复」同一条数据路径，顺序错了一样是静默丢内容，
-    // 所以这里也断言顺序而不是「调用过」。
-    api.backupStatus.mockResolvedValue(withLatest)
-    const order: string[] = []
-    const flushPending = vi.fn().mockImplementation(async () => {
-      order.push('flush')
-    })
-    api.restoreBackup.mockImplementation(async () => {
-      order.push('restore')
-      return { noteCount: 9, autoBackup: 'D:/data/pre.nbbackup', sourceCount: 9 }
-    })
-    const yes = vi.spyOn(window, 'confirm').mockReturnValue(true)
-
-    const { onRestored } = renderSettings(settings(), flushPending)
-    fireEvent.click(await screen.findByText('用最近备份恢复'))
-
-    await waitFor(() => expect(api.restoreBackup).toHaveBeenCalledWith(withLatest.latestPath))
-    expect(order).toEqual(['flush', 'restore'])
-    expect(onRestored).toHaveBeenCalled()
-    yes.mockRestore()
-  })
-
-  it('取消确认则不落盘也不覆盖', async () => {
-    api.backupStatus.mockResolvedValue(withLatest)
-    const flushPending = vi.fn().mockResolvedValue(undefined)
-    const yes = vi.spyOn(window, 'confirm').mockReturnValue(false)
-
-    renderSettings(settings(), flushPending)
-    fireEvent.click(await screen.findByText('用最近备份恢复'))
-
-    expect(flushPending).not.toHaveBeenCalled()
-    expect(api.restoreBackup).not.toHaveBeenCalled()
-    yes.mockRestore()
+    await waitFor(() => expect(screen.getByText(/2 小时前 · 20 KB · 共 3 份/)).toBeTruthy())
+    expect(screen.queryByText('用最近备份恢复')).toBeNull()
   })
 })
-
 describe('SettingsDrawer 整库备份', () => {
   it('默认文件名带时间戳与 .nbbackup 后缀', async () => {
     renderSettings()
@@ -540,7 +458,7 @@ describe('SettingsDrawer 从备份恢复', () => {
 describe('SettingsDrawer 数据目录与 WAL', () => {
   it('打开数据目录', async () => {
     const { toasts } = renderSettings()
-    fireEvent.click(screen.getByText('打开数据目录'))
+    fireEvent.click(screen.getByTitle('打开数据目录'))
 
     await waitFor(() => expect(api.revealDataDir).toHaveBeenCalled())
     expect(toasts).toHaveLength(0)
@@ -549,7 +467,7 @@ describe('SettingsDrawer 数据目录与 WAL', () => {
   it('打开目录失败要报错', async () => {
     api.revealDataDir.mockRejectedValue(new Error('没有权限'))
     const { toasts } = renderSettings()
-    fireEvent.click(screen.getByText('打开数据目录'))
+    fireEvent.click(screen.getByTitle('打开数据目录'))
 
     await waitFor(() => expect(String(toasts.at(-1)?.[0])).toContain('无法打开目录'))
   })
@@ -609,9 +527,42 @@ describe('SettingsDrawer 全局快捷键', () => {
    *
    * 真正按下能唤出窗口属于系统级行为，只能 e2e 验，这里守的是界面契约：
    * 有输入框、有应用按钮、默认值明确、失败要如实提示。 */
-  it('显示当前生效的全局快捷键', () => {
-    const { container } = renderSettings(settings({ globalShortcut: 'Ctrl+Alt+N' }))
-    expect(container.textContent).toContain('Ctrl+Alt+N')
+  it('当前生效的快捷键就在输入框里，不再额外占一行', () => {
+    renderSettings(settings({ globalShortcut: 'Ctrl+Alt+N' }))
+    const input = screen.getByPlaceholderText('例如 Ctrl+Alt+N') as HTMLInputElement
+    expect(input.value).toBe('Ctrl+Alt+N')
+  })
+
+  /* v0.4.1：三行解释（修饰键要求、被占用怎么办、清空即关闭）收进圆感叹号。
+     这组真正要操作的只有输入框和「应用」，说明按需展开。
+     按分组标题定位而不是取第一个 .tip-i —— 设置里现在有多处圆感叹号，
+     「取第一个」会随上面新增一个而悄悄指到别人身上。 */
+  it('冗长说明收进圆感叹号，悬停才出现', () => {
+    const { container } = renderSettings()
+    expect(screen.queryByRole('tooltip')).toBeNull()
+    const secT = [...container.querySelectorAll('.sec-t')].find((n) =>
+      (n.textContent || '').includes('全局快捷键'),
+    )
+    fireEvent.mouseOver(secT!.querySelector('.tip-i')!)
+    expect(screen.getByRole('tooltip').textContent).toContain('修饰键')
+  })
+
+  /* 「字体」这一行的说明也收进了圆感叹号。
+   *
+   * 它原来是 desc：「同时作用于界面与正文」。右侧下拉框 max-width 230px，
+   * 抽屉 400px，留给左侧只有 110px —— 那句话刚好折成两行，左侧文字块
+   * 比右侧控件高，一行里两个元素就对不齐了（实测 descLines=2）。
+   * 这条守的是「说明既还在、又不再占版面」。 */
+  it('字体说明挂在标签后的圆感叹号上，不再单独占一行', () => {
+    const { container } = renderSettings()
+    const row = [...container.querySelectorAll('.row')].find(
+      (r) => (r.querySelector('.lbl')?.textContent || '').includes('字体'),
+    )
+    expect(row).toBeTruthy()
+    // 左侧只剩标签本身，没有第二行说明
+    expect(row!.querySelector('.desc')).toBeNull()
+    fireEvent.mouseOver(row!.querySelector('.lbl .tip-i')!)
+    expect(screen.getByRole('tooltip').textContent).toContain('同时作用于界面与正文')
   })
 
   it('提供可编辑的输入框和「应用」按钮', () => {

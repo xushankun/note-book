@@ -12,9 +12,17 @@
  *  反而绑了一个低频动作（想确认「这句话在正文哪里」）。结果是想勾选时
  *  必须精确瞄准小方块，点偏一点抽屉就关了、视线被拽走。
  *
- *  现在改成「整行可点 = 勾选」—— 这也是所有待办应用的一致手势。
- *  跳转没有删掉，只是降级成悬停出现的显式按钮：它确实是真需求，
- *  但不该占据主点击区。
+ *  所以整行可点 = 勾选 —— 这也是所有待办应用的一致手势。
+ *
+ *  v0.4.1 又把行内最后两个图标（复制 / 定位）撤掉了。理由有两条：
+ *
+ *   1. 它们常驻占位，让文字区少了 44px。在一个 400px 宽的抽屉里，
+ *      长待办因此更早被挤到第三行；而看全文恰恰是这个抽屉的主要用途。
+ *   2. 两个动作都低频，且都有更顺手的替代：复制可以选中文字 Ctrl+C，
+ *      定位在关掉抽屉后正文就在旁边。为了它们牺牲常驻的阅读宽度不划算。
+ *
+ *  于是行内只剩「勾选框 + 文字」：文字最多两行，超出省略；
+ *  鼠标停在该行时，按行位置浮出气泡显示全文（见 maybeTip）。
  *
  *  ===== 位置：勾选前后都不动 =====
  *
@@ -32,24 +40,21 @@
 
 import { useMemo } from 'react'
 import { parseTodos, toggleTodo } from '../lib/text'
-import { Drawer } from './Overlays'
-import { IconCheck, IconCopy, IconLocate } from './icons'
+import { Drawer, TipBubble, useTip } from './Overlays'
+import { IconCheck } from './icons'
 
 interface Props {
   /** 当前正文。抽屉不持有状态，改完往上抛。 */
   draft: string
   onChange: (next: string) => void
-  /** 点「定位」：跳到正文对应行。 */
-  onJumpToLine: (line: number) => void
   onClose: () => void
-  /** 复制某条待办的文字（不带 `- [ ] ` 前缀）。 */
-  onCopy?: (text: string) => void
 }
 
-export function TodoDrawer({ draft, onChange, onJumpToLine, onClose, onCopy }: Props) {
+export function TodoDrawer({ draft, onChange, onClose }: Props) {
   // 只解析、不排序：顺序恒等于正文顺序，见文件头「位置：勾选前后都不动」
   const todos = useMemo(() => parseTodos(draft), [draft])
   const done = todos.filter((t) => t.done).length
+  const { tip, show, hide } = useTip()
 
   /** 整行点击 = 切换勾选。
    *
@@ -57,6 +62,21 @@ export function TodoDrawer({ draft, onChange, onJumpToLine, onClose, onCopy }: P
    *  否则「点到缝里没反应」又变回需要瞄准的老问题。
    */
   const rowToggle = (line: number, next: boolean) => onChange(toggleTodo(draft, line, next))
+
+  /** 只给「真被截断」的行出提示。
+   *
+   *  两行以内的待办整条都看得见，再盖一个同样的气泡只是噪声；
+   *  而出省略号恰恰意味着用户看不到全文，这里是唯一能确认的办法。
+   *
+   *  判据用 scrollHeight/clientHeight 而不是字数：宽度、字号、中英文混排
+   *  都会影响换行，只有量一次才准。气泡挂在该行上，跟着行走 ——
+   *  抽屉里可能同时有好几条被截断，固定角落的提示说不清是哪一条。
+   */
+  const maybeTip = (row: HTMLElement, text: string) => {
+    const label = row.querySelector<HTMLElement>('.todo-label')
+    if (!label) return
+    if (label.scrollHeight > label.clientHeight + 1) show(row, text)
+  }
 
   return (
     <Drawer
@@ -86,78 +106,46 @@ export function TodoDrawer({ draft, onChange, onJumpToLine, onClose, onCopy }: P
           </div>
         </div>
       ) : (
-        todos.map((t) => {
-          const label = t.text || '（空）'
-          return (
-            <div
-              className={`todo-item${t.done ? ' done' : ''}`}
-              key={t.line}
-              // 行容器可点 = 整行切换。勾选框与文字都只做展示，
-              // 事件冒泡到这一层统一处理，不重复绑定。
-              onClick={() => rowToggle(t.line, !t.done)}
-              // 键盘等价：Enter / 空格 也能切。role + tabIndex 给它焦点态，
-              // 否则这个抽屉里没有纯键盘操作的入口。
-              role="checkbox"
-              aria-checked={t.done}
-              // 显式可访问名。
-              //
-              // role="checkbox" 的默认可访问名会把**所有后代文本**拼进来，
-              // 于是这一行被读成「买牛奶 复制这一条 跳到正文这一行」——
-              // 听起来像这一项叫「复制这一条」。实测（Accessibility.getFullAXTree）
-              // 确认过这个拼接行为，加 aria-label 后名字变成纯「买牛奶」，
-              // 而两个次要动作仍然在无障碍树里（没被牺牲掉）。
-              aria-label={label}
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault()
-                  rowToggle(t.line, !t.done)
-                }
-              }}
-              title={t.done ? '点击标记为未完成' : '点击标记为完成'}
-            >
-              <span className={`todo-box${t.done ? ' done' : ''}`} aria-hidden="true">
-                <IconCheck />
-              </span>
-              <span className="todo-label">{label}</span>
-              {/* 悬停才出现的两个次要动作。
-                  用 span + role=button 而不是 button：外层已经是 role=checkbox，
-                  里面再嵌 button，「点到按钮」与「点到行」在事件和焦点上会打架。
-                  这里显式 stopPropagation，语义与行为都清楚。
-                  tabIndex=-1：键盘用户用 Enter/空格 勾选就够了，
-                  把这两个塞进 Tab 序列只会让「勾下一项」多按两次 Tab。 */}
-              <span className="todo-acts">
-                <span
-                  className="todo-act"
-                  role="button"
-                  tabIndex={-1}
-                  title="复制这一条"
-                  aria-label="复制这一条"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    onCopy?.(label)
-                  }}
-                >
-                  <IconCopy size={14} />
+        // onWheel 收起气泡：气泡是 fixed 定位，行滚走了它会留在原地，
+        // 变成一个和内容对不上的浮块。
+        <div className="todo-list" onWheel={hide}>
+          {todos.map((t) => {
+            const label = t.text || '（空）'
+            return (
+              <div
+                className={`todo-item${t.done ? ' done' : ''}`}
+                key={t.line}
+                // 行容器可点 = 整行切换。勾选框与文字都只做展示，
+                // 事件冒泡到这一层统一处理，不重复绑定。
+                onClick={() => rowToggle(t.line, !t.done)}
+                // 键盘等价：Enter / 空格 也能切。role + tabIndex 给它焦点态，
+                // 否则这个抽屉里没有纯键盘操作的入口。
+                role="checkbox"
+                aria-checked={t.done}
+                // 显式可访问名。role="checkbox" 的默认可访问名会把所有后代
+                // 文本拼进来，不加这条这一行会被读成「买牛奶 点击标记为完成」。
+                aria-label={label}
+                tabIndex={0}
+                onMouseEnter={(e) => maybeTip(e.currentTarget, label)}
+                onMouseLeave={hide}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    rowToggle(t.line, !t.done)
+                  }
+                }}
+              >
+                <span className={`todo-box${t.done ? ' done' : ''}`} aria-hidden="true">
+                  <IconCheck />
                 </span>
-                <span
-                  className="todo-act"
-                  role="button"
-                  tabIndex={-1}
-                  title="跳到正文这一行"
-                  aria-label="跳到正文这一行"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    onJumpToLine(t.line)
-                  }}
-                >
-                  <IconLocate size={14} />
-                </span>
-              </span>
-            </div>
-          )
-        })
+                <span className="todo-label">{label}</span>
+              </div>
+            )
+          })}
+        </div>
       )}
+      <TipBubble tip={tip} />
     </Drawer>
   )
 }
+

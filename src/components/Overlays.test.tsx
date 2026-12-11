@@ -246,6 +246,41 @@ describe('Row 行', () => {
     const { container } = render(<Row label="主题" desc="跟随系统" />)
     expect(container.querySelector('.desc')?.classList.contains('mono')).toBe(false)
   })
+
+  /* info 是把说明挪出 desc 的通道。
+   *
+   * 起因是「字体」那一行：右侧下拉框 max-width 230px，抽屉 400px，
+   * 留给左侧只有 110px，「同时作用于界面与正文」正好折成两行，左侧文字块
+   * 比右侧控件高，整行就没法对齐（实测 descLines 从 2 变 0）。
+   * 所以这里要保证两件事：说明还在（只是换了载体），且不再占一行。 */
+  it('info 挂成标签后的圆感叹号，不再占一行', () => {
+    const { container } = render(<Row label="字体" info="同时作用于界面与正文" />)
+    const lbl = container.querySelector('.lbl')
+    expect(lbl?.textContent).toContain('字体')
+    // 不再有 .desc 那一行
+    expect(container.querySelector('.desc')).toBeNull()
+    // 图标与标签同在一个 .lbl 里，才会跟文字垂直居中
+    expect(lbl?.querySelector('.tip-i')).toBeTruthy()
+  })
+
+  it('Row 的 info 悬停才出气泡，键盘聚焦同样能看', () => {
+    const { container } = render(<Row label="字体" info="同时作用于界面与正文" />)
+    expect(screen.queryByRole('tooltip')).toBeNull()
+
+    fireEvent.mouseOver(container.querySelector('.lbl .tip-i')!)
+    expect(screen.getByRole('tooltip').textContent).toContain('同时作用于界面与正文')
+    fireEvent.mouseLeave(container.querySelector('.lbl .tip-i')!)
+    expect(screen.queryByRole('tooltip')).toBeNull()
+
+    // 纯键盘用户也要能读到：Tab 到这里聚焦即展开
+    fireEvent.focus(container.querySelector('.lbl .tip-i')!)
+    expect(screen.getByRole('tooltip').textContent).toContain('同时作用于界面与正文')
+  })
+
+  it('不传 info 时不渲染圆感叹号', () => {
+    const { container } = render(<Row label="主题" />)
+    expect(container.querySelector('.tip-i')).toBeNull()
+  })
 })
 
 describe('Toast 与 ToastWrap', () => {
@@ -372,10 +407,15 @@ describe('ContextMenu 右键菜单', () => {
 describe('RemindPop 提醒浮层', () => {
   const anchor = { x: 400, y: 300, w: 32 }
 
-  it('列出快捷选项，每项带具体时间', () => {
+  /* v0.4.1 重做的两件事，这个 describe 主要守它们：
+   *
+   *   1. 日期与时刻是**两个**输入框，只选了日期不算数 ——
+   *      原来 change 即确认，用户点完日历浮层就关了，时刻永远没机会选。
+   *   2. 确认必须显式：点「确定」或回车。中间态能一直存着。
+   */
+  it('列出快捷选项，每项带具体时刻', () => {
     render(<RemindPop anchor={anchor} current={null} onPick={vi.fn()} onClose={vi.fn()} />)
-    expect(screen.getByText('什么时候提醒')).toBeTruthy()
-    // 快捷项形如「今晚 20:00」，右侧浮着 fmtDateTime
+    expect(screen.getByText('提醒我')).toBeTruthy()
     expect(screen.getByText(/今晚/)).toBeTruthy()
     expect(screen.getByText(/明早/)).toBeTruthy()
   })
@@ -389,6 +429,94 @@ describe('RemindPop 提醒浮层', () => {
     const ts = onPick.mock.calls[0]?.[0] as number
     expect(typeof ts).toBe('number')
     expect(ts).toBeGreaterThan(Date.now())
+  })
+
+  it('日期与时刻是两个独立输入框', () => {
+    const { container } = render(
+      <RemindPop anchor={anchor} current={null} onPick={vi.fn()} onClose={vi.fn()} />,
+    )
+    expect(container.querySelector('input[type="date"]')).toBeTruthy()
+    expect(container.querySelector('input[type="time"]')).toBeTruthy()
+  })
+
+  it('只改日期不回调 —— 这正是旧版把浮层关掉的 bug', () => {
+    const onPick = vi.fn()
+    const { container } = render(
+      <RemindPop anchor={anchor} current={null} onPick={onPick} onClose={vi.fn()} />,
+    )
+    fireEvent.change(container.querySelector('input[type="date"]')!, {
+      target: { value: '2027-03-05' },
+    })
+    expect(onPick).not.toHaveBeenCalled()
+  })
+
+  it('只改时刻也不回调', () => {
+    const onPick = vi.fn()
+    const { container } = render(
+      <RemindPop anchor={anchor} current={null} onPick={onPick} onClose={vi.fn()} />,
+    )
+    fireEvent.change(container.querySelector('input[type="time"]')!, { target: { value: '09:30' } })
+    expect(onPick).not.toHaveBeenCalled()
+  })
+
+  it('日期 + 时刻都选好，点「确定」才回调，且用本地时间拼', () => {
+    const onPick = vi.fn()
+    const { container } = render(
+      <RemindPop anchor={anchor} current={null} onPick={onPick} onClose={vi.fn()} />,
+    )
+    fireEvent.change(container.querySelector('input[type="date"]')!, {
+      target: { value: '2027-03-05' },
+    })
+    fireEvent.change(container.querySelector('input[type="time"]')!, { target: { value: '09:30' } })
+
+    expect(onPick).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('确定'))
+
+    expect(onPick).toHaveBeenCalledTimes(1)
+    expect(onPick.mock.calls[0]?.[0]).toBe(new Date('2027-03-05T09:30').getTime())
+  })
+
+  it('输入框里按回车等同于点确定', () => {
+    const onPick = vi.fn()
+    const { container } = render(
+      <RemindPop anchor={anchor} current={null} onPick={onPick} onClose={vi.fn()} />,
+    )
+    fireEvent.change(container.querySelector('input[type="date"]')!, {
+      target: { value: '2027-03-05' },
+    })
+    fireEvent.change(container.querySelector('input[type="time"]')!, { target: { value: '09:30' } })
+    fireEvent.keyDown(container.querySelector('input[type="time"]')!, { key: 'Enter' })
+    expect(onPick).toHaveBeenCalledTimes(1)
+  })
+
+  it('时间已经过去时「确定」不可用，并说明原因', () => {
+    // 一确认就立刻弹通知，用户想要的显然是下一个时间点
+    const onPick = vi.fn()
+    const { container } = render(
+      <RemindPop anchor={anchor} current={null} onPick={onPick} onClose={vi.fn()} />,
+    )
+    fireEvent.change(container.querySelector('input[type="date"]')!, {
+      target: { value: '2000-01-01' },
+    })
+    fireEvent.change(container.querySelector('input[type="time"]')!, { target: { value: '09:30' } })
+
+    const ok = screen.getByText('确定').closest('button')!
+    expect(ok.disabled).toBe(true)
+    expect(screen.getByText('这个时间已经过去')).toBeTruthy()
+    fireEvent.click(ok)
+    expect(onPick).not.toHaveBeenCalled()
+  })
+
+  it('时刻被清空时「确定」不可用（避免拼出 Invalid Date）', () => {
+    const onPick = vi.fn()
+    const { container } = render(
+      <RemindPop anchor={anchor} current={null} onPick={onPick} onClose={vi.fn()} />,
+    )
+    fireEvent.change(container.querySelector('input[type="time"]')!, { target: { value: '' } })
+    const ok = screen.getByText('确定').closest('button')!
+    expect(ok.disabled).toBe(true)
+    fireEvent.click(ok)
+    expect(onPick).not.toHaveBeenCalled()
   })
 
   it('没有已设提醒时不显示「清除」', () => {
@@ -405,25 +533,11 @@ describe('RemindPop 提醒浮层', () => {
     expect(onPick).toHaveBeenCalledWith(null)
   })
 
-  it('自定义时间输入回调时间戳', () => {
-    const onPick = vi.fn()
-    const { container } = render(
-      <RemindPop anchor={anchor} current={null} onPick={onPick} onClose={vi.fn()} />,
-    )
-    const input = container.querySelector('input[type="datetime-local"]') as HTMLInputElement
-    fireEvent.change(input, { target: { value: '2027-01-01T09:30' } })
-    expect(onPick).toHaveBeenCalledTimes(1)
-    expect(typeof onPick.mock.calls[0]?.[0]).toBe('number')
-  })
-
-  it('非法时间不回调（避免写入 NaN）', () => {
-    const onPick = vi.fn()
-    const { container } = render(
-      <RemindPop anchor={anchor} current={null} onPick={onPick} onClose={vi.fn()} />,
-    )
-    const input = container.querySelector('input[type="datetime-local"]') as HTMLInputElement
-    fireEvent.change(input, { target: { value: '' } })
-    expect(onPick).not.toHaveBeenCalled()
+  it('Esc 关闭', () => {
+    const onClose = vi.fn()
+    render(<RemindPop anchor={anchor} current={null} onPick={vi.fn()} onClose={onClose} />)
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(onClose).toHaveBeenCalledTimes(1)
   })
 
   it('点外面关闭，点提醒按钮本身不关（否则会关掉刚打开的浮层）', () => {
@@ -444,5 +558,62 @@ describe('RemindPop 提醒浮层', () => {
 
     fireEvent.mouseDown(document.body)
     expect(onClose).toHaveBeenCalledTimes(1)
+  })
+})
+
+/* 悬停气泡的方向。
+ *
+ * 这是「提示到底该往上还是往下」这个问题唯一能自动化验证的地方：
+ * 方向错的时候界面不会报错，只是气泡盖住了它本该解释的那一行 ——
+ * 而 e2e 里只能看截图，说不清「这个位置对不对」。
+ *
+ * jsdom 没有布局，getBoundingClientRect 恒返回全 0。所以这里给锚点
+ * 桩一个 rect，再读渲染出来的 style 反推方向：
+ *   below → 不带 transform（normal 流，从 top 往下长）
+ *   上方  → translateY(-100%)，把自身整体抬到锚点之上
+ */
+describe('InfoTip 气泡方向', () => {
+  const stubRect = (el: Element, rect: Partial<DOMRect>) => {
+    el.getBoundingClientRect = () =>
+      ({ top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, ...rect }) as DOMRect
+  }
+
+  it('默认挂在锚点下方', () => {
+    const { container } = render(<Row label="字体" info="说明" />)
+    const anchor = container.querySelector('.lbl .tip-i')!
+    stubRect(anchor, { top: 100, bottom: 116, left: 40, right: 56 })
+
+    fireEvent.mouseOver(anchor)
+    const bub = screen.getByRole('tooltip')
+    // 下方：top 落在锚点底边之下，且不靠 transform 抬升
+    expect(parseInt(bub.style.top, 10)).toBe(122)
+    expect(bub.style.transform).toBe('')
+  })
+
+  it('下方放不下才翻到上方', () => {
+    const { container } = render(<Row label="字体" info="说明" />)
+    const anchor = container.querySelector('.lbl .tip-i')!
+    // 窗口高度在 jsdom 里是可写的，摆一个「锚点贴着底边」的场景
+    const prev = window.innerHeight
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 600 })
+    stubRect(anchor, { top: 560, bottom: 576, left: 40, right: 56 })
+
+    fireEvent.mouseOver(anchor)
+    const bub = screen.getByRole('tooltip')
+    expect(bub.style.transform).toBe('translateY(-100%)')
+
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: prev })
+  })
+
+  it('锚点贴着右边缘时把气泡夹回窗口内', () => {
+    const { container } = render(<Row label="字体" info="说明" />)
+    const anchor = container.querySelector('.lbl .tip-i')!
+    stubRect(anchor, { top: 100, bottom: 116, left: 880, right: 896 })
+
+    fireEvent.mouseOver(anchor)
+    const bub = screen.getByRole('tooltip')
+    // 880 起会伸出窗外，夹到 innerWidth - 240 - 8 之内
+    expect(parseInt(bub.style.left, 10)).toBeLessThanOrEqual(window.innerWidth - 240 - 8)
+    expect(parseInt(bub.style.left, 10)).toBeGreaterThanOrEqual(8)
   })
 })

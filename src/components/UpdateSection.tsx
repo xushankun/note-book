@@ -27,6 +27,7 @@ import type { DownloadProgress, PendingUpdate, UpdateCheck } from '../types'
 import { EVENT_UPDATE_PROGRESS } from '../types'
 import type { Store } from '../hooks/useStore'
 import { IconDownload } from './icons'
+import { InfoTip } from './Overlays'
 
 interface Props {
   store: Store
@@ -314,42 +315,53 @@ export function UpdateSection({ store, currentVersion, flushPending }: Props) {
 
   const busy = phase === 'downloading' || phase === 'installing' || phase === 'checking'
 
+  /* 版本号下面那行状态。
+   *
+   * 只在「真有事要说」时才有一点内容 —— 这一行是整个关于区唯一的常驻文案，
+   * 每多一句都要长期占着版面：
+   *   - 刚查过且已最新：说清「什么时候查的」，比「无需更新」有用
+   *     （后者是同一句话的重复，用户看完标签就知道）
+   *   - 有待安装：给出版本号，让人不必展开面板就知道差多少
+   *   - 其余（含没查过）：留空。空状态不写「尚未检查」这类无操作性的废话。
+   */
+  const stateLine =
+    phase === 'upToDate'
+      ? '已是最新版本'
+      : phase === 'ready' && pending
+        ? `v${pending.version} 已下载，等待安装`
+        : phase === 'available' && check
+          ? `发现 v${check.latest}`
+          : ''
+
   return (
-    <div className="upd-sec">
-      {/* ---- 版本行 ---- */}
-      <div className="row">
-        <div>
-          <div className="lbl">当前版本</div>
-          <div className="desc">
+    <div className="upd">
+      {/* ---- 版本行：大字版本号 + 状态副行，右侧一个安静的「检查更新」----
+          原来这里是「当前版本 / v0.4.0」两行文字加一个实心按钮，说的都是
+          同一个数字；而「关于」这一组真正要回答的只有两件事：我现在是哪一版、
+          有没有新版。所以压成一行标题 + 一行状态，按钮退成 ghost。
+          状态副行常驻（而不是只在检查后出现），空的时候也不写「尚未检查」——
+          那句话没有任何可操作性，写了只是让版面多一行灰字。 */}
+      <div className="upd-head">
+        <div className="upd-head-main">
+          <div className="upd-ver">
             {currentVersion ? `v${currentVersion}` : '—'}
-            {pending ? ` · 已下载 v${pending.version}` : ''}
+            {/* 校验说明放在版本号旁边而不是脚注：它是「为什么可以放心点」
+                的理由，跟版本号绑在一起读才顺。 */}
+            <InfoTip text="更新包会做 SHA256 与数字签名双重校验，校验不通过不会安装。安装时应用会自动关闭并重新启动，便笺数据不受影响。" />
           </div>
+          <div className="upd-state">{stateLine}</div>
         </div>
-        <button className="btn" disabled={busy} onClick={() => void doCheck()}>
+        <button className="btn ghost upd-check" disabled={busy} onClick={() => void doCheck()}>
           {phase === 'checking' ? '检查中…' : '检查更新'}
         </button>
       </div>
-
-      {/* ---- 已是最新 ---- */}
-      {phase === 'upToDate' && check && (
-        <div className="upd-panel upd-ok">
-          <div className="upd-title">
-            已是最新版本
-            <span className="upd-tag">v{check.current}</span>
-          </div>
-          <div className="upd-sub">当前已是最新版本，无需更新。</div>
-        </div>
-      )}
 
       {/* ---- 发现新版本（未下载）---- */}
       {phase === 'available' && check && (
         <div className="upd-panel">
           <div className="upd-title">
-            发现新版本
-            <span className="upd-tag new">v{check.latest}</span>
-          </div>
-          <div className="upd-sub">
-            当前 v{check.current} · 安装包 {mb(check.size)}
+            有新版 <span className="upd-tag new">v{check.latest}</span>
+            <span className="upd-size">{mb(check.size)}</span>
           </div>
           <NotesBody text={check.notes} />
           <div className="upd-actions">
@@ -385,26 +397,23 @@ export function UpdateSection({ store, currentVersion, flushPending }: Props) {
       {phase === 'ready' && pending && (
         <div className="upd-panel upd-ready">
           <div className="upd-title">
-            v{pending.version} 已下载
-            <span className="upd-tag new">待安装</span>
-          </div>
-          <div className="upd-sub">
-            安装包 {mb(pending.size)} 已保存在本地，随时可以安装。
+            v{pending.version} 已就绪
+            <span className="upd-size">{mb(pending.size)}</span>
           </div>
           {pending.notes && <NotesBody text={pending.notes} />}
           <div className="upd-actions">
-            <button className="btn" onClick={() => void doInstall()}>
+            <button className="btn primary" onClick={() => void doInstall()}>
               立即更新
             </button>
+            {/* 「暂不更新」和「删除安装包」原来都是 btn/ghost，三个按钮并排
+                长得一样重。现在留一个主操作，其余两件低频事收进次级：
+                跳过只是关掉这个面板，删包是真正的丢弃，用 danger 区分。 */}
             <button className="btn ghost" onClick={postpone}>
               暂不更新
             </button>
-            <button className="btn ghost" onClick={() => void discard()}>
+            <button className="btn ghost upd-discard" onClick={() => void discard()}>
               删除安装包
             </button>
-          </div>
-          <div className="upd-hint">
-            点「立即更新」后应用会自动关闭、完成安装并重新启动，稍等一下就是新版本。便笺数据不受影响。
           </div>
         </div>
       )}
@@ -413,23 +422,17 @@ export function UpdateSection({ store, currentVersion, flushPending }: Props) {
       {phase === 'installing' && (
         <div className="upd-panel upd-ok">
           <div className="upd-title">正在安装…</div>
-          <div className="upd-sub">
-            应用会自动关闭完成安装，然后自己重新启动，稍等一下就好。
-          </div>
+          <div className="upd-sub">应用会自动关闭并重启，便笺数据不受影响。</div>
         </div>
       )}
 
       {/* ---- 安装被外部打断（多半是安全软件） ---- */}
       {phase === 'blocked' && pending && (
         <div className="upd-panel upd-err">
-          <div className="upd-title">安装没能开始</div>
+          <div className="upd-title">安装被拦下了</div>
           <div className="upd-sub">
-            安装程序刚启动就退出了。最常见的原因是安全软件（360、火绒等）
-            把「未签名的安装包替换程序文件」当成可疑行为拦了下来。
-          </div>
-          <div className="upd-hint">
-            处理办法：在安全软件的弹窗里选择「允许」，或先把本程序加入信任区；
-            然后回到这里再点一次「立即更新」。便笺数据不受影响，安装包仍在本地。
+            安装程序刚启动就退出，多半是安全软件把「未签名的安装包替换程序文件」
+            当成可疑行为。在它的弹窗里选「允许」，或把本程序加进信任区，再重试。
           </div>
           <div className="upd-actions">
             <button className="btn" onClick={() => void doInstall()}>
@@ -445,7 +448,7 @@ export function UpdateSection({ store, currentVersion, flushPending }: Props) {
       {/* ---- 错误 ---- */}
       {error && (
         <div className="upd-panel upd-err">
-          <div className="upd-title">出错了</div>
+          <div className="upd-title">检查更新失败</div>
           <div className="upd-sub" style={{ whiteSpace: 'pre-wrap' }}>
             {error}
           </div>
@@ -456,10 +459,6 @@ export function UpdateSection({ store, currentVersion, flushPending }: Props) {
           </div>
         </div>
       )}
-
-      <div className="upd-hint" style={{ marginTop: 8 }}>
-        更新包会做 SHA256 与数字签名双重校验，校验不通过不会安装。
-      </div>
     </div>
   )
 }

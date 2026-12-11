@@ -11,7 +11,7 @@ import type { BackupStatus, FontFamily, FontSize, ThemeMode } from '../types'
 import { FONT_OPTIONS, customFamilyName, customFontValue } from '../lib/fonts'
 import { PRESET_HELP, detectablePresets, presetAvailable } from '../lib/fontDetect'
 import type { Store } from '../hooks/useStore'
-import { Drawer, Row, Seg } from './Overlays'
+import { Drawer, InfoTip, Row, Seg } from './Overlays'
 import { IconDownload, IconFolder, ICON } from './icons'
 import { UpdateSection } from './UpdateSection'
 
@@ -70,15 +70,14 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
     const merged = { ...settings, ...next }
     actions.setSettings(merged)
     try {
-      // 返回非空字符串表示「设置已存，但自启没写成」，如实提示而不是假装成功
+      // 返回非空字符串表示「设置已存，但有一项没生效」（目前只剩全局快捷键被占用）
       const warn = await api.updateSettings(merged)
       if (warn) {
         actions.toast('设置已保存，但有一项未生效', warn)
-        // 回填真实状态，避免开关显示与系统不一致
+        // 回填真实状态：热键注册失败时后端会把库里的值退回旧键，
+        // 界面若还显示新键，用户会以为改好了。
         const real = await api.getSettings()
-        actions.setSettings({ ...merged, autostart: real.autostart })
-        // 全局快捷键被占用的场景：输入框要退回真实生效的那个键，
-        // 否则用户以为已经改成了新的
+        actions.setSettings(real)
         setShortcutDraft(real.globalShortcut)
       }
     } catch (e) {
@@ -87,7 +86,7 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
   }
 
   /** 应用全局快捷键。与 patch 分开：这条路径失败时必须把输入框还原，
-   *  而 patch 里失败只需回填 autostart。 */
+   *  而 patch 里失败只需回填真实设置。 */
   const saveShortcut = async () => {
     const next = shortcutDraft.trim()
     if (next === settings.globalShortcut) return
@@ -208,39 +207,6 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
     }
   }
 
-  /** 一键回到最近一份自动备份。
-   *
-   *  为什么单独给一个入口：自动备份目录在 `%LOCALAPPDATA%` 深处，
-   *  让用户「自己去找那个文件再选回来」等于没做这个功能。
-   */
-  const restoreLatest = async () => {
-    const path = bk?.latestPath
-    if (!path) return
-    const yes = window.confirm(
-      `恢复会用最近一份自动备份覆盖当前所有便笺。\n\n${bk?.latestName ?? ''}\n\n` +
-        '恢复前会自动把当前数据另存一份，可随时退回。继续吗？',
-    )
-    if (!yes) return
-
-    setBusy('restore')
-    try {
-      await flushPending()
-      const r = await api.restoreBackup(path)
-      const info = await api.appInfo()
-      actions.setInfo(info)
-      actions.toast(
-        `已恢复 ${r.noteCount} 条`,
-        `恢复前数据已备份到 ${r.autoBackup.split(/[\\/]/).pop()}`,
-      )
-      onRestored()
-      void refreshBackup()
-    } catch (e) {
-      actions.toast('恢复失败', String(e))
-    } finally {
-      setBusy(null)
-    }
-  }
-
   const reveal = async () => {
     try {
       await api.revealDataDir()
@@ -332,7 +298,14 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
             onChange={(v) => void patch({ fontSize: v })}
           />
         </Row>
-        <Row label="字体" desc="同时作用于界面与正文">
+        {/* 「字体」这一行右侧是 max-width:230px 的下拉框，留给标签的只有
+            一百来像素 —— "同时作用于界面与正文" 刚好卡在折两行的临界值上，
+            折了之后左边的文字块比右边的控件高，两者在一条基线上就别扭。
+            这句说明本身也属于"看一次就够了"，收进圆感叹号。 */}
+        <Row
+          label="字体"
+          info="同时作用于界面与正文。选项里标「需自行安装」的那几种，本机没装时会静默回退到系统字体。"
+        >
           {/* 用下拉而不是 Seg：选项横排放不下，且字体名长度差异大。
               选项里带「需自行安装」的标注 —— 那几种没装时会静默回退到
               系统字体，不提前说一句用户会当成设置失效。
@@ -425,46 +398,19 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
       </div>
 
       <div className="sec">
-        <div className="sec-t">行为</div>
-        <Row label="开机自动启动" desc="登录 Windows 后在托盘静默启动，不弹窗">
-          <button
-            className={`btn${settings.autostart ? '' : ' ghost'}`}
-            onClick={() => void patch({ autostart: !settings.autostart })}
-          >
-            {settings.autostart ? '已开启' : '已关闭'}
-          </button>
-        </Row>
-        <Row
-          label="丢弃空白草稿"
-          desc="新建后一个字没写就切走时，不把它留在列表里"
-        >
-          <button
-            className={`btn${settings.dropEmptyDraft ? '' : ' ghost'}`}
-            onClick={() => void patch({ dropEmptyDraft: !settings.dropEmptyDraft })}
-          >
-            {settings.dropEmptyDraft ? '已开启' : '已关闭'}
-          </button>
-        </Row>
-      </div>
-
-      <div className="sec">
-        <div className="sec-t">全局快捷键</div>
-        {/* 这是唯一一个"按了之后全系统都能唤出"的开关，
-            所以单独成组，不混在「行为」里当一行。
-            输入框而不是录制按钮：录制要处理修饰键单独按下、组合键回显、
-            非法组合拒绝，一套做下来比手输更容易出错，而用户要写的
-            本来就只是 "Ctrl+Alt+N" 这么几个字符。 */}
-        <Row
-          label="唤出窗口"
-          desc="在任何程序里按下都把便笺叫到前台；清空则关闭"
-        >
-          <span className="val">
-            <kbd>{settings.globalShortcut || '未设置'}</kbd>
-          </span>
-        </Row>
+        <div className="sec-t">
+          全局快捷键
+          {/* 说明收进圆感叹号：这组真正要操作的只有输入框和「应用」，
+              原来那三行解释会把下面的「数据」直接顶出屏幕。
+              输入框而不是录制按钮：录制要处理修饰键单独按下、组合键回显、
+              非法组合拒绝，一套做下来比手输更容易出错，而用户要写的
+              本来就只是 "Ctrl+Alt+N" 这么几个字符。 */}
+          <InfoTip text="在任何程序里按下都能把便笺叫到前台；清空输入框即关闭。需要至少一个修饰键（Ctrl / Alt / Shift / Win）。提示「已被占用」说明别的软件注册了同一个组合，换一个即可。" />
+        </div>
         <div className="keycap-row">
           <input
             className="text-input"
+            aria-label="全局快捷键"
             value={shortcutDraft}
             placeholder="例如 Ctrl+Alt+N"
             spellCheck={false}
@@ -485,21 +431,23 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
             应用
           </button>
         </div>
-        <div className="sec-foot">
-          需要至少一个修饰键（Ctrl / Alt / Shift / Win）。若提示「已被其他软件占用」，
-          换个组合即可 —— 这类冲突很常见，微信、QQ 音乐都注册过全局热键。
-        </div>
       </div>
 
       <div className="sec">
-        <div className="sec-t">数据</div>
+        <div className="sec-t">
+          数据
+          <InfoTip text="导出为 Markdown：每条便笺写成一个 .md 文件，存到你选的目录。整库备份是单个 .nbbackup 文件，可从它恢复。" />
+        </div>
         <Row label="便笺条数" desc={info?.dbPath} descMono>
           <span className="val">{info ? `${info.noteCount} 条` : '—'}</span>
         </Row>
         {/* 自动备份的可见性。
             静默的后台机制最容易被误认为「根本没在跑」，所以把最近一份的
             时间与大小摆出来，用户才有办法自己判断数据有没有被照看。
-            一份都没有时不写「未备份」这种吓人的词，而是说明它会在启动后自动做。 */}
+            一份都没有时不写「未备份」这种吓人的词，而是说明它会在启动后自动做。
+            v0.4.1 起这一行只显示状态，右侧不再挂「用最近备份恢复」：
+            它会拿一份用户没见过的文件覆盖整库，风险大于收益；真要恢复，
+            下面的「从备份恢复」让人先选文件，看得见自己拿的是哪一份。 */}
         <Row
           label="自动备份"
           desc={
@@ -507,23 +455,11 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
               ? `${fmtAge(bk.latestAt)} · ${((bk.latestSize ?? 0) / 1024).toFixed(0)} KB · 共 ${bk.count} 份`
               : '启动后会自动备份一份，保留最近 7 份'
           }
-        >
-          {bk?.latestPath ? (
-            <button
-              className="btn ghost"
-              disabled={busy !== null}
-              onClick={() => void restoreLatest()}
-            >
-              {busy === 'restore' ? '恢复中…' : '用最近备份恢复'}
-            </button>
-          ) : (
-            <span className="val">—</span>
-          )}
-        </Row>
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+        />
+        <div className="act-row">
           <button className="btn" disabled={busy !== null} onClick={() => void exportAll()}>
             <IconDownload size={ICON.sm} />
-            {busy === 'export' ? '导出中…' : '导出为 Markdown'}
+            {busy === 'export' ? '导出中…' : '导出为'}
           </button>
           <button className="btn" disabled={busy !== null} onClick={() => void backup()}>
             {busy === 'backup' ? '备份中…' : '整库备份'}
@@ -531,9 +467,10 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
           <button className="btn ghost" disabled={busy !== null} onClick={() => void restore()}>
             {busy === 'restore' ? '恢复中…' : '从备份恢复'}
           </button>
-          <button className="btn ghost" onClick={() => void reveal()}>
-            <IconFolder size={ICON.sm} />
-            打开数据目录
+          {/* 目录只是一个「去系统里看看」的入口，不是动作。文字占了一整块
+              版面却只被点过一两次，收成图标，说明走 title / aria-label。 */}
+          <button className="icon-btn" title="打开数据目录" aria-label="打开数据目录" onClick={() => void reveal()}>
+            <IconFolder size={ICON.md} />
           </button>
         </div>
       </div>
@@ -567,10 +504,6 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
         <Row label="调整顺序" desc="在列表里按住任意一条上下拖动">
           <span className="val">拖动</span>
         </Row>
-        <div className="sec-foot">
-          唤出窗口的全局快捷键在上面「全局快捷键」一组里设置 —— 它可以做到
-          窗口在托盘时也把便笺叫出来，不限于应用内。
-        </div>
         </details>
       </div>
 

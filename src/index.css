@@ -874,11 +874,21 @@ body.reordering .item { cursor: grabbing; }
 
 .todo-label {
   flex: 1 1 auto;
+  min-width: 0;
   text-align: left;
   font-size: 13.5px;
   line-height: 1.6;
   color: var(--text);
   padding: 0;
+  /* 最多两行，超出省略。行内不再有常驻图标，宽度全给内容；
+   * 两行是「一眼读完一句」与「不把抽屉撑成流水账」之间的取舍。
+   * 被截断的全文由悬停气泡补上（见 TodoDrawer 的 maybeTip），
+   * 所以这里可以放心裁切 —— 信息没丢，只是收起来了。 */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
   /* 整行可点时文字**不该**再有自己的 hover 变色：
    * 那会让「文字可点」和「整行可点」看起来像两件事。 */
 }
@@ -887,43 +897,6 @@ body.reordering .item { cursor: grabbing; }
   text-decoration: line-through;
   text-decoration-thickness: 1px;
   opacity: 0.8;
-}
-
-/* 悬停才出现的次要动作（复制 / 定位）。
- *
- * 默认 opacity:0 但仍占位（不是 display:none）：用 visibility 或
- * display 切换会让文字宽度在悬停那一刻跳动一下 —— 那是全列表级别的抖动，
- * 比"看不见但占着"难看得多。占位的代价是文字区少 14px 宽，
- * 换来的是整块永远不会重排。
- */
-.todo-acts {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  /* 与文字首行对齐：文字 13.5px/1.6 的行首在 3px 左右，图标 14px 居中差 1px */
-  margin-top: 1px;
-  opacity: 0;
-  transition: opacity var(--dur-1) var(--ease-std);
-}
-.todo-item:hover .todo-acts,
-.todo-item:focus-within .todo-acts { opacity: 1; }
-
-.todo-act {
-  width: 22px;
-  height: 22px;
-  display: grid;
-  place-items: center;
-  border-radius: var(--r-1);
-  color: var(--text-3);
-  transition: background var(--dur-1) var(--ease-std), color var(--dur-1) var(--ease-std);
-}
-.todo-act:hover { background: var(--active); color: var(--text); }
-
-/* 触屏 / 窄窗口下没有 hover 可言：这两个动作会永远看不见。
- * 只要指针是粗的（触摸），就直接常显 —— 否则功能等于不存在。 */
-@media (pointer: coarse) {
-  .todo-acts { opacity: 1; }
 }
 
 .todo-empty-hint { margin-top: 8px; font-size: 11.5px; color: var(--text-3); }
@@ -1158,6 +1131,11 @@ body.reordering .item { cursor: grabbing; }
   color: var(--text-2);
   letter-spacing: 0.04em;
   margin-bottom: 8px;
+  /* 标题后面可能挂一个圆感叹号（提示收进气泡），
+   * flex 让图标与文字垂直居中；5px 是图标 12px 与文字之间最舒服的呼吸。 */
+  display: flex;
+  align-items: center;
+  gap: 5px;
 }
 
 /* row 是 flex：左边是「标题 + 说明」，右边是值。
@@ -1173,7 +1151,10 @@ body.reordering .item { cursor: grabbing; }
  */
 .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 0; }
 .row > .row-main { min-width: 0; flex: 1 1 auto; }
-.row .lbl { font-size: 13px; }
+/* 标签后面可能跟一个圆感叹号（Row 的 info 参数），图标要跟文字垂直居中，
+   且不能被长标签挤到换行 —— 图标单独换行看起来像句末多了一个符号。 */
+.row .lbl { font-size: 13px; display: flex; align-items: center; gap: 5px; }
+.row .lbl .tip-i { margin-top: -1px; }
 .row .desc { font-size: 11.5px; color: var(--text-3); margin-top: 2px; line-height: 1.55; }
 /* 路径类 desc：单行 + 省略号。完整路径放到 title 里，悬停可见。 */
 .row .desc.mono {
@@ -1257,6 +1238,16 @@ body.reordering .item { cursor: grabbing; }
   letter-spacing: 0.02em;
 }
 .sec-note-flush[open] > summary { margin-bottom: 2px; }
+
+/* 一排动作按钮。允许换行：400px 的抽屉里三个中文按钮加一个图标按钮
+ * 刚好放得下，窗口再窄也不能靠裁掉文字来凑。 */
+.act-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 9px;
+}
 
 /* 分组末尾的一句补充说明。比 .desc 再轻一档：
  * 它是"顺便告诉你"的信息，不应该和正文抢注意力。 */
@@ -1580,7 +1571,52 @@ body.reordering .item { cursor: grabbing; }
 .note-box .li { display: flex; gap: 6px; margin-top: 5px; }
 .note-box .li::before { content: '·'; color: var(--text-3); flex: 0 0 auto; }
 
-/* ---------- 更新 ---------- */
+/* ---------- 关于与更新 ---------- */
+
+.upd { display: flex; flex-direction: column; }
+
+/* 版本行：左边「大字版本号 + 状态副行」，右边「检查更新」。
+ *
+ * 上一版把版本号和按钮摆在同一基线上，中间夹一个感叹号 —— 三个元素
+ * 高度各不相同（14px 数字 / 16px 图标 / 22px 按钮），视觉重心是歪的，
+ * 而且版本号孤零零一个 v0.4.0 撑不住整行，右边大片留白。
+ *
+ * 现在改成主副两行：大字回答「我是哪一版」，灰字回答「要不要更新」。
+ * 这是「关于」页最常规的排法（浏览器、编辑器都这么写），因为这两个问题
+ * 天然有先后顺序，堆在同一行反而要用户自己拆。
+ */
+.upd-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.upd-head-main { flex: 1 1 auto; min-width: 0; }
+
+.upd-ver {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  line-height: 1.3;
+}
+
+/* 状态副行。空的时候不占位（由内容为空时的 0 高度自然收掉），
+ * 有内容时才需要和版本号拉开一点点距离。 */
+.upd-state {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.5;
+}
+
+.upd-state:empty { display: none; }
+
+.upd-check { flex: 0 0 auto; }
 
 .upd-panel {
   margin-top: 10px;
@@ -1613,6 +1649,16 @@ body.reordering .item { cursor: grabbing; }
   gap: 7px;
 }
 
+/* 安装包大小。挂在标题行尾端而不是单独一行 ——
+   「安装包 12.3 MB 已在本地」这类句子，真正要看的只有那个数字。 */
+.upd-size {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  flex: 0 0 auto;
+}
+
 .upd-tag {
   font-size: 10.5px;
   padding: 1px 6px;
@@ -1634,12 +1680,9 @@ body.reordering .item { cursor: grabbing; }
   line-height: 1.65;
 }
 
-.upd-hint {
-  font-size: 11px;
-  color: var(--text-3);
-  line-height: 1.7;
-  margin-top: 8px;
-}
+/* 「删除安装包」比「暂不更新」更彻底，但它不是危险操作（安装包可以重下），
+   所以只在 hover 时透出 danger，平时保持 ghost 的安静。 */
+.upd-discard:hover { color: var(--danger); }
 
 /* 更新日志：限高 + 滚动。Release 正文可能很长（v0.1.1 就写了三千多字），
    全展开会把设置页撑成一条没有尽头的长条。 */
@@ -1830,7 +1873,7 @@ body.reordering .item { cursor: grabbing; }
 .remind-pop {
   position: fixed;
   z-index: 95;
-  width: 250px;
+  width: 266px;
   padding: 11px;
   background: var(--panel);
   border: 1px solid var(--border-2);
@@ -1843,6 +1886,9 @@ body.reordering .item { cursor: grabbing; }
 .rp-quick { display: flex; flex-direction: column; gap: 1px; }
 
 .rp-quick button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   text-align: left;
   padding: 5px 8px;
   border-radius: var(--r-1);
@@ -1850,18 +1896,41 @@ body.reordering .item { cursor: grabbing; }
   color: var(--text);
 }
 
+/* 快捷项右侧的具体时刻。等宽数字：几行时间纵向对齐，扫一眼就能比。 */
+.rp-when {
+  margin-left: auto;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
 .rp-quick button:hover { background: var(--hover); }
 
 .rp-custom {
-  display: flex;
-  gap: 6px;
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--border);
 }
 
+/* 日期与时刻分两个输入框：一个 datetime-local 会逼用户在一屏里
+ * 先选日期再选时刻，中间任何一次操作都被当成「已确认」。
+ * 日期更宽（YYYY-MM-DD 要 10 个字符），所以按 1.25 : 1 分配。
+ *
+ * flex-basis 必须是各自的宽度，不能用 `flex: 1 1 0`：Chromium 给
+ * date/time 输入框一个「内容固有宽度」（分别是 10 位日期、8 位时刻加上
+ * 日历/时钟按钮），basis 归零会让它们按固有宽度抢空间 —— 结果日期框
+ * 只显示出 `2026/12/1`，月份最后一位被裁掉。 */
+.rp-fields { display: flex; gap: 6px; }
+.rp-fields input:first-child { flex: 1.25 1 auto; }
+.rp-fields input:last-child { flex: 1 1 auto; }
+
+.rp-warn { margin-top: 6px; font-size: 11px; color: var(--danger); }
+
+/* 确认按钮撑满一行：它是这个浮层唯一的「提交」，
+ * 半边宽会让人以为旁边还该有个「取消」。 */
+.rp-ok { width: 100%; justify-content: center; margin-top: 8px; }
+
 .rp-custom input {
-  flex: 1 1 0;
   min-width: 0;
   font-size: 12px;
   padding: 5px 7px;
@@ -1886,6 +1955,54 @@ body.reordering .item { cursor: grabbing; }
 }
 
 .rp-cur .x { margin-left: auto; color: var(--danger); font-size: 11.5px; }
+
+/* ---------- 悬停提示 ----------
+ *
+ *  「圆感叹号 + 悬停说明」是这个应用承载「不那么重要的提示」的统一手法：
+ *  说明是给想看的人看的，不占版面，也不打断正在做别的事的人。
+ */
+
+/* 圆形感叹号。16px 命中区套 12px 图标，在 11.5px 的分组标题里不突兀，
+ * 又足够鼠标停稳 —— 光标是 help，悬停前就知道这里能问。 */
+.tip-i {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  color: var(--text-3);
+  cursor: help;
+  transition: color var(--dur-1) var(--ease-std), background var(--dur-1) var(--ease-std);
+}
+
+.tip-i:hover,
+.tip-i:focus { color: var(--text); background: var(--hover); outline: none; }
+
+/* fixed 定位：不受滚动容器裁切，也不会把容器撑出横向滚动条。
+ * 层级压在抽屉（91）与 Toast（96）之上 —— 说明气泡不该被任何层挡住。
+ * pointer-events:none：气泡本身不能挡住鼠标，否则移出锚点的瞬间
+ * 会先撞上气泡、触发 mouseleave，出现一闪一闪的抖动。 */
+.tip-bub {
+  position: fixed;
+  z-index: 98;
+  width: max-content;
+  padding: 6px 9px;
+  border-radius: var(--r-2);
+  background: var(--panel);
+  border: 1px solid var(--border-2);
+  box-shadow: var(--shadow-pop);
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--text-2);
+  pointer-events: none;
+  animation: tipIn var(--dur-1) var(--ease-std);
+}
+
+@keyframes tipIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
 
 /* ---------- 确认对话框（危险操作两级确认） ---------- */
 
@@ -2053,8 +2170,8 @@ body.sticker-page {
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
-  padding: 0 6px 0 10px;
+  height: 34px;
+  padding: 0 4px 0 10px;
   border-bottom: 1px solid var(--border);
   /* 拖拽区要能被点中，文字本身不能挡住 */
   cursor: default;
@@ -2077,7 +2194,7 @@ body.sticker-page {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 1px;
+  gap: 2px;
   /* 动作按钮常驻：贴纸没有别的入口，藏起来等于没有 */
   opacity: 0.65;
   transition: opacity var(--dur-1) var(--ease-std);
@@ -2085,19 +2202,33 @@ body.sticker-page {
 
 .sk-bar:hover .sk-acts { opacity: 1; }
 
+/* 30px 命中区 + 18px 图标。
+ *
+ * 演进过程：20px/13px → 26px/16px → 30px/18px。每一次都是同一个反馈
+ * 「太小吃不准」。26px 那版在 260px 宽的贴纸里仍然偏小 —— 三个动作紧挨着，
+ * 鼠标要瞄；而且 16px 图标在 24 栅格里只占 40%，笔画看起来更细。
+ *
+ * 18px 比 ICON.md(17) 大一档是有意的：贴纸窗是浮在桌面上的小窗，
+ * 用户离它的距离和看主窗时一样，但周边是杂乱的桌面壁纸而不是干净的面板，
+ * 小图标很容易被背景吃掉。30px 按钮把顶栏从 32px 撑到 34px，
+ * 换来的是三个动作都能一次点中。
+ */
 .sk-act {
-  width: 20px;
-  height: 20px;
+  width: 30px;
+  height: 30px;
   display: grid;
   place-items: center;
-  border-radius: var(--r-1);
-  color: var(--text-3);
+  border-radius: var(--r-2);
+  color: var(--text-2);
   cursor: pointer;
+  transition: background var(--dur-1) var(--ease-std), color var(--dur-1) var(--ease-std);
 }
 
 .sk-act:hover { background: var(--active); color: var(--text); }
-.sk-act:focus-visible { outline: 2px solid var(--focus); outline-offset: 0; }
-.sk-act-close:hover { background: var(--danger-bg, #7a2a2a); color: #fff; }
+/* --focus 从来没有定义过 —— 这条规则一直是失效的，键盘 Tab 到贴纸动作时
+   看不出焦点在哪。用 --accent，与全项目其余焦点环同一个颜色。 */
+.sk-act:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.sk-act-close:hover { background: var(--danger-soft); color: var(--danger); }
 
 .sk-scroll {
   flex: 1 1 auto;
@@ -2129,7 +2260,7 @@ body.sticker-page {
 }
 
 .sk-todo:hover { background: var(--hover); }
-.sk-todo:focus-visible { outline: 2px solid var(--focus); outline-offset: -1px; }
+.sk-todo:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 
 .sk-todo.done .sk-todo-label {
   color: var(--text-3);

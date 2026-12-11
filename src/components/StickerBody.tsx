@@ -75,7 +75,7 @@ export function StickerBody({
               }
             }}
           >
-            {pinned ? <IconPin size={13} /> : <IconPinOff size={13} />}
+            {pinned ? <IconPin size={18} /> : <IconPinOff size={18} />}
           </span>
           <span
             className="sk-act"
@@ -91,7 +91,7 @@ export function StickerBody({
               }
             }}
           >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path
                 d="M14 4h6v6M20 4l-8.5 8.5"
                 stroke="currentColor"
@@ -121,7 +121,7 @@ export function StickerBody({
               }
             }}
           >
-            <IconClose size={13} />
+            <IconClose size={18} />
           </span>
         </div>
       </div>

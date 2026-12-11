@@ -112,7 +112,7 @@ describe('UpdateSection 初始状态', () => {
     api.pendingUpdate.mockResolvedValue(pending())
     renderSection()
 
-    await waitFor(() => expect(screen.getByText(/v0\.1\.2 已下载/)).toBeTruthy())
+    await waitFor(() => expect(screen.getByText(/v0\.1\.2 已就绪/)).toBeTruthy())
     expect(screen.getByText('立即更新')).toBeTruthy()
     expect(screen.getByText('暂不更新')).toBeTruthy()
   })
@@ -145,10 +145,11 @@ describe('UpdateSection 检查更新', () => {
     renderSection()
     fireEvent.click(screen.getByText('检查更新'))
 
+    // 状态副行承担「已是最新」这句话；不再额外弹一个面板 ——
+    // 一次检查只该多出一个结果，不该把版面撑成两段。
     await waitFor(() => expect(screen.getByText('已是最新版本')).toBeTruthy())
-    // 「最新」必须说清是哪一版：版本行里的 v0.1.1 与标签各有一处，
-    // 所以这里用 getAllByText 确认至少出现在标签里
-    expect(screen.getAllByText('v0.1.1').length).toBeGreaterThan(1)
+    // 版本号仍在标题行里（当前版本 prop 默认 0.1.1）
+    expect(screen.getAllByText('v0.1.1').length).toBeGreaterThan(0)
   })
 
   it('磁盘上残留比当前更旧的缓存时，挂载即丢弃、不进待安装态', async () => {
@@ -172,7 +173,7 @@ describe('UpdateSection 检查更新', () => {
     api.pendingUpdate.mockResolvedValue(pending({ version: '0.1.2' }))
     renderSection()
 
-    await waitFor(() => expect(screen.getByText(/v0\.1\.2 已下载/)).toBeTruthy())
+    await waitFor(() => expect(screen.getByText(/v0\.1\.2 已就绪/)).toBeTruthy())
     expect(api.discardUpdate).not.toHaveBeenCalled()
   })
 
@@ -181,7 +182,7 @@ describe('UpdateSection 检查更新', () => {
     renderSection()
     fireEvent.click(screen.getByText('检查更新'))
 
-    await waitFor(() => expect(screen.getByText('发现新版本')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText('有新版')).toBeTruthy())
     expect(screen.getByText('v0.1.2')).toBeTruthy()
     expect(screen.getByText(/2\.0 MB/)).toBeTruthy()
     // 日志里的 ### 标题与 - 列表要被解析出来，不能连标记一起显示
@@ -203,7 +204,7 @@ describe('UpdateSection 检查更新', () => {
     renderSection()
     fireEvent.click(screen.getByText('检查更新'))
 
-    await waitFor(() => expect(screen.getByText('出错了')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText('检查更新失败')).toBeTruthy())
     expect(screen.getByText(/网络超时/)).toBeTruthy()
     // 必须回到可再次点击的状态
     expect(screen.getByText('检查更新')).toBeTruthy()
@@ -218,7 +219,7 @@ describe('UpdateSection 检查更新', () => {
     fireEvent.click(screen.getByText('检查更新'))
 
     // 不该让用户再点一次「下载」
-    await waitFor(() => expect(screen.getByText(/v0\.1\.2 已下载/)).toBeTruthy())
+    await waitFor(() => expect(screen.getByText(/v0\.1\.2 已就绪/)).toBeTruthy())
     expect(api.downloadUpdate).not.toHaveBeenCalled()
   })
 
@@ -232,7 +233,7 @@ describe('UpdateSection 检查更新', () => {
     expect(btn.disabled).toBe(true)
 
     resolve(checkResult())
-    await waitFor(() => expect(screen.getByText('发现新版本')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText('有新版')).toBeTruthy())
   })
 })
 
@@ -251,7 +252,7 @@ describe('UpdateSection 下载', () => {
     expect(arg.version).toBe('0.1.2')
     expect(arg.notes).toContain('修了搜索框残留空格')
 
-    await waitFor(() => expect(screen.getByText(/v0\.1\.2 已下载/)).toBeTruthy())
+    await waitFor(() => expect(screen.getByText(/v0\.1\.2 已就绪/)).toBeTruthy())
   })
 
   it('下载失败回到可重试态，并保留日志', async () => {
@@ -285,7 +286,7 @@ describe('UpdateSection 下载', () => {
     await waitFor(() => expect(screen.getByText(/50%/)).toBeTruthy())
 
     finish(pending())
-    await waitFor(() => expect(screen.getByText(/v0\.1\.2 已下载/)).toBeTruthy())
+    await waitFor(() => expect(screen.getByText(/v0\.1\.2 已就绪/)).toBeTruthy())
   })
 
   it('总长度未知时按不确定进度处理，不显示 NaN', async () => {
@@ -316,7 +317,7 @@ describe('UpdateSection 待安装', () => {
     expect(api.discardUpdate).not.toHaveBeenCalled()
     // 仍在待安装态，随时能点立即更新
     await waitFor(() => expect(screen.getByText('立即更新')).toBeTruthy())
-    expect(screen.getByText(/v0\.1\.2 已下载/)).toBeTruthy()
+    expect(screen.getByText(/v0\.1\.2 已就绪/)).toBeTruthy()
   })
 
   it('「立即更新」先启动安装器再退出进程', async () => {
@@ -405,13 +406,13 @@ describe('UpdateSection 待安装', () => {
 
     fireEvent.click(screen.getByText('立即更新'))
 
-    await waitFor(() => expect(screen.getByText('安装没能开始')).toBeTruthy(), {
+    await waitFor(() => expect(screen.getByText('安装被拦下了')).toBeTruthy(), {
       timeout: QUIT_DELAY_MS + 1500,
     })
     // 最关键的一条：进程必须还在。退出就等于把用户扔在空桌面上。
     expect(api.quitForUpdate).not.toHaveBeenCalled()
     // 说清原因，并给出可操作的去处
-    expect(screen.getByText(/把「未签名的安装包替换程序文件」当成可疑行为/)).toBeTruthy()
+    expect(screen.getByText(/未签名的安装包替换程序文件/)).toBeTruthy()
     expect(screen.getByText('重试安装')).toBeTruthy()
   })
 
@@ -522,9 +523,13 @@ describe('UpdateSection 边界', () => {
     await waitFor(() => expect(api.pendingUpdate).toHaveBeenCalled())
   })
 
-  it('明确告知有双重校验，让用户知道为什么值得等', async () => {
-    renderSection()
-    expect(screen.getByText(/SHA256 与数字签名双重校验/)).toBeTruthy()
+  /* v0.4.1：这段「值得等」的说明收进了圆感叹号 —— 它属于读一次就够的
+     信息，平铺在版本行下面每次都占两行，还抢「检查更新」按钮的注意力。 */
+  it('双重校验的说明收在提示图标里，悬停才出现', async () => {
+    const { container } = renderSection()
+    expect(screen.queryByRole('tooltip')).toBeNull()
+    fireEvent.mouseOver(container.querySelector('.tip-i')!)
+    expect(screen.getByRole('tooltip').textContent).toContain('SHA256 与数字签名双重校验')
     await waitFor(() => expect(api.pendingUpdate).toHaveBeenCalled())
   })
 })
