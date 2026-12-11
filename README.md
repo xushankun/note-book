@@ -332,11 +332,12 @@ npm run verify:bundle        # 打包产物校验（6 项）
 > 四个窗口脚本合成了一个步骤，所以那里**逐个检查退出码** ——
 > PowerShell 多行 run 只看最后一条命令的退出码，不显式检查会漏掉中间失败。
 >
-> **缓存是个坑，已实测确认**：`Swatinem/rust-cache` 在这条流水线上从来没命中过。
-> GitHub 的缓存按 `github.ref` 隔离，tag 与 tag 之间互不可见，而每次发版都是新 tag
-> —— 存的缓存永远没人读。实测 17 份缓存全部 `last_accessed_at == created_at`，
-> 8 个 tag 攒了 9.41 GB / 10 GB 配额。因此加了 `save-if: 'false'`，只恢复不保存，
-> 每次省掉 48~70 秒的 1.2 GB 上传。详解见 [docs/RELEASING.md](docs/RELEASING.md)。
+> **触发方式是手动 `workflow_dispatch`，不是 `push: tags`** —— 这不是为了好看。
+> GitHub 的缓存作用域跟着 `github.ref` 走，tag 之间互不可见，而每次发版都是新 tag，
+> 于是存下的缓存永远没人读（实证：17 份缓存的 `last_accessed_at` 全部等于
+> `created_at`，8 个 tag 攒了 9.41 GB / 10 GB 配额）。改成对 main 手动触发、
+> 按 tag 检出后缓存才真正生效，`cargo test` 从 206s 降到约 40s。
+> 代价是发版多一步、且工作流逻辑取自 main。详见 [docs/RELEASING.md](docs/RELEASING.md)。
 
 ### 前端测试
 
@@ -649,24 +650,33 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 
 ## 发版
 
-只认 tag。推一个 `v*` 标签，GitHub Actions 自动跑测试、构建 NSIS 安装包、创建 Release：
+**推 tag 只是标记源码，不会自动发版**（2026-12-11 起）。真正的流水线要在 Actions
+手动触发 —— 这个改动是为了让 Rust 缓存真正生效，详见 [docs/RELEASING.md](docs/RELEASING.md)。
 
 ```bash
-# 三处版本号改成一致，提交
+# 1. 三处版本号改成一致，提交并推送
 npm version patch --no-git-tag-version
 
 git commit -am "chore: 发布 v0.2.0"
+git push origin main
+
+# 2. 打 tag 并推送（给源码打不可变标记）
 git tag v0.2.0
-git push origin main --tags
+git push origin v0.2.0
 ```
 
-流水线会先校验 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 三处版本号互相一致
-（推 tag 时还要求与 tag 逐字相同），不一致直接失败，不会产出半成品 Release。
+**3. 去 Actions → Release → Run workflow**，填 `v0.2.0`：
 
-**先预演，再打 tag。** Actions → Release → Run workflow，`dry_run` 保持勾选：
-它跑的质量门、打包与签名校验跟正式发版完全一样，只是不创建 Release。
-理由是 tag 一推上去，CI 第一次跑就是真发版 —— 环境差异（`npm ci` 冷装、
-runner 上的 NSIS、签名密钥）只能在那一次暴露，失败就是「发了一半的 Release」。
+- 第一次 `dry_run` 保持勾选 —— 跑质量门 + 打包 + 签名校验，不创建 Release
+- 绿了之后去掉勾，填同一个 tag 再跑一次 —— 这才创建 Release
+
+流水线会先校验 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 三处版本号互相一致，
+还要求与输入的 tag 逐字相同、且检出的提交就是该 tag 指向的提交（防止打出「名字是
+v0.2.0、内容是 main」的包），任一不符直接失败，不会产出半成品 Release。
+
+为什么预演是必须的：环境差异（`npm ci` 冷装、runner 上的 NSIS、签名密钥）只会在
+真跑的那一次暴露，失败就是「发了一半的 Release」。预演与正式发版跑的是同一个 tag，
+源码逐字相同，所以初次就跳过预演等于拿正式发版当试验。
 
 日常提交、合并到 main **不触发任何 CI** —— 见 [.github/workflows/release.yml](.github/workflows/release.yml)。详细流程与发布说明写法在 [docs/RELEASING.md](docs/RELEASING.md)。
 

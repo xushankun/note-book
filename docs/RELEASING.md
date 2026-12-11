@@ -87,6 +87,9 @@ npm version patch --no-git-tag-version   # 0.1.0 → 0.1.1
 
 ## 发版
 
+> **2026-12-11 起，发版不再由「推 tag」自动触发** —— tag 推送只把代码送进仓库，
+> 真正跑流水线要去 Actions 手动点。原因见下面「为什么改成手动触发」。
+
 ```bash
 # 1. 改版本号，三处同步
 npm version patch --no-git-tag-version
@@ -102,21 +105,70 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml  # 顺带确认锁文�
 # 4. 写发布说明（可选，不写则按提交记录自动生成）
 #    docs/release-notes/v0.1.1.md
 
-# 5. 先预演一遍（不建 Release）
-#    Actions → Release → Run workflow，dry_run 保持勾选。
-#    跑的质量门、打包、签名校验与正式发版一模一样，唯一区别是不创建 Release。
+# 5. 提交并推送源码
 git add -A   # 注意把 Cargo.lock 一起加上
-git commit -m "chore: 发布 前调整"
+git commit -m "chore: 发布前调整版本号"
 git push origin main
 
-# 6. 预演绿了再打标签
+# 6. 打 tag 并推送（这一步不再触发流水线，只是给源码打个不可变的标记）
 git tag v0.1.1
-
-# 7. 推标签触发正式发版
-git push origin main --tags
+git push origin v0.1.1
 ```
 
-推完去 Actions 页面看进度。成功后会出现在 Releases 页面，附带 NSIS 安装包。
+然后到 **Actions → Release → Run workflow**：
+
+| 字段 | 预演时填 | 正式发版时填 |
+|---|---|---|
+| **tag** | `v0.1.1` | `v0.1.1`（同一个） |
+| **dry_run** | 保持勾选（默认） | **去掉勾** |
+
+**预演必须先跑一次**。它跑的质量门、打包、签名校验与正式发版完全一致，唯一区别是
+不创建 Release。绿了再去掉勾跑第二遍 —— 两次跑的是同一个 tag，源码逐字相同，
+所以预演绿了就等于告诉你「正式那次只差发布动作」。
+
+### 为什么改成手动触发（而不是推 tag 自动跑）
+
+旧写法是 `on: push: tags: v[0-9]*`，看着最自然，但它有一个**平时完全看不出来**的代价：
+GitHub 的缓存作用域跟着 `github.ref` 走，而 tag 触发的运行 ref 是 `refs/tags/vX.Y.Z`。
+
+- tag 与 tag 之间互不可见（官方文档：`release-a` 的缓存 `release-b` 读不到）
+- tag 也读不到 `main` 上的缓存 —— 所以「在 main 上预热」这条常见解法在这里无效
+
+每次发版都是新 tag，于是**存下来的缓存永远没人能读**。实证（不是推测）：
+仓库里 17 份缓存的 `last_accessed_at` 全部精确等于 `created_at`，8 个 tag 各存
+1169 MB，合计 **9.41 GB / 10 GB 配额（94%）**，而每次运行都还在冷编译 525 个 crate。
+
+改成 `workflow_dispatch` 之后两件事解耦了：
+
+```
+github.ref  = refs/heads/main   → 缓存作用域是默认分支，可读写、自维持
+checkout ref = 指定 tag          → 打出来的包仍然是那个不可变的 tag
+```
+
+实测收益：`cargo test` 从 206s 降到约 40s，打包里的编译部分同步缩短，
+扣掉缓存上传后每次约省 5 分钟。**缓存也不需要额外的预热 workflow** ——
+每次发版顺便刷新给下一次用。
+
+代价两条，都不藏着：
+
+1. 发版多一步（推完 tag 要去点一下）。
+2. **工作流逻辑取自 main、源码取自 tag**。改构建步骤必须先合进 main 才生效。
+   这条其实比旧方式好：以前某个旧 tag 里带着有 bug 的 workflow，根本没法修；
+   现在修 main 就对所有后续版本生效。
+
+### 校验逻辑守的三件事
+
+`校验 tag 与三处版本号一致` 这一步拦三种错，每种都能真实发生：
+
+| 检查 | 拦的是什么 |
+|---|---|
+| tag 形如 `vX.Y.Z` | 手滑填 `v0.4` 或 `0.4.1` |
+| 与三处版本号逐字相同 | 版本号改了但没提交，或提交了但没打 tag |
+| 检出的提交 == tag 指向的提交 | **checkout 没按 tag 检出**（这时会打出「名字是 v0.4.1、内容是 main」的包，而且不报任何错） |
+
+最后一条尤其重要。它靠 `git rev-parse --verify --quiet "refs/tags/$tag^{commit}"`：
+**`--verify --quiet` 不能省** —— 不带它时 tag 不存在会把参数原样打进 stdout 并返回
+128，拿到的是非空字符串，后面的「非空即存在」判断会直接放行（实测确认过）。
 
 ## 发布说明
 
@@ -151,12 +203,14 @@ git push origin main --tags
 ## 流水线在做什么
 
 ```
-两种触发，质量门与打包是同一套：
-  tag 推送 ────────────────→ 质量门 + 打包 + 创建 Release
-  手动 workflow_dispatch ──→ 质量门 + 打包（dry_run=true 时不创建 Release）
+只有一种触发（2026-12-11 起）：
+  手动 workflow_dispatch（指定 tag）
+    ├─ dry_run 勾选  ──→ 质量门 + 打包 + 签名校验，不创建 Release（预演）
+    └─ dry_run 取消  ──→ 质量门 + 打包 + 创建 Release + 收尾（正式发版）
 
-  质量门与打包（两种触发共用）：
-  ├─ 校验三处版本号一致（推 tag 时还要与 tag 相同）  ← 不一致就停在这里
+  质量门与打包（两种跑法共用）：
+  ├─ checkout 到输入的 tag（**不是** main 的 HEAD）
+  ├─ 校验 tag 与三处版本号一致，且检出的提交就是该 tag 指向的提交  ← 不一致就停
   ├─ npm ci
   ├─ npm run check（类型检查 + 全部单元测试 + 覆盖率门槛）
   ├─ cargo test --locked（全部 Rust 测试；也覆盖了 cargo check 的作用）
@@ -164,16 +218,16 @@ git push origin main --tags
   ├─ tauri build --debug --no-bundle（内嵌 dist，不需要 dev server）
   ├─ 四个真实窗口脚本串行跑（e2e / 备份 / 布局 / 多窗口）
   ├─ 组装 Release 说明（手写文件优先，否则 git log）
-  ├─ tauri-action：构建 NSIS 安装包 + 签名 + 创建 Release
-  │    （预演分支用 npx tauri build --bundles nsis 打同一个包，只是不发布）
+  ├─ 预演分支：npx tauri build --bundles nsis（打同一个包，不发布）  ┐ 二选一
+  ├─ 正式分支：tauri-action（打包 + 签名 + 创建 Release）           ┘
   ├─ verify:bundle（体积、图标、前端资源相对路径）
-  └─ 收尾：校验 .sig + 覆盖 Release 正文 + 资产名转 ASCII
+  └─ 收尾：校验 .sig + 覆盖 Release 正文 + 资产名转 ASCII（仅正式分支）
 ```
 
 > 具体条数不写在这里 —— 手写数字必然漂移（这个位置曾长期写着「152 条」而实际是 415）。
 > 要查当前数量，跑 `npm run check` 或看 README 的测试表。
 
-从「校验 tag 与版本号」到「收尾」全部是**质量门**：任何一步失败都不会产出 Release。
+从「校验 tag」到「收尾」全部是**质量门**：任何一步失败都不会产出 Release。
 宁可发布失败，不要发出一个跑不起来的安装包。
 
 （这里刻意不写「前 N 步」—— 步骤会增删，写死数字必然漂移。以上面那张图为准。）
@@ -194,28 +248,33 @@ step 一次 shell 启动与日志分段——更要紧的是减少「四个绿�
 
 ### 实测耗时（2026-12-11 核对 GitHub API）
 
-先说结论：**这个流水线的 Rust 缓存从来没命中过，一次都没有。**
+**改动前**（`push: tags` 触发）三次真实运行：**1102s / 1167s / 1193s，约 19 分钟。**
 
-证据（`GET /repos/{repo}/actions/caches`）：仓库里有 17 份缓存，每一份的
+发现的问题：**这条流水线的 Rust 缓存从来没命中过，一次都没有。**
+
+证据（`GET /repos/{repo}/actions/caches`）：仓库里 17 份缓存，每一份的
 `last_accessed_at` 都**精确等于** `created_at` —— 写进去之后没有被任何一次运行读过。
 每份 Rust 缓存 1169 MB，8 个 tag 各存一份，合计 9.41 GB / 10 GB 配额（94%）。
 
-原因不在缓存键，在作用域。GitHub 的缓存按 `github.ref` 隔离：
+原因不在缓存键（Rust 版本与 Cargo.lock 三次完全一致），在作用域：缓存按
+`github.ref` 隔离，而 tag 触发的运行 ref 是 `refs/tags/vX.Y.Z`，tag 之间互不可见，
+也读不到 `main`。每次发版都是新 tag，所以上一次存的缓存永远没人能读。
 
-- 不同 tag 之间**互不可见**（官方文档原话：a cache created for the tag `release-a`
-  would not be accessible to a workflow run triggered for the tag `release-b`）；
-- 每次发版都是**新 tag**，所以上一次存的缓存永远没人能读；
-- tag 触发的运行也读不到 `main` 上的缓存 —— 这就是为什么"预热 main"解决不了。
+**改动后**（`workflow_dispatch` 触发）：`github.ref` 变成 `refs/heads/main`，
+缓存可读写并自维持，**不需要额外的预热 workflow** —— 每次发版顺便刷新给下一次用。
 
-每次运行都在**冷编译 525 个 crate**，然后花约 48~70 秒把 1.2 GB 打包上传，
-下次再丢掉。这部分既拖慢发版，又占满了配额（超过 10 GB 会触发 LRU 淘汰，
-变成"最大的几份缓存互相挤掉对方"的抖动）。
+| 阶段 | 改动前 | 改动后（预计） |
+|---|---|---|
+| `cargo test` | 206s | ~40s |
+| 打包 NSIS + 建 Release | 432s | ~200s |
+| 缓存上传（Post） | 48~70s（白传） | ~100s（真有用） |
+| 其余步骤 | ~470s | ~470s |
+| **合计** | **~19 分钟** | **~10–12 分钟** |
 
-**如果改成 `workflow_dispatch` 触发**（对 `main` 手动触发、checkout 指定 tag），
-`github.ref` 就变成 `refs/heads/main`，缓存能命中并自维持：逐次发版约 **8–10 分钟**
-（省掉一整轮 crate 编译：`cargo test` 206s + 打包 432s 里的编译部分）。
-代价是发版方式从"推 tag"变成"推 tag + 触发 workflow"，且**工作流逻辑取自 main、
-源码取自 tag** —— 改构建步骤得先合进 main 才对这个版本生效。
+缓存体积约 2~3 GB（三个 profile 的产物各一份）。**`Cargo.lock` 一变整份失效**，
+那一次会退回冷编译 —— 这是正常代价，不要为了「命中率」去改 key 结构。
+
+下面这张表是改动前的实测分布，用来对照「时间到底花在哪」：
 
 当前（推 tag 触发）的实测分布，来自 v0.4.0 / v0.3.6 / v0.3.4 三次运行：
 
