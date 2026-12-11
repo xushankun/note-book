@@ -330,11 +330,19 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 > **`release 冒烟` 补的是一个存在很久的缺口**：上面四个窗口脚本跑的都是
 > `tauri build --debug` 的产物，而用户装的是 release 包。历史上最严重的故障
-> （「装完双击没有任何窗口」）**只在 release 包里出现** —— WebView2 的 renderer
-> 进程根本不创建，页面停在 `about:blank`，前端 JS 一行不跑，而窗口配的是
-> `visible:false`，于是永远不显示。那次四个脚本全绿、产物校验也全绿。
-> 现在由 `.shots/smoke-release.mjs` 守着，判据是**子进程里有没有 `type=renderer`**
-> （「进程还活着」是假阳性最强的信号 —— 那个 bug 里 exe 跑得好好的）。
+> （「装完双击没有任何窗口」）**只在 release 包里出现** —— WebView2 没渲染出页面，
+> 页面停在 `about:blank`，前端 JS 一行不跑，而窗口配的是 `visible:false`，
+> 于是永远不显示。那次四个脚本全绿、产物校验也全绿。
+> 现在由 `.shots/smoke-release.mjs` 守着，判据是**窗口尺寸**：正常不小于 200×200，
+> 而 WebView2 没渲染出页面时会塌缩成 16×16。
+>
+> 判据为什么不是「子进程里有没有 `type=renderer`」：那是这个脚本的第一版，
+> **验不出来**。实测把 `--no-sandbox` 去掉重新构建，renderer 进程照样创建、
+> 按旧判据算通过，但窗口是 16×16、标题退化成应用标识、页面 URL 停在 `about:blank`。
+> 「renderer 存在」只能证明起了一个进程，不能证明页面渲染了。
+>
+> 也不判「窗口可见」：`lib.rs` 里有 2.5 秒兜底，前端没调 `frontend_ready` 就强制
+> `show()`，所以两种状态下 `visible` 都是 `true` —— 它恰好是最不能区分的信号。
 >
 > 它对单实例锁敏感：`tauri_plugin_single_instance` 的锁按应用标识走、不按数据目录
 > 隔离，所以本机跑之前要先把便笺退干净，否则新进程会转交参数后自己 `exit(0)`，

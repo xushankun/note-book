@@ -362,13 +362,18 @@ jobs:
       # 这一步补的是一个存在了很久的缺口：上面四个真实窗口脚本
       # （e2e / 备份 / 布局 / 多窗口）跑的都是 `tauri build --debug` 的产物，
       # 而用户装的是 release 包。历史上最严重的故障（97c69b9「装完双击没有
-      # 任何窗口」）**只在 release 包里出现**：WebView2 的 renderer 进程
-      # 根本不创建 → 页面停在 about:blank → 前端 JS 一行不跑 →
-      # frontend_ready 永不被调用 → 窗口配置是 visible:false → 永远不显示。
+      # 任何窗口」）**只在 release 包里出现**：WebView2 没渲染出页面 →
+      # 页面停在 about:blank → 前端 JS 一行不跑 → frontend_ready 永不被调用
+      # → 窗口配置是 visible:false → 永远不显示。
       #
       # 那次是四个脚本全绿、产物校验也全绿，用户装完依然黑屏。
-      # 判据取「子进程里有没有 type=renderer」，而不是「进程还活着」——
-      # 上面那个 bug 里 notes-book.exe 好端端跑着，只是没有一个窗口。
+      #
+      # 判据取「窗口尺寸」而不是「子进程里有没有 type=renderer」——
+      # 后者是这个脚本的第一版，**验不出来**（2026-12-11 对照实验）：
+      # 把 --no-sandbox 去掉重新构建，renderer 进程照样创建、按旧判据算 PASS，
+      # 但窗口是 16×16、标题退化成应用标识、页面 URL 停在 about:blank。
+      # 「renderer 存在」只能证明起了个进程，不能证明页面渲染了。
+      # 也不判「窗口可见」：lib.rs 里有 2.5s 兜底会强制 show()，两种状态都 visible=true。
       #
       # 位置说明（重要）：tauri-action 是「打包 + 建 Release」一步完成，
       # 所以这一步只能跑在 Release 已经建好之后。也就是说冒烟失败时，

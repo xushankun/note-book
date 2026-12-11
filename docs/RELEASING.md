@@ -222,7 +222,7 @@ git push origin v0.1.1
   ├─ 组装 Release 说明（手写文件优先，否则 git log）
   ├─ tauri-action（打包 + 签名 + 创建 Release）
   ├─ verify:bundle（体积、图标、前端资源相对路径）
-  ├─ release 冒烟（smoke-release.mjs：子进程里有没有 type=renderer）
+  ├─ release 冒烟（smoke-release.mjs：窗口尺寸 ≥200×200，塌缩成 16×16 即失败）
   └─ 收尾：校验 .sig + 覆盖 Release 正文 + 资产名转 ASCII
 
 旁路：Actions → Run workflow（只用来看能不能打出合格的包）
