@@ -272,6 +272,31 @@ export function useTip() {
     const below = window.innerHeight - r.bottom >= 90
     setTip({ text, left: r.left, top: below ? r.bottom + 6 : r.top - 6, below })
   }, [])
+
+  /* 滚动或改窗口大小就收起气泡。
+   *
+   * 气泡是 position:fixed，位置是打开那一刻算死的 —— 锚点一旦动了，
+   * 它会留在原地，变成一个和内容对不上的浮块。
+   *
+   * 不能只在调用方挂 onWheel：那只盖住鼠标滚轮。键盘 PageDown / 方向键、
+   * 拖动滚动条、以及锚点的**祖先**容器滚动（设置页里一行气泡、
+   * 外层 drawer-body 才是滚动容器）都不发 wheel 事件。
+   * 监听 document 的 scroll 用捕获阶段，能收到任意祖先的滚动；
+   * window 的 resize 同理 —— 窗口一窄，气泡可能已经出界了。
+   *
+   * passive 是必要的：scroll 是高频事件，默认非 passive 会拖慢滚动。
+   */
+  useEffect(() => {
+    if (!tip) return
+    const onScroll = () => setTip(null)
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true })
+    window.addEventListener('resize', onScroll, { passive: true })
+    return () => {
+      document.removeEventListener('scroll', onScroll, { capture: true })
+      window.removeEventListener('resize', onScroll)
+    }
+  }, [tip])
+
   return { tip, show, hide }
 }
 

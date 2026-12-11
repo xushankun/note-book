@@ -106,9 +106,9 @@ export function TodoDrawer({ draft, onChange, onClose }: Props) {
           </div>
         </div>
       ) : (
-        // onWheel 收起气泡：气泡是 fixed 定位，行滚走了它会留在原地，
-        // 变成一个和内容对不上的浮块。
-        <div className="todo-list" onWheel={hide}>
+        // 滚动时收起气泡由 useTip 自己监听（document 捕获阶段 + resize），
+        // 这里不再重复挂 onWheel —— 那只盖住鼠标滚轮，键盘滚动仍会留下飘浮的块。
+        <div className="todo-list">
           {todos.map((t) => {
             const label = t.text || '（空）'
             return (

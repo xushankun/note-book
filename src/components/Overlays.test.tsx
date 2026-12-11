@@ -616,4 +616,39 @@ describe('InfoTip 气泡方向', () => {
     expect(parseInt(bub.style.left, 10)).toBeLessThanOrEqual(window.innerWidth - 240 - 8)
     expect(parseInt(bub.style.left, 10)).toBeGreaterThanOrEqual(8)
   })
+
+  /* 锚点一动，气泡就必须消失。
+   *
+   * 气泡是 position:fixed —— 位置在打开那一刻算死，不会跟着内容走。
+   * 只在鼠标滚轮（onWheel）里收起是不够的：键盘 PageDown、拖滚动条、
+   * 以及**祖先**容器滚动都不发 wheel 事件，气泡会留在原地变成一个
+   * 和内容对不上的浮块。所以这里验的是「任意滚动都收」。 */
+  it('滚动时收起，且能收到祖先容器的滚动（捕获阶段）', () => {
+    const { container } = render(
+      <div className="scroll-parent">
+        <Row label="字体" info="说明" />
+      </div>,
+    )
+    const anchor = container.querySelector('.lbl .tip-i')!
+    stubRect(anchor, { top: 100, bottom: 116, left: 40, right: 56 })
+
+    fireEvent.mouseOver(anchor)
+    expect(screen.getByRole('tooltip')).toBeTruthy()
+
+    // 在祖先上派发 scroll，冒泡阶段到不了 document —— 必须靠捕获
+    fireEvent.scroll(container.querySelector('.scroll-parent')!)
+    expect(screen.queryByRole('tooltip')).toBeNull()
+  })
+
+  it('窗口尺寸变化也收起（窄了可能已经出界）', () => {
+    const { container } = render(<Row label="字体" info="说明" />)
+    const anchor = container.querySelector('.lbl .tip-i')!
+    stubRect(anchor, { top: 100, bottom: 116, left: 40, right: 56 })
+
+    fireEvent.mouseOver(anchor)
+    expect(screen.getByRole('tooltip')).toBeTruthy()
+
+    fireEvent(window, new Event('resize'))
+    expect(screen.queryByRole('tooltip')).toBeNull()
+  })
 })

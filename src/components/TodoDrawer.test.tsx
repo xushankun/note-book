@@ -181,7 +181,11 @@ describe('TodoDrawer 悬停看全文', () => {
 
     fireEvent.mouseOver(row)
     expect(screen.getByRole('tooltip')).toBeTruthy()
-    fireEvent.wheel(container.querySelector('.todo-list')!)
+
+    /* v0.4.1：收起改由 useTip 统一监听 scroll（document 捕获阶段）承担，
+       不再在 .todo-list 上挂 onWheel —— wheel 只盖住鼠标滚轮，键盘翻页、
+       拖滚动条都收不起来。这里派发 scroll 才对应真实行为。 */
+    fireEvent.scroll(container.querySelector('.todo-list')!)
     expect(screen.queryByRole('tooltip')).toBeNull()
   })
 })
