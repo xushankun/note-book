@@ -45,8 +45,6 @@ interface Props {
   setDraft: (s: string) => void
   /** 当前搜索词。从搜索结果打开便笺时，用它把正文滚到第一处命中。 */
   highlightQuery?: string
-  /** 待办抽屉点某一行后要跳到那里。新对象即新请求。 */
-  jump: { line: number } | null
 }
 
 /** 量出「某段前缀文字」在给定 textarea 里占的高度。
@@ -126,7 +124,6 @@ export function Editor({
   draft,
   setDraft,
   highlightQuery,
-  jump,
 }: Props) {
   const { state, actions } = store
   const note = state.current
@@ -179,30 +176,6 @@ export function Editor({
       if (inner) cancelAnimationFrame(inner)
     }
   }, [note?.id, highlightQuery])
-
-  // 待办抽屉点了某一条 → 正文滚到那一行并选中它。
-  //
-  // 复用 measurePrefixHeight 算纵向位置，和搜索命中用的是同一套办法：
-  // textarea 没有「滚到第 N 行」的能力，只能量出前 N 行有多高。
-  //
-  // 选中而不只是移动光标：用户从抽屉跳过来，是为了「看到并改这句话」，
-  // 只有光标的话在密集文字里根本找不着。
-  useEffect(() => {
-    if (!jump || !bodyRef.current) return
-    const el = bodyRef.current
-    const lines = el.value.split('\n')
-    const line = jump.line
-    if (line >= lines.length) return
-
-    const start = lines.slice(0, line).reduce((n, l) => n + l.length + 1, 0)
-    const end = start + lines[line]!.length
-    const y = measurePrefixHeight(el, el.value.slice(0, start))
-
-    el.focus()
-    // 留出三分之一屏的上下文，比把目标行顶在框最上面好读
-    el.scrollTop = Math.max(0, y - el.clientHeight / 3)
-    el.setSelectionRange(start, end)
-  }, [jump])
 
   // 正文为空且已有便笺时，退出编辑就视为删除（PRD：空内容不保留）
   useEffect(() => {
@@ -431,6 +404,13 @@ export function Editor({
           <button
             ref={remindBtnRef}
             className={`icon-btn${note.remindState === 'pending' ? ' on' : ''}`}
+            // RemindPop 靠这个属性判断「这一下点在触发器上」。
+            //
+            // 少了它，浮层开着时再点铃铛会先被 document 的 mousedown 关掉、
+            // 再由 click 重新打开 —— 看起来像「点了没反应」或闪一下。
+            // 而浮层内部的点击判定（ref.current.contains）只覆盖「点在浮层里」，
+            // 盖不到「点在触发器上」这种情况。
+            data-remind-anchor=""
             title={remindText || '设置提醒'}
             onClick={(e) => onRemind(e.currentTarget.getBoundingClientRect())}
           >

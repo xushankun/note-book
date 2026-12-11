@@ -78,7 +78,6 @@ function renderEditor(opts: Opts = {}) {
       onDelete={noop}
       onToggleTodos={noop}
       todosOpen={false}
-      jump={null}
       draft={opts.draft ?? current?.content ?? ''}
       setDraft={setDraft}
     />,
@@ -154,7 +153,6 @@ describe('Editor 待办入口', () => {
         onDelete={noop}
         onToggleTodos={onToggleTodos}
         todosOpen={false}
-        jump={null}
         draft="- [ ] a"
         setDraft={vi.fn()}
       />,
@@ -176,7 +174,6 @@ describe('Editor 待办入口', () => {
         onDelete={noop}
         onToggleTodos={noop}
         todosOpen
-        jump={null}
         draft="- [ ] a"
         setDraft={vi.fn()}
       />,
@@ -242,7 +239,6 @@ describe('Editor 顶部工具条', () => {
         onDelete={noop}
         onToggleTodos={noop}
         todosOpen={false}
-        jump={null}
         draft=""
         setDraft={vi.fn()}
       />,
@@ -271,7 +267,6 @@ describe('Editor 顶部工具条', () => {
         onDelete={noop}
         onToggleTodos={noop}
         todosOpen={false}
-        jump={null}
         draft=""
         setDraft={vi.fn()}
       />,
@@ -294,7 +289,6 @@ describe('Editor 顶部工具条', () => {
         onDelete={onDelete}
         onToggleTodos={noop}
         todosOpen={false}
-        jump={null}
         draft=""
         setDraft={vi.fn()}
       />,
@@ -325,7 +319,6 @@ describe('Editor 保存状态指示', () => {
         onDelete={noop}
         onToggleTodos={noop}
         todosOpen={false}
-        jump={null}
         draft=""
         setDraft={vi.fn()}
       />,
@@ -350,7 +343,6 @@ describe('Editor 保存状态指示', () => {
         onDelete={noop}
         onToggleTodos={noop}
         todosOpen={false}
-        jump={null}
         draft=""
         setDraft={vi.fn()}
       />,
@@ -390,7 +382,6 @@ describe('Editor 待办键盘增强', () => {
           onDelete={noop}
           onToggleTodos={noop}
           todosOpen={false}
-          jump={null}
           draft={v}
           setDraft={(s: string) => {
             setDraft(s)
