@@ -79,11 +79,11 @@ npm version patch --no-git-tag-version   # 0.1.0 → 0.1.1
 `--no-git-tag-version` 让 npm 只改版本号，不自动提交、不打 tag —— 我们要自己控制这两步，因为还需要同步另外两个文件。
 
 > **`Cargo.lock` 必须跟着改。** `Cargo.toml` 里 `[package] version` 一变，`Cargo.lock`
-> 里 `name = "notes-book"` 那条的 `version` 也要同步。CI 用 `cargo check --locked`，
+> 里 `name = "notes-book"` 那条的 `version` 也要同步。CI 跑的是 `cargo test --locked`，
 > 锁文件不同步会直接失败，报 `cannot update the lock file ... because --locked was passed`。
 >
-> 本地 `cargo check`（不带 `--locked`）会**自动**帮你改锁文件，所以很容易「本地过了、
-> CI 挂了」。改完版本号后跑一次 `cargo check --locked` 才能确认。
+> 本地不带 `--locked` 的命令会**自动**帮你改锁文件，所以很容易「本地过了、CI 挂了」。
+> 改完版本号后跑一次 `cargo test --locked` 才能确认。
 
 ## 发版
 
@@ -94,11 +94,10 @@ npm version patch --no-git-tag-version
 
 # 2. 让 Cargo.lock 跟上（关键，漏了 CI 必挂）
 cargo check --manifest-path src-tauri/Cargo.toml    # 会自动更新锁文件
-cargo check --locked --manifest-path src-tauri/Cargo.toml  # 确认锁文件已同步
 
 # 3. 本地先过一遍质量门（建议全跑，CI 跑的就是这些）
 npm run check
-cargo test --locked --manifest-path src-tauri/Cargo.toml
+cargo test --locked --manifest-path src-tauri/Cargo.toml  # 顺带确认锁文件已同步
 
 # 4. 写发布说明（可选，不写则按提交记录自动生成）
 #    docs/release-notes/v0.1.1.md
@@ -144,7 +143,7 @@ git push origin main --tags
 
 ## 已知问题
 
-- 开机自启在组策略受限环境下仍会失败
+- 应用未签名，首次安装会被 SmartScreen 拦截
 ```
 
 只写用户能感知的变化。重构、依赖升级、测试补充这类，除非影响行为，否则不必列。
@@ -160,29 +159,41 @@ git push origin main --tags
   ├─ 校验三处版本号一致（推 tag 时还要与 tag 相同）  ← 不一致就停在这里
   ├─ npm ci
   ├─ npm run check（类型检查 + 全部单元测试 + 覆盖率门槛）
-  ├─ cargo check --locked
-  ├─ cargo test --locked（全部 Rust 测试）
+  ├─ cargo test --locked（全部 Rust 测试；也覆盖了 cargo check 的作用）
   ├─ 生成 e2e 专用配置（打开 WebView2 调试端口）
   ├─ tauri build --debug --no-bundle（内嵌 dist，不需要 dev server）
-  ├─ e2e.mjs（真实 WebView2）
-  ├─ backup_test.mjs（WAL 陷阱 / 损坏备份拒绝）
+  ├─ 四个真实窗口脚本串行跑（e2e / 备份 / 布局 / 多窗口）
   ├─ 组装 Release 说明（手写文件优先，否则 git log）
-  ├─ tauri-action：构建 NSIS 安装包 + 签名 + 创建 Release（仅发版；预演用 npx tauri build 打同一个包）
-  ├─ 校验更新签名产物（.sig 存在、格式对、公钥对得上）
-  ├─ gh release edit：用仓库文件覆盖正文，保证逐字一致（仅发版）
+  ├─ tauri-action：构建 NSIS 安装包 + 签名 + 创建 Release
+  │    （预演分支用 npx tauri build --bundles nsis 打同一个包，只是不发布）
   ├─ verify:bundle（体积、图标、前端资源相对路径）
-  └─ 规范化资产名为纯 ASCII（仅发版）
+  └─ 收尾：校验 .sig + 覆盖 Release 正文 + 资产名转 ASCII
 ```
 
 > 具体条数不写在这里 —— 手写数字必然漂移（这个位置曾长期写着「152 条」而实际是 415）。
 > 要查当前数量，跑 `npm run check` 或看 README 的测试表。
 
-从「校验 tag 与版本号」到「规范化资产名」全部是**质量门**：任何一步失败都不会产出 Release。
+从「校验 tag 与版本号」到「收尾」全部是**质量门**：任何一步失败都不会产出 Release。
 宁可发布失败，不要发出一个跑不起来的安装包。
 
 （这里刻意不写「前 N 步」—— 步骤会增删，写死数字必然漂移。以上面那张图为准。）
 
-耗时参考：首次约 12–15 分钟（要编译全部 Rust 依赖），命中缓存后 8–12 分钟（多了 e2e 与备份测试，比只跑单元测试时慢约 2 分钟）。
+### 为什么没有 cargo check
+
+它曾经在这里，2026-12-11 删除。`cargo test` 编译的是它的**严格超集**：test 要编
+全部依赖 + 测试目标，check 能过的 test 必然能过，反之不然。留着它等于每次发版
+多付一整轮 dev profile 的全量依赖编译（本项目 525 个 crate，冷缓存 2~3 分钟）。
+
+### 为什么四个窗口脚本合成一步
+
+以前是四个独立 step。合并省下的不是脚本本身的耗时（本来就串行），而是每个
+step 一次 shell 启动与日志分段——更要紧的是减少「四个绿点看起来像四倍保障」
+的错觉。合并后**必须显式检查每一步的 `$LASTEXITCODE`**：PowerShell 多行 run
+的步骤状态只取最后一条命令的退出码，e2e 挂了而最后一个脚本恰好绿，整步会显示
+通过。这一点在 `.github/workflows/release.yml` 里写明了理由。
+
+耗时参考：首次约 9–12 分钟（要编译全部 Rust 依赖），命中缓存后 6–9 分钟。
+删掉 `cargo check` 之后比之前少约 2–3 分钟。
 
 ## 出问题怎么办
 

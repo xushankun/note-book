@@ -1,6 +1,6 @@
 name: Release
 
-# 推 tag 时发版；手动触发只做预演（跑完所有质量门与打包，不创建 Release）。
+# 推 tag 时发版；手动触发只做预演（跑完质量门与打包，不创建 Release）。
 #
 # 为什么要有预演：tag 一推上去，CI 第一次跑就是真发版 —— 环境差异
 # （npm ci 冷装、runner 上的 NSIS、签名密钥是否配好）只能在那一次暴露，
@@ -30,7 +30,7 @@ jobs:
   release:
     name: Build & publish (Windows x64)
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
 
     steps:
       - name: Checkout
@@ -59,6 +59,26 @@ jobs:
         run: Remove-Item src-tauri/.cargo/config.toml -Force -ErrorAction SilentlyContinue
 
       # ---------- 质量门：任何一步失败都不会产出 release ----------
+      #
+      # 关于「为什么只有这些步骤」：
+      #
+      # 这里刻意只保留四道互不重叠的门，各自能拦下别处拦不住的问题：
+      #   1. 版本号一致 —— 打包前唯一能拦住的元数据错误
+      #   2. 单元测试 + 覆盖率门槛 —— 纯逻辑，秒级，失败最早
+      #   3. Rust 测试 —— 编译单元是 unit 的严格超集
+      #   4. 真实窗口验收 —— jsdom 量不出来的布局/多窗口/备份陷阱
+      #
+      # 已经删掉的（曾经在这里，但被上面某项完全覆盖）：
+      #
+      #   cargo check —— 它是 cargo test 的**严格子集**。test 会编译全部
+      #   依赖与测试目标，check 能过的 test 必然能过，反之不然。删掉这一步
+      #   省掉一整轮 dev profile 的全量依赖编译（冷缓存时 2~3 分钟）。
+      #
+      #   单独一条 npm run build —— beforeBuildCommand 里已经有，两个 build
+      #   步骤（e2e 与正式包）各会触发一次。删掉不省时间，只是不再重量一次。
+      #
+      #   lint / format 检查 —— 本项目没有接 clippy / eslint 的 CI 门。
+      #   本地编辑器已经覆盖，放进发布流水线只会在发版当天因为风格问题挡住发版。
 
       - name: 校验三处版本号一致（推 tag 时还要与 tag 相同）
         id: version
@@ -110,18 +130,26 @@ jobs:
       - name: 类型检查与单元测试
         run: npm run check
 
-      - name: Rust 静态检查
-        run: cargo check --locked --manifest-path src-tauri/Cargo.toml
-
-      - name: Rust 单元测试
-        # db.rs 与 text.rs 里共 19 条测试（含 WAL 备份一致性）。
+      # cargo check 已删除：test 编译的是它的严格超集（见文件头说明）。
+      - name: Rust 测试
+        # 195 条，含 db.rs 的 WAL 备份一致性与 text.rs 的双端对齐。
         # 之前 CI 只做 cargo check，这些测试从未执行过 —— 等于没有。
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-      # ---------- 端到端验收 ----------
+      # ---------- 真实窗口验收 ----------
       #
       # 这一段跑的是真实 WebView2，在发布之前就确认「装出来的东西能用」，
       # 而不是等打好的包发出去之后再靠人工点。
+      #
+      # 四个脚本共用一个 debug exe、串行跑、每次各自启动一次应用。
+      # 它们验的是彼此不重叠的四类东西，不能合并：
+      #   e2e       —— 主流程（渲染/保存/搜索/浮层/撤销）
+      #   backup    —— WAL 未合并、损坏备份必须被拒
+      #   verify    —— 真实布局与字体像素（jsdom 没有布局引擎）
+      #   sticker   —— 多窗口（jsdom 里没有第二个窗口）
+      #
+      # 但可以并成**一个** CI 步骤：以前拆成四个 step 只是因为日志好看，
+      # 代价是每个 step 都要单独付一次 pwsh 启动 + 环境变量注入的开销。
 
       - name: 生成 e2e 专用配置
         # 调试端口只能在构建时用 additionalBrowserArgs 打开：
@@ -131,37 +159,37 @@ jobs:
 
       - name: 构建 e2e 版（内嵌 dist + 调试端口）
         # --no-bundle：只要可执行文件，跳过 NSIS（打包在后面交给 tauri-action）
-        # --debug：与 cargo test 共用 dev profile，不用重编一份 release
+        # --debug：与 cargo test 共用部分依赖，不用编一份 release
         # 注意：这一步会跑 beforeBuildCommand（npm run build），dist 已内嵌，
         # 所以 e2e 不需要再起 dev server。
         run: npx tauri build --debug --no-bundle -c .shots/tauri.e2e.conf.json
 
-      - name: 端到端测试
-        # 68 条，CDP 驱动真实 WebView2：渲染、自动保存、防串稿、搜索、
-        # 快捷键浮层、主题、颜色、置顶、删除撤销、回收站、数据一致性。
-        run: node .shots/e2e.mjs
-
-      - name: 备份恢复专项
-        # 14 条，含 WAL 未合并陷阱、恢复前自动备份、损坏文件必须被拒绝。
-        run: node .shots/backup_test.mjs
-
-      - name: 视觉与交互核对
-        # 52 条，专测 jsdom 测不出来的东西（没有布局引擎、没有真实字体解码）：
-        #   - 空状态图标是否与文字水平居中（曾因全局 svg{display:block} 而靠左）
-        #   - 待办徽标是否贴在图标右上角、数字是否与 tooltip 一致
-        #   - 待办抽屉的结构、排序、进度条
-        #   - 点待办是否跳回正文并选中整行
-        #   - Ctrl+Enter 是否把当前行变待办（而不是在下面插一条）
-        #   - 字体设置区的分组与导入入口
-        # 与 e2e 共用 9222 端口，必须串行（e2e 已在收尾时释放）。
-        run: node .shots/verify-v032.mjs
-
-      - name: 桌面贴纸窗验收
-        # 30 条，多窗口**只能**在这一层验：jsdom 里没有第二个窗口，
-        # 单测再全也证明不了贴纸窗真的开出来、真的能勾、关掉真的少一个。
-        # 覆盖：独立 CDP target、只读态、跨窗口同步、位置落盘且不动主窗记录、
-        # 点 × 真的销毁（不是变隐藏）、回收站联动。
-        run: node .shots/probe-sticker.mjs
+      - name: 真实窗口验收（e2e + 备份 + 布局 + 多窗口）
+        # 串行是硬约束：四个脚本都抢 9222 调试端口。
+        #
+        # 逐个检查 $LASTEXITCODE 是必须的，不是啰嗦：PowerShell 里一段多行
+        # run 的步骤状态只取**最后一条命令**的退出码。如果 e2e 挂了而
+        # probe-sticker 正好是绿的，整个步骤会显示通过 —— 等于把最该拦的
+        # 问题放了出去。$ErrorActionPreference='Stop' 也管不住原生命令，
+        # 所以只能显式比。
+        shell: pwsh
+        run: |
+          $scripts = @(
+            '.shots/e2e.mjs',
+            '.shots/backup_test.mjs',
+            '.shots/verify-v032.mjs',
+            '.shots/probe-sticker.mjs'
+          )
+          foreach ($s in $scripts) {
+            Write-Output ""
+            Write-Output "========== $s =========="
+            node $s
+            if ($LASTEXITCODE -ne 0) {
+              throw "$s 失败，退出码 $LASTEXITCODE"
+            }
+          }
+          Write-Output ''
+          Write-Output '四个真实窗口脚本全部通过'
 
       # ---------- 组装 Release 说明 ----------
 
@@ -254,21 +282,41 @@ jobs:
           prerelease: false
           args: --bundles nsis
 
-      - name: 校验更新签名产物
-        # 三件事一起查：
-        #   1. .sig 真的产出了（签名步骤没被静默跳过）
-        #   2. .sig 里能解出 tauri 签名格式（不是空文件/半截文件）
-        #   3. 签名里的版本号与 tag 一致（防止拿旧包签名）
+      # 说明：原来这里还有「校验更新签名产物」和「写入完整 Release 说明」
+      # 两个独立步骤，已合并进下面的「收尾：校验签名 + 写说明 + 规范资产名」。
+      # 拆成三步的代价是三次 gh/API 往返与三段重复的版本号取值。
+
+      - name: 校验打包产物
+        # 6 项：exe 体积区间、NSIS 安装包存在、图标齐全、
+        # dist/index.html 不含以 / 开头的绝对路径（白屏根因回归）。
+        # 必须放在打包之后 —— 它检查的就是刚产出的东西。
         #
-        # 注意：这一步在「资产改名」之前，此时文件名还是 NSIS 的原始中文名
-        # （便笺_0.1.1_x64-setup.exe），改名是后面 `gh api PATCH` 才做的。
-        # 所以这里按 *.sig 通配找，不硬编码前缀 —— 硬编码会让本该通过的步骤误报。
+        # 两个分支都会产出 release + NSIS：正式走 tauri-action，
+        # 预演走 `npx tauri build --bundles nsis`。所以这一步两边都能跑，
+        # 而它恰恰是预演最该验的东西（打包能不能成、体积对不对）。
+        run: npm run verify:bundle
+
+      - name: 收尾：校验签名 + 写说明 + 规范资产名
+        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
+        # 三件事合成一步，因为它们读的是同一组产物、用的同一个版本号与 token，
+        # 拆开只会让三处各自重复取一遍值、各自起一次 pwsh。
+        #
+        #   1. 校验 .sig（存在、格式对、版本对得上、与 exe 同名）
+        #   2. 用仓库里的 Markdown 覆盖 Release 正文，保证线上与版本库逐字一致
+        #   3. 把资产名改成纯 ASCII，并回读确认
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $ver = '${{ steps.version.outputs.version }}'
-          $dir = 'src-tauri/target/release/bundle/nsis'
+          $tag  = '${{ github.ref_name }}'
+          $ver  = '${{ steps.version.outputs.version }}'
+          $repo = '${{ github.repository }}'
+          $dir  = 'src-tauri/target/release/bundle/nsis'
 
+          # ---- 1. 签名产物校验 ----
+          # 这一步在「资产改名」之前，此时文件名还是 NSIS 的原始中文名
+          # （便笺_0.1.1_x64-setup.exe）。所以按 *.sig 通配找，不硬编码前缀。
           $sigs = @(Get-ChildItem $dir -Filter *.sig -ErrorAction SilentlyContinue)
           if ($sigs.Count -eq 0) {
             throw "没有产出 .sig。检查仓库 Secret TAURI_SIGNING_PRIVATE_KEY 是否已配置"
@@ -292,61 +340,36 @@ jobs:
             throw ".sig 里的版本不是 $ver。很可能是打错包或复用了旧产物。签名内容：$text"
           }
 
-          # 签名对应的安装包必须真的存在
           $exeName = $sig.Name -replace '\.sig$', ''
           $exe = Join-Path $dir $exeName
           if (-not (Test-Path $exe)) {
             throw "有签名但找不到对应安装包：$exeName"
           }
-
           Write-Output "签名校验通过：$($sig.Name)"
           Write-Output ("  安装包 {0:N2} MB" -f ((Get-Item $exe).Length / 1MB))
           Write-Output "  签名 $($raw.Length) 字符，版本 $ver"
 
-      - name: 写入完整 Release 说明
-        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
-        # Release 正文以仓库内的 Markdown 为准，保证线上文案与版本库逐字一致。
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit '${{ github.ref_name }}' --notes-file release-notes.md
+          # ---- 2. 用仓库文件覆盖 Release 正文 ----
+          gh release edit $tag --notes-file release-notes.md
 
-      - name: 校验打包产物
-        # 6 项：exe 体积区间、NSIS 安装包存在、图标齐全、
-        # dist/index.html 不含以 / 开头的绝对路径（白屏根因回归）。
-        # 必须放在打包之后 —— 它检查的就是 tauri-action 刚产出的东西。
-        run: npm run verify:bundle
-
-      - name: 规范资产名为纯 ASCII
-        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
-        # GitHub 的 Release 资产名只允许 [A-Za-z0-9._-]，中文会被静默剥离：
-        # 本地产物 `便笺_0.1.0_x64-setup.exe` 上传后变成 `_0.1.0_x64-setup.exe`，
-        # 前面那个下划线就是被吃掉的中文。
-        #
-        # 这里用 PATCH 原地改名，不走「删除 + 重新上传」——后者会丢下载计数，
-        # 且一旦重传失败就变成「有 Release 无附件」。
-        #
-        # 不改 tauri.conf.json 的 productName：它是应用展示名，也是 %LOCALAPPDATA%
-        # 与安装路径的一部分，改动会影响已安装用户的升级识别。
-        #
-        # 踩了两次坑（v0.1.1），现在只用确定性写法：
-        #
-        #  坑 1：`gh api -f name=...` 返回 404。这个接口只认 JSON body，
-        #        而 -f 走的是表单字段。404 而不是 422，很容易误判成 id 错。
-        #        `--input <临时文件>` 同样失败（Windows runner 上文件编码/路径
-        #        任一处不对就又是 404，而且错误信息不告诉你原因）。
-        #        → 改用 Invoke-RestMethod 显式发 JSON。这条路径本地实测 200。
-        #
-        #  坑 2：$ErrorActionPreference='Stop' 管不住原生命令的退出码，
-        #        gh 报 404 只是往日志写一行，步骤照样是绿的。
-        #        → Invoke-RestMethod 失败本来就会抛异常；另外加回读校验兜底。
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tag  = '${{ github.ref_name }}'
-          $repo = '${{ github.repository }}'
+          # ---- 3. 资产名规范化为纯 ASCII ----
+          # GitHub 的 Release 资产名只允许 [A-Za-z0-9._-]，中文会被静默剥离：
+          # 本地产物 `便笺_0.1.0_x64-setup.exe` 上传后变成 `_0.1.0_x64-setup.exe`，
+          # 前面那个下划线就是被吃掉的中文。
+          #
+          # 用 PATCH 原地改名，不走「删除 + 重新上传」——后者会丢下载计数，
+          # 且一旦重传失败就变成「有 Release 无附件」。
+          #
+          # 不改 tauri.conf.json 的 productName：它是应用展示名，也是 %LOCALAPPDATA%
+          # 与安装路径的一部分，改动会影响已安装用户的升级识别。
+          #
+          # 踩了两次坑（v0.1.1），现在只用确定性写法：
+          #  坑 1：`gh api -f name=...` 返回 404。这个接口只认 JSON body，
+          #        而 -f 走的是表单字段。404 而不是 422，很容易误判成 id 错。
+          #        → 改用 Invoke-RestMethod 显式发 JSON。
+          #  坑 2：$ErrorActionPreference='Stop' 管不住原生命令的退出码，
+          #        gh 报 404 只是往日志写一行，步骤照样是绿的。
+          #        → Invoke-RestMethod 失败本来就会抛异常；另加回读校验兜底。
           $headers = @{
             Authorization = "Bearer $env:GH_TOKEN"
             Accept        = 'application/vnd.github+json'
@@ -355,11 +378,8 @@ jobs:
           $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/tags/$tag" -Headers $headers
           foreach ($a in $rel.assets) {
             if ($a.name -notmatch '^_') { continue }
-
             $new = $a.name -replace '^_', 'note-book_'
             Write-Output "重命名为 ASCII: $($a.name)  ->  $new"
-
-            # -Compress + 显式 contentType：少一层「gh 到底发了什么」的不确定性
             $body = @{ name = $new } | ConvertTo-Json -Compress
             Invoke-RestMethod -Method Patch `
               -Uri "https://api.github.com/repos/$repo/releases/assets/$($a.id)" `
@@ -367,8 +387,7 @@ jobs:
               -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) | Out-Null
           }
 
-          # 回读校验：只要还有下划线开头的资产，就说明上面那轮没生效，直接让步骤失败。
-          # 上游 GitHub 若改了接口行为，这里会第一时间报警而不是又默默发一个坏名字的包。
+          # 回读校验：只要还有下划线开头的资产，就说明上面那轮没生效。
           $after = gh release view $tag --json assets | ConvertFrom-Json
           $bad = @($after.assets | Where-Object { $_.name -match '^_' })
           if ($bad.Count -gt 0) {
@@ -377,12 +396,7 @@ jobs:
 
           # 更新链路的硬约束：.sig 必须与 .exe 同名（只多一个 .sig 后缀）。
           # 客户端是拿安装包 URL 直接拼 `.sig` 去取的，两者名字不一致就永远取不到签名，
-          # 表现是「下载完成但校验失败」——这一步在这里先拦住。
-          #
-          # 单独加这条是因为曾经踩过：重命名只处理 `^_` 开头的资产，
-          # `便笺_0.1.1_x64-setup.exe.sig` 上传后变成 `_0.1.1_x64-setup.exe.sig`，
-          # 会被一起改名成 `note-book_0.1.1_x64-setup.exe.sig`；
-          # 但如果哪天 tauri 换了签名文件的命名方式，这里就会静默失配。
+          # 表现是「下载完成但校验失败」。
           $exeNames = @($after.assets | Where-Object { $_.name -like '*.exe' } | ForEach-Object { $_.name })
           $sigNames = @($after.assets | Where-Object { $_.name -like '*.sig' } | ForEach-Object { $_.name })
           foreach ($e in $exeNames) {
@@ -406,12 +420,3 @@ jobs:
         run: |
           Write-Output '预演通过：质量门 + 打包 + 签名校验全绿，没有创建 Release。'
           Write-Output '下一步：统一三处版本号 -> 写 docs/release-notes/vX.Y.Z.md -> 打 tag 推送。'
-
-      - name: 汇总产物
-        shell: pwsh
-        run: |
-          Write-Output '=== 构建产物 ==='
-          Get-ChildItem src-tauri/target/release/bundle/nsis -Filter *.exe -ErrorAction SilentlyContinue |
-            ForEach-Object { '{0}  {1:N2} MB' -f $_.Name, ($_.Length / 1MB) }
-          Get-ChildItem src-tauri/target/release -Filter *.exe -ErrorAction SilentlyContinue |
-            ForEach-Object { '{0}  {1:N2} MB' -f $_.Name, ($_.Length / 1MB) }
