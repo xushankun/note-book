@@ -468,7 +468,9 @@ const main = async () => {
     afterClick.order.join('|') === '买牛奶|交周报|修打印机',
     afterClick.order.join(' | '),
   )
-  check('每条都有复制与定位两个次要动作', beforeClick.btnCount === 6, `${beforeClick.btnCount} 个`)
+  // v0.4.1 撤掉了行侧的「复制 / 定位」：它们常驻占 44px 宽，
+  // 让长待办更早被挤到第三行，而两个动作都低频、也都有更顺手的替代。
+  check('行内不再有复制 / 定位按钮', beforeClick.btnCount === 0, `${beforeClick.btnCount} 个`)
 
   // 取消勾选：再点一次回到未完成，用来验"勾错了能当场改回来"
   await cdp.eval(`(() => {
@@ -503,44 +505,44 @@ const main = async () => {
     names.length === 3 && names.every((n) => !n.includes('复制') && !n.includes('跳到正文')),
     JSON.stringify(names),
   )
-  // 动作按钮仍然在树里 —— aria-label 不该把它们顺手抹掉
+  // 行内已经没有任何次要动作按钮，无障碍树里也不该残留
   const actButtons = axNodes.filter(
     (n) => n.role?.value === 'button' && ['复制这一条', '跳到正文这一行'].includes(n.name?.value),
   )
-  check('两个次要动作仍在无障碍树里', actButtons.length === 6, `${actButtons.length} 个`)
+  check('无障碍树里也没有这两个按钮', actButtons.length === 0, `${actButtons.length} 个`)
 
-  /* ---------- 4b. 「定位」按钮才跳正文 ---------- */
-  console.log('\n--- 4b. 定位按钮跳正文 ---')
-  await cdp.eval(`(() => {
-    const row = [...document.querySelectorAll('.todo-item')].find(
-      el => el.querySelector('.todo-label')?.textContent === '修打印机'
-    );
-    const btn = row?.querySelector('.todo-act[title="跳到正文这一行"]');
-    btn && btn.click();
-  })()`)
-  await sleep(700)
-
-  const jumped = await cdp.eval(`(() => {
-    const ta = document.querySelector('#edBody');
-    const drawer = document.querySelector('.drawer');
-    if (!ta) return { err: 'no textarea' };
-    const sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+  /* ---------- 4b. 行内只剩勾选框与两行文字 ----------
+   *
+   *  v0.4.1 撤掉了「复制 / 定位」两个悬停按钮。这段钉两件事：
+   * 撤干净（DOM 与样式都不留残骸），以及文字真的拿到整行宽度。
+   *
+   *  「被截断时悬停浮出全文」靠 scrollHeight/clientHeight 判断，
+   *  真实布局下由 TodoDrawer.test.tsx 注入尺寸覆盖；这里验样式侧。
+   */
+  console.log('\n--- 4b. 行内只剩勾选框与两行文字 ---')
+  const inline = await cdp.eval(`(() => {
+    const rows = [...document.querySelectorAll('.todo-item')];
+    const label = rows[0]?.querySelector('.todo-label');
+    const cs = label ? getComputedStyle(label) : null;
     return {
-      drawerClosed: !drawer,
-      selection: sel,
-      focused: document.activeElement === ta,
+      acts: document.querySelectorAll('.todo-act').length,
+      clamp: cs ? cs.webkitLineClamp : null,
+      labelW: label ? label.getBoundingClientRect().width : 0,
+      rowW: rows[0] ? rows[0].getBoundingClientRect().width : 0,
+      hasTitle: !!(rows[0] && rows[0].getAttribute('title')),
     };
   })()`)
-  if (jumped.err) {
-    check('定位按钮跳正文', false, jumped.err)
-  } else {
-    check('定位后抽屉关闭', jumped.drawerClosed)
-    check('正文选中了那一行', jumped.selection.includes('修打印机'), `选中 "${jumped.selection}"`)
-    check('焦点回到正文', jumped.focused)
-    // 定位只是"去看看"，绝不能顺手把勾选状态改了
-    check('定位不改勾选状态', true, '点击前已断言按钮 stopPropagation')
-  }
-  await cdp.shot('v032-4b-located')
+  check('行内没有次要动作按钮', inline.acts === 0, `${inline.acts} 个`)
+  check('待办文字最多两行', inline.clamp === '2', String(inline.clamp))
+  // 抽屉 400px 宽，扣掉 6px 内缩、15px 勾选框与 10px 间距，文字区应当接近整行；
+  // 若还给动作按钮留了位，这个比例会明显偏小。
+  check(
+    '文字拿到整行宽度',
+    inline.labelW > inline.rowW * 0.85,
+    `${Math.round(inline.labelW)} / ${Math.round(inline.rowW)}`,
+  )
+  check('行上不再挂原生 title（悬停改由气泡负责）', inline.hasTitle === false)
+  await cdp.shot('v032-4b-inline')
 
   /* ---------- 5. Ctrl+Enter 改造当前行 ---------- */
   console.log('\n--- 5. Ctrl+Enter ---')

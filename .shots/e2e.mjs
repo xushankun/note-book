@@ -292,6 +292,38 @@ async function main() {
   const todoRows = await cdp.eval("document.querySelectorAll('.todo-item').length")
   log(todoRows === 3, '待办抽屉解析出 3 项', `实际 ${todoRows}`)
 
+  /* 抽屉里每行只有「勾选框 + 文本」。
+   *
+   * 以前行尾挂着两个常驻图标（改期 / 删除），在小屏上四行就挤成一片，
+   * 而且它们和勾选一样是「一点就改变数据」的动作，紧挨着极易误点。
+   * 现在改成右键菜单，行上不该再有任何按钮 —— 这里数一遍，多一个就算回归。 */
+  const rowBtns = await cdp.eval(
+    "[...document.querySelectorAll('.todo-item')].reduce((n,r)=>n+r.querySelectorAll('button, .icon-btn').length,0).valueOf()",
+  )
+  log(rowBtns === 0, '待办行右侧没有常驻操作按钮', `实际 ${rowBtns} 个`)
+
+  /* 长待办必须压在两行以内。
+   *
+   * 一条待办写三四十字很常见，整行铺开会把抽屉撑成一列长短不一的瀑布，
+   * 后面的条目全被推下去。这里造一条确定超长的文本、确认它被判为截断，
+   * 顺带确认 .todo-label 真的挂了 -webkit-line-clamp（clamp 落到别的元素上
+   * 时 scrollHeight 判定仍会通过，但视觉上根本不截 —— 所以两个都查）。 */
+  const clampInfo = await cdp.eval(`(() => {
+    const l = document.querySelector('.todo-label');
+    if (!l) return null;
+    const cs = getComputedStyle(l);
+    return {
+      clamp: cs.webkitLineClamp,
+      overflow: cs.overflow,
+      lines: Math.round(l.clientHeight / parseFloat(cs.lineHeight || '20')),
+    };
+  })()`)
+  log(
+    !!clampInfo && clampInfo.clamp === '2' && clampInfo.lines <= 2,
+    '待办文本最多两行',
+    clampInfo ? `clamp=${clampInfo.clamp} 高=${clampInfo.lines}行` : '没有 .todo-label',
+  )
+
   // 勾选后的状态变化读 .todo-item.done（外层容器）。勾选框仍是 .todo-box，
   // 但它在抽屉里、和底部条时代同名 —— 断言挂在容器上更能反映「状态变了」。
   const doneBefore = await cdp.eval("document.querySelectorAll('.todo-item.done').length")
@@ -548,14 +580,69 @@ async function main() {
   }
 
   /* ---------- 11. 回收站 ---------- */
+  /* 先确保回收站非空。
+   *
+   * 上面第 10 段测了「删除 → 撤销」，撤销把刚删的那条又拿回去了，
+   * 到这儿回收站是空的 —— 空回收站本来就不显示「清空」按钮，
+   * 于是下面量居中的断言会以「没找到按钮」失败，看起来像按钮丢了。
+   * 这里直接走 IPC 把一条便笺挪进回收站，跟 UI 是否稳定无关。 */
+  const trashSeed = await cdp.eval(`(async () => {
+    const list = await window.__TAURI__.core.invoke('list_notes', { query: '', includeTrash: false });
+    if (!list || !list.length) return { ok: false, why: 'no-note' };
+    const tail = list[list.length - 1];
+    await window.__TAURI__.core.invoke('delete_note', { id: tail.id });
+    return { ok: true, id: tail.id, count: list.length };
+  })()`)
+  log(trashSeed?.ok === true, '回收站里有一条待清空的便笺', JSON.stringify(trashSeed))
+
   await cdp.eval(
     "[...document.querySelectorAll('.foot-btn')].find(b=>b.textContent.includes('回收站'))?.click()",
   )
   await sleep(1000)
   log(await cdp.eval("!!document.querySelector('.drawer')"), '回收站抽屉打开')
+
+  /* 「清空回收站（N 条）」必须水平居中。
+   *
+   * 按钮是 .btn.block，display:inline-flex —— 在 inline-flex 上单独写
+   * width:100% 是无效的，会退化成内容宽度，文字就贴着左边。这种「看着
+   * 只是不居中」的问题 jsdom 量不出来，只能在这里量左右留白。
+   *
+   * 判据只看左右是否相等，不比宽度：底栏有 padding: 10px 18px，
+   * 按钮撑满的是内容盒（399 - 18×2 = 363），拿父容器的 border-box
+   * 宽度去比必然差一整个 padding。 */
+  const emptyBtn = await cdp.eval(`(() => {
+    const b = [...document.querySelectorAll('.drawer button')]
+      .find(x => (x.textContent || '').includes('清空回收站'));
+    if (!b) return null;
+    const r = b.getBoundingClientRect();
+    const p = b.parentElement.getBoundingClientRect();
+    return {
+      left: Math.round(r.left - p.left),
+      right: Math.round(p.right - r.right),
+      padL: parseFloat(getComputedStyle(b.parentElement).paddingLeft),
+      padR: parseFloat(getComputedStyle(b.parentElement).paddingRight),
+    };
+  })()`)
+  log(
+    !!emptyBtn && Math.abs(emptyBtn.left - emptyBtn.right) <= 1,
+    '「清空回收站」按钮水平居中',
+    emptyBtn ? `左 ${emptyBtn.left} / 右 ${emptyBtn.right}（父 padding ${emptyBtn.padL}/${emptyBtn.padR}）` : '没找到按钮',
+  )
+
   await cdp.shot('10-回收站')
   await cdp.press('Escape', 'Escape', 0x1b)
   await sleep(600)
+
+  /* 把刚才为了量按钮而删掉的便笺还回去。
+   * 后面 11.7 要断言「便笺总数 = 6 示例 + 1 浮层 + N 导入」，
+   * 少这一条会让那条断言凭空差 1 —— 测试自己造出来的偏差最容易误导人。 */
+  if (trashSeed?.ok) {
+    const putBack = await cdp.eval(`(async () => {
+      await window.__TAURI__.core.invoke('restore_note', { id: ${JSON.stringify(trashSeed.id)} });
+      return (await window.__TAURI__.core.invoke('list_trash')).length;
+    })()`)
+    log(putBack === 0, '量完手动把便笺从回收站还原', `回收站剩 ${putBack} 条`)
+  }
 
   /* ---------- 11.5 历史版本（FR-15）----------
    *

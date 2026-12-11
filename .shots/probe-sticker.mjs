@@ -171,6 +171,28 @@ async function main() {
   check('贴纸窗尺寸在合理范围', info.w >= 180 && info.w <= 700 && info.h >= 140 && info.h <= 1000,
     `${info.w}×${info.h}`)
 
+  /* 顶栏三个动作的命中区。
+   *
+   * 这条是「太小了点不准」反复回归的地方：20px/13px → 26px/16px → 30px/18px，
+   * 每次都是同一句反馈。尺寸只写在 CSS 里，改样式时没人会想起有这个约束，
+   * 所以在这里钉一个下限 —— 命中区 < 28 就是又退回去了。
+   * 图标按 24 栅格算，小于 17px 时笔画会细到在壁纸上糊掉。 */
+  const acts = await sticker.eval(`(() => {
+    return [...document.querySelectorAll('.sk-act')].map(b => {
+      const r = b.getBoundingClientRect();
+      const svg = b.querySelector('svg');
+      const ic = svg ? svg.getBoundingClientRect() : null;
+      return {
+        label: b.getAttribute('aria-label') || b.title || '',
+        w: Math.round(r.width), h: Math.round(r.height),
+        sw: ic ? Math.round(ic.width) : 0,
+      };
+    });
+  })()`)
+  const actsOk = acts.length === 3 && acts.every((a) => a.w >= 28 && a.h >= 28 && a.sw >= 17)
+  check('贴纸顶栏三个动作的命中区 ≥28px、图标 ≥17px', actsOk,
+    acts.map((a) => `${a.w}×${a.h}/${a.sw}`).join(' '))
+
   console.log('\n--- 2. 主窗开着同一条 → 只读 ---')
   const locked = await sticker.eval(`(() => {
     const row = document.querySelector('.sk-todo');
