@@ -1,48 +1,26 @@
 name: Release
 
-# 发版流程：推 tag → 到 Actions 手动 Run workflow（填入 tag）→ 跑质量门 + 打包 + 发 Release。
-#
-# 为什么不是 `push: tags` —— 这一条是 2026-12-11 用线上数据换来的。
-#
-# GitHub 的缓存作用域跟着 `github.ref` 走，而 tag 触发的运行 ref 是 `refs/tags/vX.Y.Z`：
-#   - tag 与 tag 之间互不可见（官方文档原话：release-a 的缓存 release-b 读不到）
-#   - tag 也读不到 main 上的缓存（所以「在 main 上预热」这条常见解法无效）
-# 每次发版都是新 tag，于是**存下来的缓存永远没人能读**。
-#
-# 实证（不是推测）：仓库里 17 份缓存的 `last_accessed_at` 全部精确等于 `created_at`，
-# 8 个 tag 各存 1169 MB，合计 9.41 GB / 10 GB 配额。每次运行白付 48~70 秒上传
-# 1.2 GB，然后下一次永远 miss —— 每个 tag 都在冷编译 525 个 crate。
-#
-# 改成 `workflow_dispatch` 之后，`github.ref` 是**触发时选的分支**（main），
-# 而源码由 `inputs.tag` 检出。两者解耦，于是：
-#   github.ref = refs/heads/main  → 缓存作用域是默认分支，可读写、自维持
-#   checkout 的 ref = 指定 tag    → 打出来的包仍然是那个不可变的 tag
-# 实测归零：缓存每次都能命中，Rust 编译从 206s 降到约 40s。
-#
-# 代价（写清楚，别假装没有）：
-#   1. 发版多一步 —— 推完 tag 要去 Actions 点 Run workflow 并填 tag。
-#   2. **工作流逻辑取自 main、源码取自 tag**。改构建步骤必须先合进 main 才生效。
-#      这一条实际上比旧方式更好：以前某个旧 tag 里带着有 bug 的 workflow，
-#      根本没法修；现在修 main 就对所有后续版本生效。
+# 推 tag 即发版。推一个 v* 标签上去，自动跑质量门、打包、创建 Release。
 #
 # 版本口径：tag 形如 v1.2.3，必须与 package.json / tauri.conf.json / Cargo.toml 三处完全一致。
 on:
+  push:
+    tags:
+      - 'v[0-9]*'
+  # 保留手动入口只为一件事：**预演**。
+  # 在 Actions 里选一个已推的 tag 作为 ref 触发，dry_run 默认勾着 ——
+  # 跑的质量门、打包、签名校验与正式发版完全一样，只是不创建 Release。
+  # 用途是「打 tag 之前先确认 CI 能打出合格的包」，毕竟 tag 一推就是真发版。
   workflow_dispatch:
     inputs:
-      tag:
-        description: '要发布的 tag（形如 v0.4.1，必须已存在且与三处版本号一致）'
-        required: true
-        type: string
       dry_run:
         description: 只预演（跑完质量门与打包，不创建 GitHub Release）
         type: boolean
         default: true
 
-# 同一个 tag 的多次手动触发不并发，也不打断已开始的构建。
-# 注意用 inputs.tag 而不是 github.ref —— dispatch 时 ref 恒为 main，
-# 拿它做 group 会让所有 tag 排成一队互相等待。
+# 同一个 ref 重复推送不并发，也不打断已开始的构建
 concurrency:
-  group: release-${{ inputs.tag }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -56,12 +34,8 @@ jobs:
 
     steps:
       - name: Checkout
-        # **必须显式指定 ref**。dispatch 时 github.ref 是 main，不写这一行就会检出
-        # main 的最新提交，然后用它打出一个「名为 v0.4.1、内容是 main」的包。
-        # 这种错不会报任何错 —— 包能装、能跑、版本号也对，只是里面的代码不是那个 tag。
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
           fetch-depth: 0 # 自动生成变更日志需要完整 tag 历史
 
       - name: Setup Node
@@ -73,25 +47,41 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
-      # 缓存现在真的能命中了（2026-12-11 改触发方式之后），所以这里恢复保存。
+      # ---------- 这里**故意没有** Swatinem/rust-cache ----------
       #
-      # 改动前的情况，留作记录：本 workflow 原由 `push: tags` 触发，github.ref 是
-      # refs/tags/vX.Y.Z，而 GitHub 的缓存作用域跟着 ref 走 —— tag 与 tag 互不可见。
-      # 于是每次发的都是新 tag，存下的缓存永远没人读。实证：17 份缓存的
-      # last_accessed_at 全部精确等于 created_at，8 个 tag 攒了 9.41 GB / 10 GB 配额。
+      # 曾经有，2026-12-11 整步删除。理由不是「缓存不重要」，而是它在 tag 触发的
+      # 流水线上**结构性地不可能命中**：
       #
-      # 改成 workflow_dispatch 后 github.ref = refs/heads/main，作用域变成默认分支，
-      # 读写都正常，且每次发版顺便把缓存刷新给下一次用 —— 不需要额外的预热 workflow。
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: 'src-tauri -> target'
-          # 三个 profile 的产物各占一份（test / debug / release），实测合计 2~3 GB。
-          # 存的是「跑一次就要重编 525 个 crate」的东西，这个体积换得回来。
-          #
-          # 注意这条 cache 的 key 包含 Cargo.lock 的哈希：一旦增删依赖，整份失效，
-          # 那一次会退回冷编译。这属于正常代价，不要为了「命中率」去改 key 结构。
-          save-if: 'true'
+      #   GitHub 的缓存作用域跟着 github.ref 走。tag 触发的运行 ref 是
+      #   refs/tags/vX.Y.Z，而官方文档明确：不同 tag 之间互不可恢复，
+      #   tag 触发的运行也读不到默认分支的缓存。每次发版都是一个新 tag，
+      #   所以上一份缓存永远没有读者。
+      #
+      #   实证：仓库里 17 份缓存的 last_accessed_at 全部精确等于 created_at
+      #   （写进去之后一次都没被读过），8 个 tag 各存 1169 MB，合计
+      #   9.41 GB / 10 GB 配额（94%）。
+      #
+      # 代价是两头都亏：每次发版白付 ~30s 压缩上传 992 MB，然后下一次必然 miss，
+      # 每个 tag 都在冷编译 525 个 crate；同时逼近配额后按 LRU 淘汰，
+      # 变成「最大的几份互相挤掉对方」的抖动。
+      #
+      # 试过的替代方案，都不成立：
+      #   - save-if: 'false'（只恢复不保存）→ 省掉上传，但仍然每次都 miss，
+      #     冷编译一分不少，只是不再占配额。
+      #   - 在 main 上预热一条 nightly workflow → tag 运行读不到 main 的缓存，
+      #     白编译一份；而且预热 workflow 必须与这条逐字节对齐 runner/toolchain/
+      #     target/env，漏一个变量就全盘失效，日志里只留一行 No cache found。
+      #   - 改成 workflow_dispatch 对 main 触发、按 tag 检出 → 缓存确实能命中
+      #     （实测 11 分钟，cargo test 206s→167s 且后续可到 ~40s），但它改变了
+      #     发版方式：推 tag 不再自动跑，得去 Actions 手动触发两次。用户明确
+      #     要求保留「推 tag 自动发版」，所以没有采用。
+      #
+      # 结论：在「推 tag 自动发版」这个前提下，这一步没有任何收益，删掉净省
+      # 30~70 秒与全部配额占用。Rust 依赖由 runner 的预装工具链 + crates.io 直连
+      # 解决（见下一步移除国内镜像），每次冷编译就是这条路的固有成本。
+      #
+      # 如果哪天真能接受手动触发，把这一步加回来即可 —— key 结构与现在一致，
+      # 恢复后立刻就能命中。
 
       # 项目内的 .cargo/config.toml 指向国内镜像 rsproxy.cn（本地构建需要）。
       # GitHub 托管机器在海外，走镜像反而绕远，这里临时移除以使用官方 crates.io。
@@ -144,39 +134,50 @@ jobs:
             }
           }
 
-          # 改成 workflow_dispatch 后，tag 由输入给出（不再有「推 tag」这条路径），
-          # 所以这里始终校验。三条口径：
-          #   1. 形如 vX.Y.Z
-          #   2. 与三处版本号逐字相同
-          #   3. 在仓库里真实存在（checkout 已按它检出，这里再确认一次来源，
-          #      避免「输入的 tag 和实际检出的东西不是同一个」这种隐性错位）
-          $tag = '${{ inputs.tag }}'.Trim()
-          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
-            throw "输入的 tag '$tag' 不是 vMAJOR.MINOR.PATCH 形式，拒绝发版"
+          # 两条口径分开算：
+          #   推 tag 发版 —— tag 必须是 vX.Y.Z，且与版本号逐字相同
+          #   手动预演   —— 没有 tag（可以选分支触发），只要三处彼此一致
+          # 上面那段已经覆盖了一致性，这里只管 tag。
+          $expected = $pkg
+          $tag = ''
+          if ('${{ github.ref_type }}' -eq 'tag') {
+            $tag = '${{ github.ref_name }}'
+            if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+              throw "tag '$tag' 不是 vMAJOR.MINOR.PATCH 形式，拒绝发版"
+            }
+            if ($Matches[1] -ne $expected) {
+              throw "tag $tag 与版本号 $expected 不一致。发版前先把三处版本号改成 $($Matches[1]) 并提交"
+            }
+
+            # 确认检出的就是该 tag 指向的提交。
+            #
+            # `--verify --quiet` 不能省：不带它时，tag 不存在的话
+            # `git rev-parse "refs/tags/v9.9.9^{commit}"` 会**把参数原样打进 stdout**
+            # 并返回 128 —— $tagCommit 拿到一个非空字符串，后面「非空即存在」的
+            # 判断会直接放行。实测确认过（存在的 tag / 不存在的 tag / 分支名冒充）。
+            $head = (git rev-parse HEAD).Trim()
+            $tagCommit = (git rev-parse --verify --quiet "refs/tags/$tag^{commit}" 2>$null)
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tagCommit)) {
+              throw "仓库里找不到 tag $tag，但本次是由 tag 触发的，状态不一致"
+            }
+            $tagCommit = $tagCommit.Trim()
+            if ($head -ne $tagCommit) {
+              throw "检出的提交 $head 不是 tag $tag 指向的 $tagCommit"
+            }
+            Write-Output "tag 存在且与版本号一致：$tag -> $tagCommit"
           }
-          if ($Matches[1] -ne $pkg) {
-            throw "tag $tag 与版本号 $pkg 不一致。发版前先把三处版本号改成 $($Matches[1]) 并提交"
+          else {
+            # 走到这里说明是手动触发、且 ref 不是 tag（选的是分支）。
+            # 这种运行只允许预演：如果去掉 dry_run 勾选，后面 tauri-action 的
+            # tagName 会拿到分支名（main），产出一个挂在 main 上、没有 tag 对应的
+            # Release —— 既不在版本历史里，客户端更新检查也找不到它。一律拦下。
+            if ('${{ inputs.dry_run }}' -ne 'true') {
+              throw "当前 ref 是 '${{ github.ref }}'，不是 tag。正式发版请推 tag；手动触发只用于预演，请勾上 dry_run"
+            }
+            Write-Output "手动预演：当前版本 $expected（ref=${{ github.ref }}，跳过 tag 校验，不会创建 Release）"
           }
 
-          # 确认检出的确实是这个 tag 指向的提交，而不是某个分支的 HEAD。
-          #
-          # `--verify --quiet` 是必须的，不是风格偏好：不带它时，tag 不存在的话
-          # `git rev-parse "refs/tags/v9.9.9^{commit}"` 会**把参数原样打进 stdout**
-          # 并返回 128 —— 于是 $tagCommit 拿到一个非空字符串（就是那句 refs/tags/...），
-          # 后面「非空即存在」的判断会直接放行。实测确认过这个行为。
-          # 带上之后：不存在 → 输出为空、退出码 1。
-          $head = (git rev-parse HEAD).Trim()
-          $tagCommit = (git rev-parse --verify --quiet "refs/tags/$tag^{commit}" 2>$null)
-          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tagCommit)) {
-            throw "仓库里找不到 tag $tag。先执行 git tag $tag 并 push 到远程，再从 Actions 触发"
-          }
-          $tagCommit = $tagCommit.Trim()
-          if ($head -ne $tagCommit) {
-            throw "检出的提交 $head 不是 tag $tag 指向的 $tagCommit。检查 workflow 的 checkout ref 配置"
-          }
-          Write-Output "tag 存在且与版本号一致：$tag -> $tagCommit"
-
-          'version=' + $pkg | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          'version=' + $expected | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           'tag='     + $tag | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: 安装依赖
@@ -252,9 +253,11 @@ jobs:
         id: notes
         shell: pwsh
         run: |
-          # 取上一个步骤输出的 tag，而不是 github.ref_name
-          # （dispatch 时 ref_name 是 main，拿它去找 docs/release-notes/main.md 必然落空）
+          # tag 来自上一步的输出（tag 触发时是 vX.Y.Z；手动预演选分支时是空串）。
+          # 这里用 `|| github.ref_name` 兜底，是为了让手动预演在「选了 tag 作为 ref」
+          # 的情况下也能找到对应的发布说明 —— 那种场景下 ref_name 就是 tag 本身。
           $tag = '${{ steps.version.outputs.tag }}'
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = '${{ github.ref_name }}' }
           $src = "docs/release-notes/$tag.md"
 
           if (Test-Path $src) {
@@ -308,22 +311,19 @@ jobs:
       # ---------- 打包并发布 ----------
 
       - name: 预演：本地打包并签名（不发布）
-        # 预演分支：与 tauri-action 打同一个包、用同一把签名私钥，
-        # 只是不上传、不建 Release。目的就是让「CI 能不能打出合格的包」
-        # 在真正发版之前有答案，而不是等发版那次才第一次知道。
-        if: inputs.dry_run
+        # 只在手动触发且 dry_run 勾着时走这里。tag 推送时 inputs.dry_run 不存在，
+        # 表达式的值按 false 处理，所以不会被误触发。
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npx tauri build --bundles nsis
 
       - name: 构建安装包并创建 Release
-        # 手动预演时不执行（dry_run 的默认值就是 true，想真发版得显式关掉）。
-        #
-        # 注意：改成 workflow_dispatch 之后**只有这一条触发路径**，所以条件里
-        # 不能再有 `github.event_name != 'workflow_dispatch'` —— 那个分支恒为假，
-        # 会导致真正发版的那一次永远跳过建 Release，而日志上看起来一切正常。
-        if: inputs.dry_run == false
+        # 两条路径二选一：
+        #   tag 推送        → 走这里（自动发版的主路径）
+        #   手动 + dry_run  → 跳过（那是预演，只验能不能打出合格的包）
+        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
         # 同时产出更新签名：createUpdaterArtifacts 已开（tauri.conf.json），
         # 私钥通过 TAURI_SIGNING_PRIVATE_KEY 注入，tauri 会为 NSIS 包生成
         # `note-book_<版本>_x64-setup.exe.sig`，客户端内置公钥校验该签名。
@@ -336,8 +336,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          # 用输入里的 tag，不是 github.ref_name（dispatch 时那是 main）
-          tagName: ${{ steps.version.outputs.tag }}
+          tagName: ${{ github.ref_name }}
           releaseName: '便笺 v${{ steps.version.outputs.version }}'
           releaseBody: '安装包见下方 Assets。完整说明见仓库 docs/release-notes/。'
           releaseDraft: false
@@ -359,7 +358,7 @@ jobs:
         run: npm run verify:bundle
 
       - name: 收尾：校验签名 + 写说明 + 规范资产名
-        if: inputs.dry_run == false
+        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
         # 三件事合成一步，因为它们读的是同一组产物、用的同一个版本号与 token，
         # 拆开只会让三处各自重复取一遍值、各自起一次 pwsh。
         #
@@ -371,7 +370,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag  = '${{ steps.version.outputs.tag }}'
+          $tag  = '${{ github.ref_name }}'
           $ver  = '${{ steps.version.outputs.version }}'
           $repo = '${{ github.repository }}'
           $dir  = 'src-tauri/target/release/bundle/nsis'
@@ -477,14 +476,11 @@ jobs:
           Write-Output "配对检查通过：$($sigNames.Count) 个签名与安装包一一对应"
 
       - name: 预演结论
-        if: inputs.dry_run
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         shell: pwsh
         run: |
           Write-Output '预演通过：质量门 + 打包 + 签名校验全绿，没有创建 Release。'
           Write-Output ''
-          Write-Output '下一步 —— 真发版：'
-          Write-Output '  1. 确认 tag 已推到远程：git push origin ${{ inputs.tag }}'
-          Write-Output '  2. Actions -> Release -> Run workflow'
-          Write-Output '  3. 填同一个 tag，把 dry_run 的勾去掉，再跑一次'
-          Write-Output ''
-          Write-Output '注意两次跑的是同一份源码（同一个 tag），预演绿了就说明正式那次只差发布动作。'
+          Write-Output '下一步：正式发版就是推 tag ——'
+          Write-Output '  git tag ${{ github.ref_name }} && git push origin ${{ github.ref_name }}'
+          Write-Output '推上去之后流水线会自动跑，不需要再来 Actions 点第二次。'
