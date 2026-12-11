@@ -246,7 +246,7 @@ pub fn update_settings(
     // 老版本勾过「开机自动启动」的用户，卸载或升级后不该还在偷偷自启 ——
     // 那是一个界面上已经找不到、却仍在生效的设置。清理失败只记警告，
     // 不挡住其它设置落库。
-    if let Err(e) = crate::core::platform::set_autostart(false) {
+    if let Err(e) = crate::core::platform::clear_autostart() {
         warnings.push(e.to_string());
     }
 

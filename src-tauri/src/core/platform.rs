@@ -1,7 +1,7 @@
 //! Windows 系统调用统一入口。
 //!
 //! 所有平台相关代码集中在此，用 cfg 保护并提供可编译兜底分支。
-//! 这里只做两类事：开机自启（注册表 HKCU）与在资源管理器中显示路径。
+//! 这里只做两类事：清理遗留的开机自启项（注册表 HKCU）与在资源管理器中显示路径。
 
 use crate::error::{AppError, AppResult};
 
@@ -11,54 +11,38 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(target_os = "windows")]
 const RUN_VALUE: &str = "NotesBook";
 
-/// 设置开机自启。
+/// 删除遗留的开机自启项。
 ///
-/// 写入 HKCU 而非 HKLM：**不需要管理员权限**，不会触发 UAC。
-/// 这也是 per-user 安装的前提——受限账户也能用。
+/// **这个函数只删不写**（v0.4.1 起）。开机自启已从功能里移除，但老版本
+/// 勾过的机器注册表里还留着 `HKCU\...\Run\NotesBook`，卸载或升级后仍在
+/// 偷偷自启 —— 那是一个界面上已经找不到、却还生效的设置，比没有更糟。
+/// 所以每次保存设置都顺手清一次，不留切换开关。
 ///
-/// 命令行带 `--silent`：注册表 Run 项不带参数时，开机后应用会正常
-/// 显示主窗口，直接盖在用户刚登录的桌面上。带 --silent 后
-/// `tray::restore_window` 会把它当成「只驻留托盘」，窗口不出现。
+/// 删 `HKCU` 而非 `HKLM`：per-user 安装没有管理员权限，也从没写过 HKLM。
 ///
-/// **用 winreg 直接写 API，不再 shell out 到 `reg.exe`**。
+/// **用 winreg 直接调 API，不 shell out 到 `reg.exe`**。
 /// 原来的实现调 reg.exe，实测在装了安全软件的机器上会返回
-/// `os error 5 拒绝访问`——安全软件把 reg.exe 拉黑后连执行都做不到，
-/// 和「有没有权限写这个键」根本不是一回事。直接调 RegSetValueEx
+/// `os error 5 拒绝访问` —— 安全软件把 reg.exe 拉黑后连执行都做不到，
+/// 和「有没有权限写这个键」根本不是一回事。直接调 RegDeleteValue
 /// 走的是进程自己已有的权限，绕开了整条命令执行链。
 #[cfg(target_os = "windows")]
-pub fn set_autostart(enable: bool) -> AppResult<()> {
+pub fn clear_autostart() -> AppResult<()> {
     use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS};
     use winreg::RegKey;
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
 
-    if enable {
-        let exe = std::env::current_exe()
-            .map_err(|e| AppError::Io(format!("取当前程序路径失败：{e}")))?;
-        // 路径可能含空格（%LOCALAPPDATA%\便笺\notes-book.exe 中文+空格都可能），
-        // 必须加引号；--silent 让登录后只驻留托盘不弹窗。
-        let value = format!("\"{}\" --silent", exe.display());
-
-        let (key, _) = hkcu
-            .create_subkey(RUN_KEY)
-            .map_err(|e| map_reg_error(e, "打开自启注册表键"))?;
-        key.set_value(RUN_VALUE, &value)
-            .map_err(|e| map_reg_error(e, "写入自启项"))?;
-    } else {
-        // 键或值不存在属于正常情况（本来就没开），不算失败。
-        let key = match hkcu.open_subkey_with_flags(RUN_KEY, KEY_ALL_ACCESS) {
-            Ok(k) => k,
-            Err(_) => return Ok(()),
-        };
-        match key.delete_value(RUN_VALUE) {
-            Ok(()) => {}
-            // ERROR_FILE_NOT_FOUND (2)：值不存在，视为已关闭
-            Err(e) if e.raw_os_error() == Some(2) => {}
-            Err(e) => return Err(map_reg_error(e, "删除自启项")),
-        }
+    // 键或值不存在属于正常情况（本来就没开过），不算失败。
+    let key = match hkcu.open_subkey_with_flags(RUN_KEY, KEY_ALL_ACCESS) {
+        Ok(k) => k,
+        Err(_) => return Ok(()),
+    };
+    match key.delete_value(RUN_VALUE) {
+        Ok(()) => Ok(()),
+        // ERROR_FILE_NOT_FOUND (2)：值不存在，视为已清理
+        Err(e) if e.raw_os_error() == Some(2) => Ok(()),
+        Err(e) => Err(map_reg_error(e, "删除自启项")),
     }
-
-    Ok(())
 }
 
 /// 把 Windows 错误码翻译成用户能看懂的一句话。
@@ -70,7 +54,7 @@ fn map_reg_error(e: std::io::Error, action: &str) -> AppError {
     let hint = match e.raw_os_error() {
         // ERROR_ACCESS_DENIED
         Some(5) => "被系统策略或安全软件拦截。请把本程序加入安全软件信任区后重试；\
-                    若公司电脑启用了组策略，开机自启可能被管理员禁用。"
+                    若公司电脑启用了组策略，该注册表项可能被管理员锁定。"
             .to_string(),
         _ => String::new(),
     };
@@ -82,16 +66,12 @@ fn map_reg_error(e: std::io::Error, action: &str) -> AppError {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn set_autostart(_enable: bool) -> AppResult<()> {
-    Err(AppError::Invalid("开机自启仅支持 Windows".into()))
+pub fn clear_autostart() -> AppResult<()> {
+    // 非 Windows 上压根不会写出这个键，无事可做，也就不该报错：
+    // 它现在是「顺手清理」，失败会让设置保存带一条没有可操作性的警告。
+    Ok(())
 }
 
-/// 查询当前是否已设为开机自启。
-///
-/// 同样走 winreg：查询和写入必须用同一套通道，否则会出现
-/// 「写成功但读不到」的假阴性——写入绕开了被拉黑的 reg.exe，
-/// 查询却还在靠它，页面自然显示成没开启。
-///
 /// 在资源管理器中打开并选中文件。
 #[cfg(target_os = "windows")]
 pub fn reveal_in_explorer(path: &str) -> AppResult<()> {
