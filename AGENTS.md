@@ -37,7 +37,7 @@ node .shots/e2e.mjs --exe <exe> # 指定任意带调试端口的产物（release
 - 版本号三处必须一致：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`。
   CI 只在推 `v*` tag 时跑，推 main 不触发任何流水线。
 - 行尾：仓库按 `.gitattributes` 归一为 LF。编辑已有 CRLF 文件时不要混用行尾。
-- 覆盖率口径：`src/lib/` 十二个文件必须 100%（分支 95%），其余只统计不设门槛。
+- 覆盖率口径：`src/lib/` 十三个文件必须 100%（分支 95%），其余只统计不设门槛。
   不要写「前端覆盖率 100%」——那只是 lib 层的数字。
 - 注释与文案写「为什么」，不写「做了什么」；用户可见文案用中文。
 

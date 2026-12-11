@@ -357,7 +357,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `src/components/Editor.test.tsx` | 35 | 输入三处同步、**待办勾选回写正文**、保存状态指示、**待办快捷键接线（含输入法组词不误触）** |
 | `src/components/UpdateSection.test.tsx` | 32 | **「暂不更新」绝不删缓存**、重启后仍能装已下载的包、最新时清理旧包、下载失败可重试、安装失败不假装成功、**被安全软件拦下时不退出应用且可重试**、下载进度与不确定进度 |
 | `src/hooks/useStore.hook.test.tsx` | 29 | **重载丢弃过期响应**、首启失败进 fatal、卸载后不写入、主题/字号/侧栏宽副作用、toast 与撤销条自动关闭 |
-| `src/components/TodoDrawer.test.tsx` | 22 | 整行可点即勾选、**顺序不随勾选重排**、进度与剩余项数、空状态文案、复制与定位两个次要动作 |
+| `src/components/TodoDrawer.test.tsx` | 24 | 整行可点即勾选、**顺序不随勾选重排**、进度与剩余项数、空状态文案、**复制 / 定位按钮已移除（v0.4.1 把宽度还给文字）**、**文字两行截断（全文留 DOM，悬停浮出气泡；装得下不弹）**、**气泡随滚动收起** |
 | `src/hooks/useStore.test.ts` | 23 | reducer 状态迁移（全部 action） |
 | `src/lib/autosave.test.ts` | 21 | 自动保存队列、重试退避、**串稿防护**（id 与内容绑定） |
 | `src/lib/fonts.test.ts` | 21 | 预设字体栈拼装、自定义字体名映射与回退栈 |
@@ -387,27 +387,27 @@ npm run verify:bundle        # 打包产物校验（6 项）
 ### 覆盖率怎么说才诚实
 
 `npm run test:coverage` 统计 `src` 下 **36 个运行时源码文件**（App + 12 个组件 + 10 个 hook
-+ 13 个 lib 文件），下面是 v0.3.6 的实测（2026-12-10，v8 provider）。不在分母里的有四个：
++ 13 个 lib 文件），下面是 v0.4.1 的实测（2026-12-11，v8 provider）。不在分母里的有四个：
 `types.ts`（纯类型声明）、`main.tsx`（三行挂载）、`sticker.tsx`（贴纸入口，逻辑全在
 `useStickerWindow` 里，有测试）、`perf.ts`（只有打点与 `console`）。前两个写在
 `vitest.config.ts` 的 `exclude` 里，后两个本来就不在 `include` 的匹配范围内：
 
 | 指标 | 数字 |
 |---|---|
-| 语句 / 行 | 97.0% |
-| 分支 | 91.7% |
-| 函数 | 91.9% |
-| `src/lib/*`（13 个文件） | **语句 / 行 / 函数 100%，分支 98.61%**（硬门槛） |
-| `lib` 分支最低的两个 | `text.ts` 97.14%、`fontLoader.ts` 95.34%（门槛 95%，都踩线达标） |
+| 语句 / 行 | 97.16% |
+| 分支 | 91.93% |
+| 函数 | 92.50% |
+| `src/lib/*`（13 个文件） | **语句 / 行 / 函数 100%，分支 98.63%**（硬门槛） |
+| `lib` 分支最低的两个 | `text.ts` 97.32%、`fontLoader.ts` 95.34%（门槛 95%，都踩线达标） |
 | 行 100% 的组件 | `CaptureOverlay` / `HistoryDrawer` / `TitleBar` / `TodoDrawer` / `StickerBody` / `Overlays` / `TrashDrawer` |
-| `Sidebar` | 98.38%，分支 84.65%，函数 96%（窗口化之后不再是 100%：测量/聚焦那几条只在真实布局里走到的分支） |
-| `SettingsDrawer` / `UpdateSection` | 96.94% / 95.36% |
-| `Editor` | 92.49%，分支 91.59%，函数 86.66% |
-| `icons.tsx` | 97.81% |
-| `useStore` / `useReminders` / `useActiveNoteSync` / `useStickerAppearance` | 93.53%（函数 86.36%）/ 100% / 100% / 100% |
+| `Sidebar` | 98.16%，分支 84.65%，函数 96%（窗口化之后不再是 100%：测量/聚焦那几条只在真实布局里走到的分支） |
+| `SettingsDrawer` / `UpdateSection` | 95.53% / 95.20% |
+| `Editor` | 95.31%，分支 93.10%，函数 86.66% |
+| `icons.tsx` | 94.20%，分支 100%，函数 92% |
+| `useStore` / `useReminders` / `useActiveNoteSync` / `useStickerAppearance` | 93.46%（函数 86.36%）/ 100% / 100% / 100% |
 | `useAutosave` | 94.91%，函数 75% |
 | `useStickerWindow` | 98.21%，分支 77.08%，函数 50% |
-| `App.tsx` | 91.32%，分支 85.29%，函数 **61.9%**（最弱一环；拖放、托盘、删除与改色都已搬出，剩内联箭头） |
+| `App.tsx` | 92.59%，分支 85.64%，函数 **65%**（最弱一环；拖放、托盘、删除与改色都已搬出，剩内联箭头） |
 
 **门槛只卡 `src/lib/` 十三个文件**（语句 / 行 / 函数 100%，分支 95%），从 `vitest.config.ts` 的 glob 阈值生效。其余只统计、不设门槛，理由：
 
@@ -441,7 +441,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 195 条，分两层（`cargo test --lib -- --list` 汇总）。
 
-> **有两条的「通过」可能是空跑，别被 187 这个数字骗了。**
+> **有两条的「通过」可能是空跑，别被 195 这个数字骗了。**
 > `core/update.rs` 的 `check_live_release` 与 `download_live_installer` 要真连 GitHub，
 > 没设 `NOTESBOOK_NET_TEST=1` 时直接 `eprintln! + return` —— 它们**不会失败，也不会
 > 标 ignored**，所以汇总里永远显示 `195 passed, 0 ignored`。
