@@ -357,6 +357,27 @@ jobs:
         # 而它恰恰是预演最该验的东西（打包能不能成、体积对不对）。
         run: npm run verify:bundle
 
+      # ---------- 冒烟：release 产物真的能开出界面吗 ----------
+      #
+      # 这一步补的是一个存在了很久的缺口：上面四个真实窗口脚本
+      # （e2e / 备份 / 布局 / 多窗口）跑的都是 `tauri build --debug` 的产物，
+      # 而用户装的是 release 包。历史上最严重的故障（97c69b9「装完双击没有
+      # 任何窗口」）**只在 release 包里出现**：WebView2 的 renderer 进程
+      # 根本不创建 → 页面停在 about:blank → 前端 JS 一行不跑 →
+      # frontend_ready 永不被调用 → 窗口配置是 visible:false → 永远不显示。
+      #
+      # 那次是四个脚本全绿、产物校验也全绿，用户装完依然黑屏。
+      # 判据取「子进程里有没有 type=renderer」，而不是「进程还活着」——
+      # 上面那个 bug 里 notes-book.exe 好端端跑着，只是没有一个窗口。
+      #
+      # 位置说明（重要）：tauri-action 是「打包 + 建 Release」一步完成，
+      # 所以这一步只能跑在 Release 已经建好之后。也就是说冒烟失败时，
+      # Release 已经在 GitHub 上了 —— 本步骤的失败信息会明确要求人工下架。
+      # 之所以不拆开 tauri-action（先打包、验完再上传），是因为签名、
+      # 资产改名、更新链路都在它里面，拆开的回归风险大于这点收益。
+      - name: 冒烟：release 产物能否真的渲染出界面
+        run: node .shots/smoke-release.mjs --exe src-tauri/target/release/notes-book.exe --timeout 45
+
       - name: 收尾：校验签名 + 写说明 + 规范资产名
         if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
         # 三件事合成一步，因为它们读的是同一组产物、用的同一个版本号与 token，
