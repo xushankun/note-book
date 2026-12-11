@@ -12,7 +12,7 @@ Windows 桌面便笺：Tauri v2 + React 19 + SQLite（rusqlite bundled）。数�
 ```bash
 npm install
 npm run check                  # tsc + vitest + 覆盖率门槛，约 30s
-npm run e2e:dev                # 真实 WebView2，68 条，按需构建
+npm run e2e:dev                # 真实 WebView2，73 条，按需构建
 npm run regress                # 五层：单元 / e2e / 多窗口 / 视觉 / Rust
 npm run regress -- --fast      # 只单元，改前端时用
 node .shots/e2e.mjs --exe <exe> # 指定任意带调试端口的产物（release 也行）

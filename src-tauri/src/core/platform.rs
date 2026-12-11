@@ -92,30 +92,6 @@ pub fn set_autostart(_enable: bool) -> AppResult<()> {
 /// 「写成功但读不到」的假阴性——写入绕开了被拉黑的 reg.exe，
 /// 查询却还在靠它，页面自然显示成没开启。
 ///
-/// 读不到一律按「未开启」处理：这个函数只用于回显开关状态，
-/// 报错没有可操作性，没必要把用户拖进一个没人能处理的弹窗。
-#[cfg(target_os = "windows")]
-#[allow(dead_code)]
-pub fn is_autostart_enabled() -> bool {
-    use winreg::enums::HKEY_CURRENT_USER;
-    use winreg::RegKey;
-
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let key = match hkcu.open_subkey(RUN_KEY) {
-        Ok(k) => k,
-        Err(_) => return false,
-    };
-    // 只判断值存不存在，不校验内容：用户可能手工改过命令行，
-    // 那也是「开着」，不该因为路径对不上就显示成关闭。
-    key.get_value::<String, _>(RUN_VALUE).is_ok()
-}
-
-#[cfg(not(target_os = "windows"))]
-#[allow(dead_code)]
-pub fn is_autostart_enabled() -> bool {
-    false
-}
-
 /// 在资源管理器中打开并选中文件。
 #[cfg(target_os = "windows")]
 pub fn reveal_in_explorer(path: &str) -> AppResult<()> {
