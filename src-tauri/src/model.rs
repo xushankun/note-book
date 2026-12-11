@@ -113,7 +113,6 @@ pub struct Settings {
     #[serde(default = "default_font_family")]
     pub font_family: String,
     pub sidebar_width: i64,
-    pub autostart: bool,
     pub close_to_tray_hint_shown: bool,
     /// 唤出窗口的全局快捷键，形如 `Ctrl+Alt+N`；空串表示关闭。
     ///
@@ -123,9 +122,6 @@ pub struct Settings {
     /// 全部悄悄重置。加 default 才能真正兼容旧配置。
     #[serde(default = "default_global_shortcut")]
     pub global_shortcut: String,
-    /// 新建空白便笺后，若一直没写内容就切走，是否自动丢弃。
-    #[serde(default = "default_true")]
-    pub drop_empty_draft: bool,
 }
 
 fn default_global_shortcut() -> String {
@@ -136,10 +132,6 @@ fn default_font_family() -> String {
     "system".to_string()
 }
 
-fn default_true() -> bool {
-    true
-}
-
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -147,10 +139,8 @@ impl Default for Settings {
             font_size: "md".into(),
             font_family: default_font_family(),
             sidebar_width: 258,
-            autostart: false,
             close_to_tray_hint_shown: false,
             global_shortcut: default_global_shortcut(),
-            drop_empty_draft: true,
         }
     }
 }

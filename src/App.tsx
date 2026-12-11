@@ -50,11 +50,6 @@ export default function App() {
   const [trashOpen, setTrashOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [todosOpen, setTodosOpen] = useState(false)
-  /** 待办抽屉点了某一行 → 正文滚过去。
-   *
-   *  存对象而不是行号：连点同一条时行号没变，effect 不会重跑，
-   *  但用户是「又想看一次」，应该再滚一次。新对象 = 新引用 = 必触发。 */
-  const [jump, setJump] = useState<{ line: number } | null>(null)
   const [ctx, setCtx] = useState<{ id: string; x: number; y: number } | null>(null)
   const [remindAnchor, setRemindAnchor] = useState<{ x: number; y: number; w: number } | null>(null)
   const [confirmDel, setConfirmDel] = useState<{ id: string; title: string } | null>(null)
@@ -139,16 +134,17 @@ export default function App() {
       // 否则没地方可写（见 db::create 的注释）。而"用户到底会不会写"
       // 只能等到他离开这条时才看得出来。
       //
+      // 曾经这是一个开关（丢弃空白草稿），默认开。它没有任何反面场景：
+      // 一条只有标题栏的空便笺对谁都没用，留着只会在列表里堆垃圾。
+      // v0.4.1 起恒开，设置里不再出现。
+      //
       // 失败不能挡切换 —— 清理是收尾动作，清不掉最多多一条空便笺。
       const prevId = currentId
-      if (prevId && state.settings.dropEmptyDraft) {
-        const prevContent = draftRef.current
-        if (!prevContent.trim()) {
-          try {
-            await api.dropEmptyDrafts(id)
-          } catch {
-            /* 清理失败不打断切换 */
-          }
+      if (prevId && !draftRef.current.trim()) {
+        try {
+          await api.dropEmptyDrafts(id)
+        } catch {
+          /* 清理失败不打断切换 */
         }
       }
 
@@ -165,7 +161,7 @@ export default function App() {
         perfMark('switch:end')
       }
     },
-    [actions, autosave, currentId, state.settings.dropEmptyDraft],
+    [actions, autosave, currentId],
   )
 
   /* ---------- 告诉后端「主窗正在看哪条」 ----------
@@ -612,7 +608,6 @@ export default function App() {
         onHistory={() => setHistoryOpen(true)}
         onToggleTodos={() => setTodosOpen((v) => !v)}
         todosOpen={todosOpen}
-        jump={jump}
         onDelete={() => {
           if (!currentId) return
           const t = state.notes.find((n) => n.id === currentId)
@@ -656,20 +651,6 @@ export default function App() {
             setDraft(next)
             autosave.onChange(next)
             actions.patchCurrent({ content: next })
-          }}
-          onJumpToLine={(line) => {
-            // 先关抽屉：跳过去就是要看正文，抽屉还压着右边没意义
-            setTodosOpen(false)
-            setJump({ line })
-          }}
-          onCopy={(text) => {
-            // 复制失败不弹「复制失败」：剪贴板被拒（焦点丢失、无权限）
-            // 是个没有补救动作的错误，说不说都得靠用户手动选中。
-            // 成功才给反馈，静默失败是这里唯一合理的选择。
-            void navigator.clipboard
-              .writeText(text)
-              .then(() => actions.toast('已复制', text.length > 40 ? `${text.slice(0, 40)}…` : text))
-              .catch(() => {})
           }}
           onClose={() => setTodosOpen(false)}
         />

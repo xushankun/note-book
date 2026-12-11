@@ -173,10 +173,8 @@ const settings = (): Settings => ({
   fontSize: 'md',
   fontFamily: 'system',
   sidebarWidth: 258,
-  autostart: false,
   closeToTrayHintShown: false,
   globalShortcut: 'Ctrl+Alt+N',
-  dropEmptyDraft: true,
 })
 
 const info = (): AppInfo => ({
@@ -682,20 +680,6 @@ describe('App 空白草稿清理', () => {
     await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n2'))
     expect(api.dropEmptyDrafts).not.toHaveBeenCalled()
   })
-
-  it('设置里关掉自动清理后就不清', async () => {
-    const store = setStore({
-      current: note('blank', { content: '' }),
-      notes: [summary('blank'), summary('n2')],
-    })
-    ;(store.store.state.settings as { dropEmptyDraft: boolean }).dropEmptyDraft = false
-
-    render(<App />)
-    fireEvent.click(screen.getByText('标题 n2'))
-
-    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n2'))
-    expect(api.dropEmptyDrafts).not.toHaveBeenCalled()
-  })
 })
 
 describe('App 删除与撤销', () => {
@@ -951,13 +935,13 @@ describe('App 工具条动作', () => {
     render(<App />)
 
     fireEvent.click(screen.getByTitle('设置提醒'))
-    await waitFor(() => expect(screen.getByText('什么时候提醒')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText('提醒我')).toBeTruthy())
 
     fireEvent.click(screen.getByText(/今晚/))
     await waitFor(() => expect(api.setReminder).toHaveBeenCalled())
     expect(actions.patchCurrent).toHaveBeenCalledWith(expect.objectContaining({ remindState: 'pending' }))
     // 选完弹层要关掉
-    expect(screen.queryByText('什么时候提醒')).toBeNull()
+    expect(screen.queryByText('提醒我')).toBeNull()
   })
 
   it('清除提醒走 clearReminder 而不是 setReminder(null)', async () => {
@@ -973,6 +957,21 @@ describe('App 工具条动作', () => {
 
     await waitFor(() => expect(api.clearReminder).toHaveBeenCalledWith('n1'))
     expect(actions.patchCurrent).toHaveBeenCalledWith({ remindAt: null, remindState: 'none' })
+  })
+
+  /* 真实的铃铛按钮必须带 data-remind-anchor。
+   *
+   * 这条守的是一个真实存在过的缺口：RemindPop 靠这个属性区分
+   * 「点在触发器上」和「点在别处」，而按钮上一直没有它 ——
+   * 于是浮层开着时再点铃铛会被 mousedown 关掉、click 又打开，
+   * 看起来像点了没反应。原来的单测自己造了一个带属性的假触发元素，
+   * 所以永远抓不到真实的按钮缺属性。 */
+  it('铃铛按钮带 data-remind-anchor（否则再点一次会闪一下）', () => {
+    setStore({ current: note('n1'), notes: [summary('n1')] })
+    render(<App />)
+
+    const bell = screen.getByTitle('设置提醒')
+    expect(bell.hasAttribute('data-remind-anchor')).toBe(true)
   })
 })
 

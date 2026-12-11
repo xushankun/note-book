@@ -71,12 +71,9 @@ export interface Settings {
   /** 界面与正文字体。老版本存下来的 settings 里没有这个字段，后端有 serde default 兜底 */
   fontFamily: FontFamily
   sidebarWidth: number
-  autostart: boolean
   closeToTrayHintShown: boolean
   /** 唤出窗口的全局快捷键，如 `Ctrl+Alt+N`；空串表示关闭 */
   globalShortcut: string
-  /** 新建后没写内容就切走时，是否自动丢弃空白草稿 */
-  dropEmptyDraft: boolean
 }
 
 export interface AppInfo {

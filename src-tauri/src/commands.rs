@@ -217,15 +217,13 @@ pub fn update_settings(
     state: State<'_, AppState>,
     settings: Settings,
 ) -> Result<Option<String>, String> {
-    let autostart = settings.autostart;
     let global_shortcut = settings.global_shortcut.clone();
 
     // 改全局快捷键前先读旧值：新键注册失败时要能回退，
     // 否则用户把键改成了一个被占用的组合，结果连旧的也不能用了。
     let old_shortcut = with_db(&state, |db| Ok(db.settings().global_shortcut))?;
 
-    // 设置必须无条件存下来：主题/字号是用户当下就要看到效果的，
-    // 不能因为「开机自启写注册表失败」而被整体回滚。
+    // 设置必须无条件存下来：主题/字号是用户当下就要看到效果的。
     with_db(&state, |db| db.save_settings(&settings))?;
 
     // 通知所有贴纸窗：外观可能变了。
@@ -242,13 +240,13 @@ pub fn update_settings(
         }),
     );
 
-    // 自启需要动注册表，可能被组策略/安全软件拦截。
-    // 失败只记警告、**不 return**：原来的写法一遇到自启失败就提前返回，
-    // 后面的全局快捷键注册被整段跳过，用户看到「有一项没生效」，
-    // 实际是两项都没生效，提示却只说了自启。
     let mut warnings: Vec<String> = Vec::new();
 
-    if let Err(e) = crate::core::platform::set_autostart(autostart) {
+    // 开机自启不再是可配置项（v0.4.1 移除）。这里主动清一次遗留的注册表项：
+    // 老版本勾过「开机自动启动」的用户，卸载或升级后不该还在偷偷自启 ——
+    // 那是一个界面上已经找不到、却仍在生效的设置。清理失败只记警告，
+    // 不挡住其它设置落库。
+    if let Err(e) = crate::core::platform::set_autostart(false) {
         warnings.push(e.to_string());
     }
 
