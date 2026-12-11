@@ -125,16 +125,32 @@ describe('fmtTime', () => {
 })
 
 describe('fmtDateTime', () => {
-  it('时间后面再拼一次时分', () => {
+  /* 旧的实现是「fmtTime + 再拼一次时分」，今天的时间因此变成
+     `16:42 16:42`、昨天的变成 `昨天 07:08 07:08`。当时那条测试把这个重复
+     直接写成了预期，错误就被「固定」下来了 —— 提醒浮层每一行都带着
+     一截多余的时刻。现在时分只出现一次，跨天才带日期前缀。 */
+  it('今天只输出一次时分，不重复', () => {
     const now = new Date()
     const d = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 16, 42)
-    expect(fmtDateTime(d.getTime())).toBe('16:42 16:42')
+    expect(fmtDateTime(d.getTime())).toBe('16:42')
   })
 
-  it('昨天的时间也带前缀', () => {
+  it('昨天带日期前缀，时分只出现一次', () => {
     const now = new Date()
     const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 7, 8)
-    expect(fmtDateTime(y.getTime())).toBe('昨天 07:08 07:08')
+    expect(fmtDateTime(y.getTime())).toBe('昨天 07:08')
+  })
+
+  it('今年更早的日期带月日，时分只出现一次', () => {
+    const now = new Date()
+    const d = new Date(now.getFullYear(), 2, 8, 9, 5)
+    expect(fmtDateTime(d.getTime())).toBe('03/08 09:05')
+  })
+
+  it('往年的日期带完整年份', () => {
+    const now = new Date()
+    const d = new Date(now.getFullYear() - 1, 2, 8, 9, 5)
+    expect(fmtDateTime(d.getTime())).toBe(`${now.getFullYear() - 1}/03/08 09:05`)
   })
 })
 

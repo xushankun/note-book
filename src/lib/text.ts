@@ -251,9 +251,33 @@ export function fmtTime(ts: number): string {
   return `${d.getFullYear()}/${md}`
 }
 
+/** 带时刻的日期，用于「提醒设在哪一刻」「这一版存于何时」这类要说清时分的场合。
+ *
+ *  不复用 `fmtTime` 拼结果：它今天返回 `11:48`、昨天返回 `昨天 07:08`、
+ *  跨天又只返回 `12/08` —— 三种形态里两种已经含时刻，无条件再拼一次就会出现
+ *  `11:48 11:48` 和 `昨天 07:08 07:08`（旧版正是如此，旧测试还把重复写成了
+ *  预期，于是错误被「固定」了下来）。
+ *
+ *  这里按日期重新决定前缀，时分拼且只拼一次：
+ *    今天     → `11:48`
+ *    昨天     → `昨天 07:08`
+ *    今年其它 → `12/08 07:08`
+ *    往年     → `2025/12/08 07:08`
+ */
 export function fmtDateTime(ts: number): string {
   const d = new Date(ts)
-  return `${fmtTime(ts)} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  const now = new Date()
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+
+  if (d.toDateString() === now.toDateString()) return hm
+
+  const y = new Date(now)
+  y.setDate(now.getDate() - 1)
+  if (d.toDateString() === y.toDateString()) return `昨天 ${hm}`
+
+  const md = `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`
+  if (d.getFullYear() === now.getFullYear()) return `${md} ${hm}`
+  return `${d.getFullYear()}/${md} ${hm}`
 }
 
 /** 相对时间，用于保存状态提示。 */
