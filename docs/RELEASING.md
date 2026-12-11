@@ -192,8 +192,48 @@ step 一次 shell 启动与日志分段——更要紧的是减少「四个绿�
 的步骤状态只取最后一条命令的退出码，e2e 挂了而最后一个脚本恰好绿，整步会显示
 通过。这一点在 `.github/workflows/release.yml` 里写明了理由。
 
-耗时参考：首次约 9–12 分钟（要编译全部 Rust 依赖），命中缓存后 6–9 分钟。
-删掉 `cargo check` 之后比之前少约 2–3 分钟。
+### 实测耗时（2026-12-11 核对 GitHub API）
+
+先说结论：**这个流水线的 Rust 缓存从来没命中过，一次都没有。**
+
+证据（`GET /repos/{repo}/actions/caches`）：仓库里有 17 份缓存，每一份的
+`last_accessed_at` 都**精确等于** `created_at` —— 写进去之后没有被任何一次运行读过。
+每份 Rust 缓存 1169 MB，8 个 tag 各存一份，合计 9.41 GB / 10 GB 配额（94%）。
+
+原因不在缓存键，在作用域。GitHub 的缓存按 `github.ref` 隔离：
+
+- 不同 tag 之间**互不可见**（官方文档原话：a cache created for the tag `release-a`
+  would not be accessible to a workflow run triggered for the tag `release-b`）；
+- 每次发版都是**新 tag**，所以上一次存的缓存永远没人能读；
+- tag 触发的运行也读不到 `main` 上的缓存 —— 这就是为什么"预热 main"解决不了。
+
+每次运行都在**冷编译 525 个 crate**，然后花约 48~70 秒把 1.2 GB 打包上传，
+下次再丢掉。这部分既拖慢发版，又占满了配额（超过 10 GB 会触发 LRU 淘汰，
+变成"最大的几份缓存互相挤掉对方"的抖动）。
+
+**如果改成 `workflow_dispatch` 触发**（对 `main` 手动触发、checkout 指定 tag），
+`github.ref` 就变成 `refs/heads/main`，缓存能命中并自维持：逐次发版约 **8–10 分钟**
+（省掉一整轮 crate 编译：`cargo test` 206s + 打包 432s 里的编译部分）。
+代价是发版方式从"推 tag"变成"推 tag + 触发 workflow"，且**工作流逻辑取自 main、
+源码取自 tag** —— 改构建步骤得先合进 main 才对这个版本生效。
+
+当前（推 tag 触发）的实测分布，来自 v0.4.0 / v0.3.6 / v0.3.4 三次运行：
+
+| 阶段 | 耗时 | 说明 |
+|---|---|---|
+| 检出 + 工具链 | ~20s | 含 rust-cache 恢复尝试（必然 miss） |
+| `npm ci` | 11s | |
+| `npm run check` | 40s | 889 条单测，稳定 |
+| `cargo test` | **~206s** | 冷编译，每份缓存都白存 |
+| `tauri build --debug`（e2e 版） | ~49s | |
+| 四个真实窗口脚本 | ~130s | e2e 72s + 备份 9s + 视觉 15s + 贴纸 34s |
+| 打包 NSIS + 建 Release | **~432s** | 最大的一笔，同样是 release profile 冷编译 |
+| 收尾（校验/写说明/改名） | ~8s | 合并前是 9s，四舍五入没差 |
+| Post 缓存上传 | ~48–70s | 上传 1.2 GB，然后没人读 |
+| **合计** | **~19 分钟** | 三次实测 1102s / 1167s / 1193s |
+
+删掉 `cargo check` 省的是 204s，合并步骤省的是十几秒 —— 加起来约 3.5 分钟，
+19.3 → ~15.9 分钟。**但真正的瓶颈是缓存完全失效，那 8 分钟在这一版里省不掉。**
 
 ## 出问题怎么办
 

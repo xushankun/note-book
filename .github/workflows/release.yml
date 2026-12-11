@@ -47,10 +47,33 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      # 注意（2026-12-11 核对）：这一步**从来没命中过**，一次都没有。
+      #
+      # GitHub 的缓存按 github.ref 隔离，而本 workflow 由 tag 推送触发：
+      #   - 不同 tag 之间互不可见（官方文档明说 release-a 的缓存 release-b 读不到）
+      #   - 每次发版都是新 tag，所以上一份缓存永远没人读
+      #   - tag 触发的运行也读不到 main 上的缓存，所以「预热 main」也无效
+      #
+      # 实测证据：仓库里 17 份缓存的 last_accessed_at 全部等于 created_at。
+      # 每份 1169 MB，8 个 tag 攒了 9.41 GB / 10 GB 配额（94%），
+      # 每次运行白付 48~70 秒上传，还逼近配额触发 LRU 抖动。
+      #
+      # 保留它是因为改成 workflow_dispatch 触发（对 main 手动触发、checkout 指定
+      # tag）后 github.ref 变成 refs/heads/main，它会立刻开始生效并自维持。
+      # 那时每次发版省掉一整轮 crate 冷编译（cargo test 206s + 打包里的编译部分）。
+      # 详见 docs/RELEASING.md 的「实测耗时」。
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: 'src-tauri -> target'
+          # 命中不了就别存了：省掉每次 48~70 秒的上传与 1.2 GB 配额占用。
+          # 将来缓存真能命中的时候，这一行要一并删掉。
+          #
+          # 必须写成带引号的 'false'：action 内部是按字符串比较的
+          # （save-if 的用法是 echo "save-if=${{ inputs.save-if }}" >> $GITHUB_OUTPUT
+          # 再与 'true' 比对）。不写引号会被 YAML 解析成布尔 false，
+          # 字符串化之后可能变成空值，那样等于没关。
+          save-if: 'false'
 
       # 项目内的 .cargo/config.toml 指向国内镜像 rsproxy.cn（本地构建需要）。
       # GitHub 托管机器在海外，走镜像反而绕远，这里临时移除以使用官方 crates.io。

@@ -331,6 +331,12 @@ npm run verify:bundle        # 打包产物校验（6 项）
 > 没有独立的 `cargo check`：`cargo test` 编译的是它的严格超集。
 > 四个窗口脚本合成了一个步骤，所以那里**逐个检查退出码** ——
 > PowerShell 多行 run 只看最后一条命令的退出码，不显式检查会漏掉中间失败。
+>
+> **缓存是个坑，已实测确认**：`Swatinem/rust-cache` 在这条流水线上从来没命中过。
+> GitHub 的缓存按 `github.ref` 隔离，tag 与 tag 之间互不可见，而每次发版都是新 tag
+> —— 存的缓存永远没人读。实测 17 份缓存全部 `last_accessed_at == created_at`，
+> 8 个 tag 攒了 9.41 GB / 10 GB 配额。因此加了 `save-if: 'false'`，只恢复不保存，
+> 每次省掉 48~70 秒的 1.2 GB 上传。详解见 [docs/RELEASING.md](docs/RELEASING.md)。
 
 ### 前端测试
 
