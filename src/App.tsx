@@ -681,7 +681,7 @@ export default function App() {
             // 逻辑在 useNoteColor 里（有单测）：改的是当前条时要回读正文。
             if (ctx) void applyColor(ctx.id, c)
           }}
-                    onClose={() => setCtx(null)}
+          onClose={() => setCtx(null)}
         />
       )}
 
