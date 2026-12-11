@@ -132,6 +132,17 @@ function samePath(a, b) {
  * （见 scripts/make-e2e-config.mjs），单实例插件不会互相干扰。
  * 这里不因正式版存在而拒绝运行，也不去动它。
  *
+ * **杀完要等进程真的消失**（2026-12-11 加）。
+ *
+ * `taskkill /F` 返回 0 只代表「信号送达」，进程退出、句柄关闭、监听端口
+ * 真正释放都还在后面。紧接着 spawn 新实例时，单实例插件会看到「还有另一个
+ * 自己在跑」，于是新进程直接 exit 并把旧窗口唤到前台 —— 测试侧看到的是
+ * 「CDP 连不上」，报错完全指不到这里。
+ *
+ * 这个竞态只在 regress 里暴露：e2e 刚跑完、进程刚被杀，多窗口层紧接着启动。
+ * 单独跑多窗口层时上一个进程早就退干净了，所以一直 31/31 通过 —— 典型的
+ * 「只在流水线里红」。每次失败都不一样、重跑又绿，正是这类竞态的特征。
+ *
  * 返回被清理的测试实例数量。
  */
 export function prepareTestApp() {
@@ -143,7 +154,29 @@ export function prepareTestApp() {
       /* 已经自己退了 */
     }
   }
+  if (mine.length > 0) {
+    // 轮询到真的没有残留为止，最多等 10s（正常几十毫秒就够）。
+    // 用同步 sleep：调用方都是同步启动的，改成 async 会牵动所有脚本。
+    const deadline = Date.now() + 10_000
+    while (Date.now() < deadline) {
+      const alive = listAppProcesses().filter((p) => samePath(p.exe || '', TEST_EXE))
+      if (alive.length === 0) break
+      for (const p of alive) {
+        try {
+          execFileSync('taskkill', ['/F', '/PID', String(p.pid)], { stdio: 'ignore' })
+        } catch {
+          /* 竞态：刚好自己退了 */
+        }
+      }
+      sleepSync(120)
+    }
+  }
   return mine.length
+}
+
+/** 同步 sleep。Node 没有内置的，用 Atomics.wait 做（不占 CPU）。 */
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
 /** 只清理测试实例，用于脚本收尾。调用前请先 prepareTestApp 过判。 */
