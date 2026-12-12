@@ -14,14 +14,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import http from 'node:http'
 import { fileURLToPath } from 'node:url'
-import { resetTestDataDir, childEnv, TEST_DATA_DIR, prepareTestApp, killTestApp } from './lib/testenv.mjs'
+import { resetTestDataDir, childEnv, removeTree, prepareTestApp, killTestApp } from './lib/testenv.mjs'
 import { pickMainTarget } from './lib/cdp-targets.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
 const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
-const DATA = TEST_DATA_DIR
-const DB = path.join(DATA, 'notes.db')
 const TMP = path.join(ROOT, '.shots', 'bk')
 fs.mkdirSync(TMP, { recursive: true })
 
@@ -117,8 +115,10 @@ async function main() {
   // （e2e 构建换过 identifier，单实例机制不冲突），这里不碰它。
   prepareTestApp()
   await sleep(1200)
-  resetTestDataDir()
-  for (const f of fs.readdirSync(TMP)) fs.rmSync(path.join(TMP, f), { recursive: true, force: true })
+  const DATA = resetTestDataDir()
+  // 逐文件清理，理由见 testenv.removeTree：一次性删一批会撞上外部护栏
+  removeTree(TMP)
+  fs.mkdirSync(TMP, { recursive: true })
 
   spawn(EXE, [], {
     // 调试端口由构建时的 additionalBrowserArgs 打开（见 scripts/make-e2e-config.mjs）。

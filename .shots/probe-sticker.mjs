@@ -434,7 +434,19 @@ async function main() {
       // 重启前挪到 (80,160)，这两个数同样是按「任何屏幕都在屏内」选的
       check('重启后位置也记住了', !!hit && hit.x === 80 && hit.y === 160, JSON.stringify(hit))
 
-      // 重启后主窗默认选中第一条，贴纸那条不在看，所以应当可写
+      // 重启后主窗默认选中第一条 —— 如果贴纸那条恰好是第一条，它就会被
+      // 判成「主窗正在编辑」，这条断言跟着假红。实测踩过（2026-12-12）：
+      // 同一份代码上一次跑绿、下一次跑红，差别只是种子便笺的排序。
+      // 所以这里先**明确**把主窗切到另一条，再验「贴纸解锁」这条规则本身。
+      const switched = await rMain.eval(`(() => {
+        const rows = [...document.querySelectorAll('.item')].filter(e => e.dataset.id !== ${JSON.stringify(ids.id)});
+        if (!rows.length) return { ok: false, why: '只有贴纸那一条便笺' };
+        rows[0].click();
+        return { ok: true, id: rows[0].dataset.id };
+      })()`)
+      check('重启后能把主窗切到别的便笺（为下一条断言准备）', switched?.ok === true, JSON.stringify(switched))
+      await sleep(1000)
+
       const st2t = pickStickerTarget(restored, ids.id) || pickStickerTarget(restored)
       const st2 = await CDP.connect(st2t.webSocketDebuggerUrl)
       await st2.send('Runtime.enable')

@@ -15,7 +15,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import net from 'node:net'
 import { fileURLToPath } from 'node:url'
-import { resetTestDataDir, childEnv, ROOT } from './lib/testenv.mjs'
+import { resetTestDataDir, childEnv, ROOT, prepareTestApp } from './lib/testenv.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
@@ -113,6 +113,13 @@ async function pointerDrag(cdp, from, to) {
 }
 
 const main = async () => {
+  // 必须先清残留实例、再清数据目录。顺序反了会踩一个很难看懂的坑：
+  // 上一层的进程还在退出过程中（taskkill 返回 0 只代表信号送达），
+  // 它会在数据目录被删掉之后重新建库并写入 6 条种子便笺，接着本脚本
+  // 启动的实例又写一遍 —— 于是「6 条示例」变成 12 条，断言以
+  // 「条数不对」的形式失败，看上去像是产品多建了便笺。
+  // 实测 2026-12-12：单独跑这一层永远是 14/14，只有跟在 regress 里才红。
+  prepareTestApp()
   resetTestDataDir()
 
   const child = spawn(EXE, [], { env: childEnv(), stdio: 'ignore', detached: false })
@@ -139,15 +146,25 @@ const main = async () => {
   await cdp.send('Runtime.enable')
   await sleep(2600)
 
-  /* ---------- 1. 布局：颜色行只含色点，新建在底部 ---------- */
+  /* ---------- 1. 布局：颜色行只含色点，新建在顶部操作区 ---------- */
+  /*
+   * 这条断言原本验的是「新建在底部状态栏」。v0.6 之后新建按钮上移到了
+   * 顶部操作区（Sidebar.tsx 的 side-actions），断言却一直没改 ——
+   * 而 verify-round 又不在 regress / CI 里，于是它红着没人知道。
+   * 现在两侧一起断：顶部必须有，底部必须没有。只断一侧的话，
+   * 「按钮被复制到两处」这种错仍然看不见。
+   */
   const layout = await cdp.eval(`(() => {
     const row = document.querySelector('.color-filter');
     const foot = document.querySelector('.side-foot');
+    const actions = document.querySelector('.side-head .side-actions');
     const dots = row ? [...row.querySelectorAll('.cf-dot, .cf-none')].map(d => {
       const r = d.getBoundingClientRect();
       return { top: Math.round(r.top), h: Math.round(r.height), mid: Math.round(r.top + r.height/2) };
     }) : [];
-    const newBtn = document.querySelector('.foot-btn.new-btn');
+    const newBtn = actions
+      ? [...actions.querySelectorAll('button')].find(b => /新建/.test(b.title || ''))
+      : null;
     const newR = newBtn ? newBtn.getBoundingClientRect() : null;
     const footR = foot ? foot.getBoundingClientRect() : null;
     return {
@@ -157,10 +174,13 @@ const main = async () => {
       dotsSameLine: new Set(dots.map(d => d.mid)).size === 1,
       // 颜色行里是否还有 svg（旧版加号）
       svgInRow: row ? row.querySelectorAll('svg').length : -1,
-      newBtnText: newBtn ? newBtn.textContent.trim() : null,
+      newBtnTitle: newBtn ? newBtn.title : null,
+      newBtnHasIcon: newBtn ? !!newBtn.querySelector('svg') : false,
       newBtnH: newR ? Math.round(newR.height) : null,
       footH: footR ? Math.round(footR.height) : null,
-      // 底部条里三个元素是否都在同一垂直范围
+      // 底部不该再出现新建 —— 这是断言过期那次的反面
+      newBtnInFoot: foot ? [...foot.querySelectorAll('button')].some(b => /新建/.test(b.textContent || '')) : null,
+      // 底部条里各元素是否都在同一垂直范围
       footChildren: foot ? [...foot.children].map(c => {
         const r = c.getBoundingClientRect();
         return { cls: c.className, mid: Math.round(r.top + r.height/2) };
@@ -171,14 +191,19 @@ const main = async () => {
   log(layout.dotCount === 7, '颜色行有 7 个色点', String(layout.dotCount))
   log(layout.svgInRow === 0, '颜色行里不再有图标按钮（加号已挪走）', `svg=${layout.svgInRow}`)
   log(layout.dotsSameLine === true, '7 个色点垂直居中对齐', JSON.stringify(layout.dotMids))
-  log(layout.newBtnText === '新建', '底部出现「新建」按钮', String(layout.newBtnText))
+  log(
+    layout.newBtnTitle === '新建一条（Ctrl N）' && layout.newBtnHasIcon === true,
+    '顶部操作区有「新建」按钮（带图标）',
+    `${layout.newBtnTitle} / icon=${layout.newBtnHasIcon}`,
+  )
+  log(layout.newBtnInFoot === false, '底部状态栏不再有新建按钮（已上移）', String(layout.newBtnInFoot))
   const mids = layout.footChildren.map((c) => c.mid)
   log(
     mids.length >= 2 && Math.max(...mids) - Math.min(...mids) <= 2,
-    '底部三段的视觉中心对齐（误差 ≤2px）',
+    '底部两段的视觉中心对齐（误差 ≤2px）',
     JSON.stringify(layout.footChildren),
   )
-  console.log('  底部高度：', layout.footH, 'px；新建按钮高：', layout.newBtnH, 'px')
+  console.log('  底部高度：', layout.footH, 'px；顶部新建按钮高：', layout.newBtnH, 'px')
   console.log(await cdp.shot('R1-侧栏布局'))
 
   /* ---------- 2. 拖动排序 ---------- */
@@ -263,22 +288,43 @@ const main = async () => {
   log(countBefore === countAfter, 'Del 被拦截时列表条数不变', `${countBefore} → ${countAfter}`)
 
   /* ---------- 4. 空白草稿清理 ---------- */
+  /*
+   * 两个容易写错的点，都是实测踩出来的：
+   *
+   *  1. 选择器必须指向顶部操作区。`.foot-btn.new-btn` 早就不存在了，
+   *     用旧选择器时 btn 为 null、click 静默不执行，断言变成恒真（6 <= 6）。
+   *     「绿得毫无意义」比红更危险，因为不会有人去查。
+   *  2. 切走时必须点**有标题的那一行**。新建出来的空白条插在当前条下面，
+   *     按序号点 items[1] 正好点回空白条自己 —— select() 里
+   *     `id === currentId` 直接 return，清理逻辑根本不执行，断言于是假红。
+   */
   const clean = await cdp.eval(`(async () => {
-    // 通过界面按钮新建一条空白便笺
-    const btn = document.querySelector('.foot-btn.new-btn');
-    btn?.click();
+    const newBtn = [...document.querySelectorAll('.side-head .side-actions button')]
+      .find(b => /新建/.test(b.title || ''));
+    if (!newBtn) return { noBtn: true, noTarget: false, afterCreate: -1, final: -1, blankRows: -1 };
+    newBtn.click();
     await new Promise(r => setTimeout(r, 700));
-    const n1 = document.querySelectorAll('.item').length;
-    // 再点一条有内容的（第二条），空白那条应该被清掉
-    const items = [...document.querySelectorAll('.item')];
-    items[1]?.click();
+    const afterCreate = document.querySelectorAll('.item').length;
+
+    const titleOf = (e) => (e.querySelector('.item-title')?.textContent || '').trim();
+    const target = [...document.querySelectorAll('.item')]
+      .find(e => { const t = titleOf(e); return t && t !== '未命名'; });
+    if (!target) return { noBtn: false, noTarget: true, afterCreate, final: -1, blankRows: -1 };
+    target.click();
     await new Promise(r => setTimeout(r, 900));
-    return { afterCreate: n1, final: document.querySelectorAll('.item').length };
+
+    // 「不留残余」的真实判据：列表里不该还有空标题的行。
+    // 只比条数不够 —— 条数相等也可能是「删了 A 又冒了 B」。
+    const blankRows = [...document.querySelectorAll('.item')]
+      .filter(e => { const t = titleOf(e); return t === '' || t === '未命名'; }).length;
+    return { noBtn: false, noTarget: false, afterCreate, final: document.querySelectorAll('.item').length, blankRows };
   })()`)
+  log(!clean.noBtn, '顶部新建按钮可点击（找不到就说明选择器又过期了）', String(clean.noBtn || false))
+  log(!clean.noTarget, '有标题的便笺至少一条可供切走（夹具前提）', String(clean.noTarget || false))
   log(
-    clean.final <= clean.afterCreate,
-    '空白草稿切走后不留残余（条数没有净增）',
-    `新建后 ${clean.afterCreate} 条 → 切走后 ${clean.final} 条`,
+    clean.afterCreate === 7 && clean.final === 6 && clean.blankRows === 0,
+    '新建确实加了一条，切到有内容的那条后空白草稿被清掉',
+    `新建后 ${clean.afterCreate} 条 → 切走后 ${clean.final} 条，空标题 ${clean.blankRows} 行`,
   )
 
   console.log(await cdp.shot('R3-空白草稿清理后'))

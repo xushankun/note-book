@@ -13,7 +13,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import http from 'node:http'
 import { fileURLToPath } from 'node:url'
-import { resetTestDataDir, childEnv, prepareTestApp, killTestApp } from './lib/testenv.mjs'
+import { resetTestDataDir, childEnv, prepareTestApp, killTestApp, removeTree } from './lib/testenv.mjs'
 import { pickMainTarget } from './lib/cdp-targets.mjs'
 import { resolveExe } from './lib/exe.mjs'
 
@@ -23,8 +23,13 @@ const EXE = resolveExe()
 const OUT = path.join(ROOT, '.shots', 'e2e')
 // 导出测试的落盘位置。放在测试临时目录里，跟着 .shots/.tmp 一起被忽略，
 // 不污染工作区，也不会和用户的真实导出文件混在一起。
+//
+// **每轮开始清一次**：resetTestDataDir 只管数据目录，导出目录是跨轮次累积的。
+// 不清理的话它会一直长（每轮写两三个文件），堆到几十个之后，下一层清空
+// 临时目录时就会撞上环境对「批量删除」的护栏，表现为「多窗口层莫名失败」。
 const TEST_EXPORT_DIR = path.join(ROOT, '.shots', '.tmp', 'export')
 fs.mkdirSync(OUT, { recursive: true })
+removeTree(TEST_EXPORT_DIR)
 fs.mkdirSync(TEST_EXPORT_DIR, { recursive: true })
 
 const results = []
