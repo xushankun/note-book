@@ -164,6 +164,34 @@ async function killApp(proc) {
  *
  * 保守起见：只要有一个源文件比 exe 新就重编。宁可多编一次，不能测旧代码。
  */
+/**
+ * 目录里比给定时间更新的最新文件（相对路径），没有就返回 null。
+ *
+ * 只用于「产物目录是否比 exe 新」这一个判断，所以不做缓存、不看文件大小 ——
+ * 这里要的是「有没有变过」，mtime 就够。
+ */
+function newestUnder(dir, afterMs) {
+  if (!fs.existsSync(dir)) return null
+  let best = null
+  let bestMs = afterMs
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name)
+      if (e.isDirectory()) {
+        walk(p)
+        continue
+      }
+      const ms = fs.statSync(p).mtimeMs
+      if (ms > bestMs) {
+        bestMs = ms
+        best = p
+      }
+    }
+  }
+  walk(dir)
+  return best
+}
+
 function needsBuild() {
   if (!fs.existsSync(EXE)) return { need: true, why: '可执行文件不存在' }
   const exeTime = fs.statSync(EXE).mtimeMs
@@ -201,6 +229,28 @@ function needsBuild() {
     if (fs.existsSync(cfg) && fs.statSync(cfg).mtimeMs > exeTime) {
       newer.push(path.relative(ROOT, cfg))
     }
+  }
+
+  // 构建输入还有三类，2026-12-12 补上。漏掉时会出现**没有报错**的假绿：
+  // 只改 vite 配置、只换 public/ 里的资源、或只动 package.json 的依赖/脚本，
+  // 源码一个字节没变 → 判定「exe 是最新的」→ 直接跑旧产物。
+  // 表现是「改了没生效」但测试全绿，只会让人怀疑自己代码没写对。
+  for (const cfg of [
+    path.join(ROOT, 'vite.config.ts'),
+    path.join(ROOT, 'package.json'),
+    path.join(ROOT, 'tsconfig.json'),
+  ]) {
+    if (fs.existsSync(cfg) && fs.statSync(cfg).mtimeMs > exeTime) {
+      newer.push(path.relative(ROOT, cfg))
+    }
+  }
+
+  // dist/ 与 public/ 是目录，取里面最新的文件参与比较：dist 是内嵌进二进制的
+  // 最终产物，public/ 会被原样拷进 dist。手工跑过一次 `npm run build` 却没动
+  // 源码时，只有这里能发现「打进 exe 的内容已经不是现在这份」。
+  for (const dir of [path.join(ROOT, 'dist'), path.join(ROOT, 'public')]) {
+    const newest = newestUnder(dir, exeTime)
+    if (newest) newer.push(path.relative(ROOT, newest))
   }
 
   if (newer.length) {

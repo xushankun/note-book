@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 一键回归。五层：单元 → e2e → 多窗口 → 视觉 → Rust。
+ * 一键回归。七层：单元 → e2e → 多窗口 → 视觉 → 交互 → UIA → Rust。
  *
  * 多窗口层（.shots/probe-sticker.mjs 与 .shots/verify-v032.mjs）原来只在 CI 里跑。
  * 它们是 jsdom 验不到的东西的唯一出口：第二个窗口、真实布局、字体像素测量。
@@ -16,7 +16,7 @@
  *   build → build   第二次只编 1 个 crate（缓存有效）
  *   test  → build   全量 262 个 crate（2 分 17 秒）
  *
- * 所以「五层都跑」必然有一层要付一次全量编译。这不是脚本能优化的，
+ * 所以「七层都跑」必然有一层要付一次全量编译。这不是脚本能优化的，
  * 是 Rust 构建模型的固有成本。脚本能做的是：
  *
  *   1. 顺序上让「本来就要编译」的那层先跑（e2e 的构建是必需步骤），
@@ -43,6 +43,7 @@
  */
 
 import { spawn, execSync } from 'node:child_process'
+import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -109,6 +110,24 @@ function pick(out, re) {
   return m ? m[1] : null
 }
 
+/**
+ * 判断「是不是在构建阶段就挂了」。
+ *
+ * 为什么要单独判：e2e / 探针层的失败有两种性质完全不同的来源 ——
+ *   A. 断言跑了但没过（产品问题，值得逐条看）
+ *   B. 构建没成功，一条断言都没跑（环境/依赖问题，和代码无关）
+ * 两者的输出形状差别很大，但都会让这一层变红。只按关键词过滤时，
+ * B 类只留下一行 `✗ Build failed in 1.28s`（唯一带 ✗ 的行），
+ * 于是「失败详情」里只有这句话，看不出是哪一步、什么错。
+ *
+ * 判据：输出里已经有 `N/N 通过` 就说明跑到了汇总，不是构建失败。
+ */
+function buildFailed(out) {
+  const s = stripAnsi(out)
+  if (/(\d+)\/(\d+) 通过/.test(s)) return false
+  return /Build failed|error during build|error: could not compile|error\[E\d+\]/i.test(s)
+}
+
 function summarize(out, name) {
   if (name === 'unit') {
     const passed = pick(out, /Tests\s+(\d+) passed/)
@@ -130,9 +149,13 @@ function summarize(out, name) {
     return { detail: total ? `${total} 条通过` : '条数未解析', extra: '' }
   }
   // e2e 与两层探针的结论行都是「68/68 通过」这种形状，共用一套解析。
-  if (name === 'e2e' || name === 'probe' || name === 'visual') {
+  if (name === 'e2e' || name === 'probe' || name === 'visual' || name === 'uia') {
     const m = stripAnsi(out).match(/(\d+)\/(\d+) 通过/)
-    if (!m) return { detail: '条数未解析', extra: '' }
+    // 没跑到汇总行时，先分清「构建阶段就挂了」和「跑完了但没打出条数」。
+    // 两者处置完全不同：前者一条断言都没执行，后者是断言/脚本本身有问题。
+    // 实测踩过：构建失败只留一行 `✗ Build failed in 1.28s`，被当成
+    // 「条数未解析」报出来，方向直接跑偏到「用例是不是挂了」。
+    if (!m) return { detail: buildFailed(out) ? '构建失败（不是用例失败）' : '条数未解析', extra: '' }
     const [, pass, total] = m
     return { detail: pass === total ? `${pass}/${total} 通过` : `${total - pass} 条失败`, extra: '' }
   }
@@ -153,25 +176,46 @@ function summarize(out, name) {
  * 命中返回一段可读说明，否则返回 null。
  */
 function diagnose(out) {
-  if (!/\bLNK1104\b/.test(out)) return null
+  if (/\bLNK1104\b/.test(out)) {
+    const m = out.match(/LNK1104[:：]\s*(?:无法打开文件|cannot open file)\s*[“"]?([^”"\r\n]+)[”"]?/)
+    const file = (m?.[1] || '').trim()
+    const what = file ? file.split(/[\\/]/).pop() : 'target 下的某个产物'
 
-  const m = out.match(/LNK1104[:：]\s*(?:无法打开文件|cannot open file)\s*[“"]?([^”"\r\n]+)[”"]?/)
-  const file = (m?.[1] || '').trim()
-  const what = file ? file.split(/[\\/]/).pop() : 'target 下的某个产物'
+    return [
+      '构建被文件锁打断了 —— 不是测试失败，也不是代码问题。',
+      '',
+      `  ${what} 正被别的进程占着（绝大多数情况是 rust-analyzer，`,
+      '  也就是 VS Code 还开着这个项目）。',
+      '',
+      '  处理方式任选：',
+      '    1. 关掉 VS Code（最省事，锁立刻释放）',
+      '    2. 杀掉 rust-analyzer 后立刻重跑（它会自动重启，动作要快）',
+      '    3. CARGO_TARGET_DIR=C:/temp/xxx 换个目录跑，与编辑器物理隔离',
+      '',
+      '  注意：这种情况下测试一条都没跑，上面的「条数」不代表任何结果。',
+    ].join('\n')
+  }
 
-  return [
-    '构建被文件锁打断了 —— 不是测试失败，也不是代码问题。',
-    '',
-    `  ${what} 正被别的进程占着（绝大多数情况是 rust-analyzer，`,
-    '  也就是 VS Code 还开着这个项目）。',
-    '',
-    '  处理方式任选：',
-    '    1. 关掉 VS Code（最省事，锁立刻释放）',
-    '    2. 杀掉 rust-analyzer 后立刻重跑（它会自动重启，动作要快）',
-    '    3. CARGO_TARGET_DIR=C:/temp/xxx 换个目录跑，与编辑器物理隔离',
-    '',
-    '  注意：这种情况下测试一条都没跑，上面的「条数」不代表任何结果。',
-  ].join('\n')
+  // 外部环境的安全护栏：一次性删掉一批文件（阈值通常是 50）会被拦下。
+  // 这不是产品问题，也不是脚本 bug —— 测试脚本每轮都要清隔离数据目录，
+  // 在一个刚被别的层灌满样本的目录上就会撞到阈值。同样地，一条断言都没跑。
+  if (/SAFE_DELETE_BULK_CONFIRM_REQUIRED|\[safe-delete\]/.test(out)) {
+    return [
+      '被外部环境的安全护栏拦下了 —— 不是产品失败，也不是脚本 bug。',
+      '',
+      '  测试脚本每轮都会删掉隔离数据目录（.shots/.tmp/data 等）。',
+      '  如果那个目录里已经堆了 50 个以上文件（前一层刚灌过样本），',
+      '  沙箱/安全软件的「批量删除确认」会直接拒绝，进程随即退出。',
+      '',
+      '  处理方式：',
+      '    1. 在普通终端里重跑（不受沙箱护栏约束，最常见）',
+      '    2. 先手工清空 .shots/.tmp 再跑（把文件数降到阈值以下）',
+      '',
+      '  注意：这种情况下测试一条都没跑。',
+    ].join('\n')
+  }
+
+  return null
 }
 
 /** 打印失败摘要：只贴关键几行，不刷屏 */
@@ -180,6 +224,19 @@ function printFailure(name, out) {
 
   // 先看是不是「环境把构建拦住了」那一类。这类错误没有任何测试结果，
   // 报错形式又是一大段 linker 参数，直接贴出来只会把人带偏。
+  // 先判构建阶段：它一条断言都没跑，输出形状和「断言没过」完全不同。
+  // 顺序很重要 —— 先贴 diagnose 的解释会把真正的构建错误挡掉，
+  // 实测踩过一次：只看到「被安全护栏拦下」，看不到究竟是哪一步失败的。
+  if (buildFailed(out)) {
+    const lines = stripAnsi(out).split('\n').filter((l) => l.trim())
+    console.log('构建阶段就失败了，断言一条都没跑 —— 上面的「条数」不代表任何结果。')
+    console.log('输出末尾 40 行（错误通常就在这段里）：\n')
+    console.log(lines.slice(-40).join('\n'))
+    const d = diagnose(out)
+    if (d) console.log('\n' + d)
+    return
+  }
+
   const diag = diagnose(out)
   if (diag) {
     console.log(diag)
@@ -198,6 +255,16 @@ function printFailure(name, out) {
   const shown = bad.length ? bad.slice(0, 25) : lines.slice(-25)
   console.log(shown.join('\n') || out.slice(-2000))
   if (bad.length > 25) console.log(`...（还有 ${bad.length - 25} 行）`)
+  // 匹配到的行太少时同样要补上下文：一行「✗ 失败」不足以定位，
+  // 而人真正需要的是它前面那几行到底在做什么。去重后再贴，避免重复刷屏。
+  if (bad.length > 0 && bad.length < 6) {
+    const tail = stripAnsi(out).split('\n').filter((l) => l.trim()).slice(-20)
+    const extra = tail.filter((l) => !shown.includes(l))
+    if (extra.length) {
+      console.log('\n匹配到的行太少，附上输出末尾 20 行作为上下文：')
+      console.log(extra.join('\n'))
+    }
+  }
 }
 
 async function main() {
@@ -225,6 +292,8 @@ async function main() {
     layers.push({ name: 'Rust', status: 'skip', detail: '--fast 跳过', ms: 0 })
     layers.push({ name: '多窗口', status: 'skip', detail: '--fast 跳过', ms: 0 })
     layers.push({ name: '视觉', status: 'skip', detail: '--fast 跳过', ms: 0 })
+    layers.push({ name: '交互', status: 'skip', detail: '--fast 跳过', ms: 0 })
+    layers.push({ name: 'UIA', status: 'skip', detail: '--fast 跳过', ms: 0 })
     layers.push({ name: 'e2e', status: 'skip', detail: '--fast 跳过', ms: 0 })
     return finish(t0)
   }
@@ -257,6 +326,8 @@ async function main() {
     layers.push({ name: 'e2e', status: 'skip', detail: '--no-e2e 跳过', ms: 0 })
     layers.push({ name: '多窗口', status: 'skip', detail: '--no-e2e 跳过', ms: 0 })
     layers.push({ name: '视觉', status: 'skip', detail: '--no-e2e 跳过', ms: 0 })
+    layers.push({ name: '交互', status: 'skip', detail: '--no-e2e 跳过', ms: 0 })
+    layers.push({ name: 'UIA', status: 'skip', detail: '--no-e2e 跳过', ms: 0 })
   }
 
   // ---- 3. 多窗口与视觉核对 ----
@@ -269,11 +340,18 @@ async function main() {
   // 也看不到真实布局与字体像素测量。以前这些只有推 tag 才知道，
   // 而推 tag 已经是在发版了 —— 太晚。
   if (!NO_MULTI) {
-    for (const [label, script, kind] of [
-      ['多窗口', '.shots/probe-sticker.mjs', 'probe'],
-      ['视觉', '.shots/verify-v032.mjs', 'visual'],
+    /* 三层探针，共用一个 debug exe、各自起一次应用。
+     *
+     * 「交互」这一层是 2026-12-12 补进来的：verify-round 早就在仓库里，
+     * 但既不在 regress 也不在 CI —— 它的 11 条断言里有一条（底部新建按钮）
+     * 在按钮上移到顶部之后一直是红的，没人发现。专门验交互细节的脚本
+     * 不进任何自动链路，等于没有。 */
+    for (const [label, script, kind, blurb] of [
+      ['多窗口', '.shots/probe-sticker.mjs', 'probe', '贴纸窗/CDP'],
+      ['视觉', '.shots/verify-v032.mjs', 'visual', '真实布局'],
+      ['交互', '.shots/verify-round.mjs', 'visual', '拖动/Del/草稿'],
     ]) {
-      process.stdout.write(label === '多窗口' ? '多窗口 贴纸窗/CDP … ' : '视觉   真实布局 … ')
+      process.stdout.write(`${label} ${blurb} … `)
       const p = await run(kind, process.execPath, [script])
       const ps = summarize(p.out, kind)
       const ok = p.code === 0
@@ -288,6 +366,51 @@ async function main() {
   } else {
     layers.push({ name: '多窗口', status: 'skip', detail: '--no-multi 跳过', ms: 0 })
     layers.push({ name: '视觉', status: 'skip', detail: '--no-multi 跳过', ms: 0 })
+    layers.push({ name: '交互', status: 'skip', detail: '--no-multi 跳过', ms: 0 })
+    layers.push({ name: 'UIA', status: 'skip', detail: '--no-multi 跳过', ms: 0 })
+  }
+
+  // ---- 4. UIA：原生窗口层 ----
+  //
+  // 这一层补的是 CDP 结构上够不到的东西：窗口有没有真的开出来/收起来、
+  // 二次启动会不会变成两个实例、提醒的轮询定时器有没有真的在转。
+  // 前三层全部跑在页面内核里，对进程与窗口一无所知。
+  //
+  // 为什么单独一层而不是并进 e2e：它需要真实进程生命周期（起两次、发
+  // WM_CLOSE、等 20s 轮询），混进 CDP 断言里会让两边的失败原因互相污染。
+  //
+  // 依赖：只需要 Python 3 与仓库里的 debug exe，**零第三方包**。
+  // 缺 Python 时显式写「未执行」—— 不能静默跳过然后显示全绿。
+  if (!NO_MULTI) {
+    const hasPy = (() => {
+      try {
+        execSync('python -c "import sys"', { stdio: 'ignore' })
+        return true
+      } catch {
+        return false
+      }
+    })()
+    const hasExe = fs.existsSync(path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe'))
+    if (!hasPy || !hasExe) {
+      layers.push({
+        name: 'UIA',
+        status: 'skip',
+        detail: !hasPy ? '未执行（缺 Python）' : '未执行（缺 debug 产物）',
+        ms: 0,
+      })
+    } else {
+      process.stdout.write('UIA    原生窗口/单实例 … ')
+      const p = await run('uia', 'python', ['uia/run.py'])
+      const ps = summarize(p.out, 'uia')
+      const ok = p.code === 0
+      layers.push({ name: 'UIA', status: ok ? 'pass' : 'fail', ...ps, ms: p.ms })
+      console.log(ok ? `✓ ${ps.detail}` : '✗ 失败')
+      if (!ok) {
+        printFailure('UIA', p.out)
+        console.log(`截图与报告：${path.join('uia', 'artifacts')}`)
+        return finish(t0)
+      }
+    }
   }
 
   // ---- 4. Rust ----
