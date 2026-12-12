@@ -44,6 +44,11 @@ src-tauri/gen/schemas/
 .shots/tauri.e2e.conf.json
 # CI 查询脚本（.shots/ci.mjs）的运行时快照，不需要留档
 .shots/.ci-run.json
+# UIA 层（python uia/run.py）的运行产物：失败截图、HTML 报告、__pycache__。
+# 数据目录在 .shots/.tmp/uia/ 下，已被上面那条忽略。
+uia/artifacts/
+uia/__pycache__/
+uia/**/__pycache__/
 coverage/
 *.lcov
 
