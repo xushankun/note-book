@@ -61,13 +61,19 @@ CI 里由 Secret 自动注入，无需干预。
 
 ## 版本号
 
-三处必须一致，否则流水线在第一个质量门就失败：
+六处必须一致（`npm run release:check` 会一次查全，查不过就别打 tag）：
 
 | 文件 | 字段 |
 |---|---|
 | `package.json` | `version` |
+| `package-lock.json` | 根 `version` **与** `packages."".version` 两处 |
 | `src-tauri/tauri.conf.json` | `version` |
 | `src-tauri/Cargo.toml` | `[package] version` |
+| `src-tauri/Cargo.lock` | `name = "notes-book"` 那条的 `version` |
+
+> 2026-12-12 升 0.6.2 时漏过 `package-lock.json`：手改 `package.json` 不会连带改它，
+> 而当时自检只查四处，于是全绿放行。要么用下面的 `npm version`（它会把 lock 一起改），
+> 要么改完手查一遍。这条已由 `release:check` 兜住。
 
 用一条命令改齐：
 
@@ -91,9 +97,9 @@ npm version patch --no-git-tag-version   # 0.1.0 → 0.1.1
 > 签名校验并创建 Release，不需要再去 Actions 点一次。
 
 ```bash
-# 1. 改版本号，三处同步
-npm version patch --no-git-tag-version
-# 手动改 src-tauri/tauri.conf.json 与 src-tauri/Cargo.toml
+# 1. 改版本号
+npm version patch --no-git-tag-version   # 会同时改 package.json 与 package-lock.json
+# 再手动改 src-tauri/tauri.conf.json 与 src-tauri/Cargo.toml
 
 # 2. 让 Cargo.lock 跟上（关键，漏了 CI 必挂）
 cargo check --manifest-path src-tauri/Cargo.toml    # 会自动更新锁文件
@@ -102,7 +108,7 @@ cargo check --manifest-path src-tauri/Cargo.toml    # 会自动更新锁文件
 npm run check
 cargo test --locked --manifest-path src-tauri/Cargo.toml  # 顺带确认锁文件已同步
 
-# 4. 写发布说明（可选，不写则按提交记录自动生成）
+# 4. 写发布说明（**必填**：release:check 要求存在且 ≥200 字符）
 #    docs/release-notes/v0.1.1.md
 
 # 5. 提交并推送源码
@@ -110,7 +116,10 @@ git add -A   # 注意把 Cargo.lock 一起加上
 git commit -m "chore: 发布前调整版本号"
 git push origin main
 
-# 6. 打 tag 并推送 —— 这一步就是发版本身
+# 6. 打 tag 之前的最后一道自检 —— 六处版本、发布说明、工作区干净
+npm run release:check
+
+# 7. 打 tag 并推送 —— 这一步就是发版本身
 git tag v0.1.1
 git push origin v0.1.1
 ```
@@ -333,15 +342,21 @@ step 一次 shell 启动与日志分段——更要紧的是减少「四个绿�
 
 ```bash
 # 临时降版本（两处都要，否则 tauri 可能报不一致）
-# Cargo.toml: version = "0.6.0" / tauri.conf.json: "version": "0.6.0"
+# 当前是 0.6.2，就降到它上一个已发布版本：0.6.1
+# Cargo.toml: version = "0.6.1" / tauri.conf.json: "version": "0.6.1"
 npx tauri build --debug --no-bundle -c .shots/tauri.e2e.conf.json
 node .shots/probe-update.mjs
 git checkout -- src-tauri/Cargo.toml src-tauri/tauri.conf.json src-tauri/Cargo.lock
 ```
 
-**一定要 `git checkout` 恢复并核对四处版本**（`package.json` / `tauri.conf.json` /
-`Cargo.toml` / `Cargo.lock`）—— 忘了恢复，下一次构建会带着错版本号，
-而 CI 的「校验 tag 与三处版本号一致」只在推 tag 时才拦。
+**一定要 `git checkout` 恢复并核对六处版本**（`package.json` / `package-lock.json` 两处 /
+`tauri.conf.json` / `Cargo.toml` / `Cargo.lock`）—— 忘了恢复，下一次构建会带着错版本号，
+而 CI 的「校验 tag 与三处版本号一致」只在推 tag 时才拦。打 tag 之前先跑
+`npm run release:check`，这六处它会一次查全。
+
+> 期望版本不再写死在脚本里：`probe-update.mjs` 从 `package.json` 读「远端 latest 应为多少」，
+> 并且只要求**本地构建比它旧**（不再要求正好是某个版本）。远端还没有更新时脚本以
+> 退出码 2 显式跳过 —— 「版本号刚 bump、tag 还没推」的窗口里就该是这个结果。
 
 ### 脚本验到哪一步、为什么
 

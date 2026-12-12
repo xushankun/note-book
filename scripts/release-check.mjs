@@ -2,10 +2,11 @@
 /**
  * 发版前自检：把「靠人记」的几件事变成脚本断言。
  *
- * 为什么需要它：这个项目的版本号散在四个文件里（package.json / tauri.conf.json /
- * Cargo.toml / Cargo.lock 的 notes-book 条目），发布说明在 docs/release-notes/，
- * 而打 tag 是不可逆的对外动作。历史上踩过的坑：
- *   - 只改了三个文件，忘了 Cargo.lock，`cargo test --locked` 直接失败
+ * 为什么需要它：这个项目的版本号散在六个位置（package.json / tauri.conf.json /
+ * Cargo.toml / Cargo.lock 的 notes-book 条目 / package-lock.json 的两处），
+ * 发布说明在 docs/release-notes/，而打 tag 是不可逆的对外动作。历史上踩过的坑：
+ *   - 只改了三处，忘了 Cargo.lock，`cargo test --locked` 直接失败
+ *   - 改了四处，忘了 package-lock.json（2026-12-12 升 0.6.2 时踩的）
  *   - 版本号升了但忘了写 release notes，GitHub Release 正文一片空白
  *   - 工作区还有未提交改动就打了 tag，发出去的包里少了本地那几行
  *
@@ -32,10 +33,20 @@ function readJson(rel) {
   return JSON.parse(fs.readFileSync(path.join(ROOT, rel), 'utf8'))
 }
 
-/* ---------- 1. 版本号四处一致 ---------- */
+/* ---------- 1. 版本号六处一致 ---------- */
+//
+// 原来只查四处（三个文件 + Cargo.lock 的 notes-book 条目），漏了
+// package-lock.json —— 而它每次发版都跟着改（0.4.3、0.6.1 的提交里都有）。
+// 2026-12-12 升 0.6.2 时正是这里漏了：自检报「四处一致」全绿，但锁文件
+// 里还写着 0.6.1。这种漏项不会让构建失败（npm ci 不校验版本），只会让
+// 下一个读锁文件的人多查一遍，所以必须由自检兜住。
+//
+// package-lock 有**两处**版本：根上的 version，和 packages[""] 里的 version
+// （工作区根包自己那条）。两处都要查 —— 只查一处等于换个位置再漏一次。
 
 const pkgVersion = readJson('package.json').version
 const tauriVersion = readJson('src-tauri/tauri.conf.json').version
+const npmLock = readJson('package-lock.json')
 
 const cargoToml = fs.readFileSync(path.join(ROOT, 'src-tauri/Cargo.toml'), 'utf8')
 const cargoVersion = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1]
@@ -56,6 +67,8 @@ const versions = {
   'src-tauri/tauri.conf.json': tauriVersion,
   'src-tauri/Cargo.toml': cargoVersion,
   'src-tauri/Cargo.lock (notes-book)': lockVersion,
+  'package-lock.json': npmLock.version,
+  'package-lock.json (packages."")': npmLock.packages?.['']?.version,
 }
 
 const distinct = new Set(Object.values(versions).filter(Boolean))
@@ -66,9 +79,9 @@ if (distinct.size > 1) {
   const detail = Object.entries(versions)
     .map(([f, v]) => `    ${f}: ${v ?? '(缺失)'}`)
     .join('\n')
-  fails.push(`四处版本号不一致：\n${detail}`)
+  fails.push(`六处版本号不一致：\n${detail}`)
 } else if (distinct.size === 1) {
-  ok.push(`版本号四处一致：${[...distinct][0]}`)
+  ok.push(`版本号六处一致：${[...distinct][0]}`)
 }
 
 const version = pkgVersion

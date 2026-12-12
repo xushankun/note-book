@@ -24,6 +24,35 @@ import path from 'node:path'
 const ROOT = path.resolve(import.meta.dirname, '..')
 const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
 const DATA = path.join(ROOT, '.shots', '.tmp', 'update-check')
+
+/**
+ * 期望的「远端最新版本」。
+ *
+ * 取自 package.json，而不是写死。原来这里（连同下面三处断言和资产名正则）
+ * 硬编码了当时的版本号，还要求被测构建必须**正好**是 0.6.0 —— 结果是每发
+ * 一次版就要改四处、还得重新编一个 0.6.0 的旧产物。事实上从 0.6.1 起就
+ * 没人维护过它，这个探针发一次版就烂一次。
+ *
+ * 语义要说清：这个值等于「最近一次发布出去的版本」，所以**发版之后**跑才成立；
+ * 版本号刚 bump、tag 还没推的窗口里它必然红 —— 那是正确行为，不是脚本坏了。
+ */
+const EXPECT_LATEST = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version
+
+/**
+ * 比较 "a.b.c" 形式的版本，返回 -1 / 0 / 1。
+ *
+ * 只处理这个项目实际用到的三段数字版本：不引 semver 包，也不假装支持
+ * 预发布后缀 —— 真出现 -beta 时应该先补测试，而不是让它悄悄按字典序比。
+ */
+function compareSemver(a, b) {
+  const pa = String(a).split('.').map((x) => parseInt(x, 10) || 0)
+  const pb = String(b).split('.').map((x) => parseInt(x, 10) || 0)
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1
+  }
+  return 0
+}
+
 fs.rmSync(DATA, { recursive: true, force: true })
 fs.mkdirSync(DATA, { recursive: true })
 
@@ -78,8 +107,22 @@ const { evalJs } = await connect()
 
 // ---- 0. 确认这版确实"旧" ----
 const ver = await evalJs(`(async () => (await window.__TAURI__.core.invoke('app_info')).version)()`)
-console.log(`\n被测版本：${ver}（远端 latest 应为 0.6.1）`)
-check(ver === '0.6.0', '构建版本是 0.6.0（这样才能触发「发现新版本」）', String(ver))
+console.log(`\n被测构建：${ver}；远端 latest 期望：${EXPECT_LATEST}（取自 package.json）`)
+
+// 前置条件只要求「比当前版本旧」，不再要求等于某个特定版本。
+// 同版本或更新版本时，check_update 必然报「已是最新」，更新链路根本没有
+// 可验的分支 —— 这时要**显式写未执行**（退出码 2），而不是让它红成一片，
+// 让人误以为更新链路坏了。
+if (compareSemver(ver, EXPECT_LATEST) >= 0) {
+  kill(child)
+  await sleep(600)
+  fs.rmSync(DATA, { recursive: true, force: true })
+  console.log(`[SKIP] 本地构建 ${ver} 不旧于 ${EXPECT_LATEST}，更新链路无从验证。`)
+  console.log('       需要一份旧版本的 debug 产物：checkout 上一个 tag 后')
+  console.log('       npx tauri build --debug --no-bundle -c .shots/tauri.e2e.conf.json')
+  process.exit(2)
+}
+check(true, `构建版本 ${ver} 旧于 ${EXPECT_LATEST}（能触发「发现新版本」）`)
 
 // ---- 1. 检查更新 ----
 const c = await evalJs(`(async () => await window.__TAURI__.core.invoke('check_update'))()`)
@@ -87,11 +130,30 @@ console.log('check_update ->', JSON.stringify({
   available: c.available, current: c.current, latest: c.latest,
   size: c.size, hasSha: !!c.sha256, urlOk: /^https:\/\//.test(c.url || ''),
 }, null, 0))
-check(c.available === true, '发现新版本', `${c.current} -> ${c.latest}`)
-check(c.latest === '0.6.1', '最新版本号正确', c.latest)
-check(/note-book_0\.6\.1_x64-setup\.exe$/.test(c.url || ''), '挑到正确的资产', (c.url || '').split('/').pop())
+
+// 远端没有更新时**先退出**，不要先打三条 FAIL 再跳过。
+// 「版本号刚 bump、tag 还没推」的窗口里，latest 必然还停在上一版 ——
+// 那三条 FAIL 说的是「你还没发版」，不是「更新链路坏了」，混在输出里
+// 只会让人去查一个不存在的问题。判据本身就取 c.available，最直接。
+if (!c.available) {
+  kill(child)
+  await sleep(600)
+  fs.rmSync(DATA, { recursive: true, force: true })
+  console.log(`[SKIP] 远端没有比 ${ver} 更新的版本（latest=${c.latest ?? 'null'}），链路无法继续验证。`)
+  console.log(`       若刚把版本号升到 ${EXPECT_LATEST}，要等 tag 推上去、Release 建好之后再跑。`)
+  process.exit(2)
+}
+
+check(c.latest === EXPECT_LATEST, '最新版本号正确', `${c.latest}（期望 ${EXPECT_LATEST}）`)
+check(
+  new RegExp(`note-book_${EXPECT_LATEST.replace(/\./g, '\\.')}_x64-setup\\.exe$`).test(c.url || ''),
+  '挑到正确的资产',
+  (c.url || '').split('/').pop(),
+)
 check(c.size > 2_000_000, '拿到了体积（>2 MB）', `${((c.size || 0) / 1024).toFixed(0)} KB`)
 check(!!c.sha256, '拿到了 sha256（用于校验下载完整性）', (c.sha256 || '').slice(0, 16) + '…')
+check((c.notes || '').length > 100, '拿到了发布说明正文', `${(c.notes || '').length} 字符`)
+
 check((c.notes || '').length > 100, '拿到了发布说明正文', `${(c.notes || '').length} 字符`)
 
 // ---- 2. 下载（真实从 GitHub 拉 2.8 MB）----
@@ -103,7 +165,7 @@ await evalJs(`(async () => await window.__TAURI__.core.invoke('download_update',
 const ms = Date.now() - t0
 const pending = await evalJs(`(async () => await window.__TAURI__.core.invoke('pending_update'))()`)
 console.log('pending_update ->', JSON.stringify(pending, null, 0))
-check(!!pending && pending.version === '0.6.1', '下载后进入「待安装」状态', pending ? pending.version : 'null')
+check(!!pending && pending.version === EXPECT_LATEST, '下载后进入「待安装」状态', pending ? pending.version : 'null')
 check(!!pending && fs.existsSync(pending.installer), '安装包真的落盘了', pending ? fs.statSync(pending.installer).size + ' 字节' : '-')
 check(!!pending && pending.installer.startsWith(DATA), '落盘位置在隔离目录内（没碰真实 updates/）', pending ? pending.installer.replace(ROOT, '.') : '-')
 console.log(`  下载耗时 ${(ms / 1000).toFixed(1)}s`)
