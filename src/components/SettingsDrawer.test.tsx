@@ -40,6 +40,14 @@ const api = vi.hoisted(() => ({
   installerAlive: vi.fn(),
   discardUpdate: vi.fn(),
   quitForUpdate: vi.fn(),
+  // 使用统计：抽屉一挂载就读一次，缺了同样会崩掉全部用例
+  usageStats: vi.fn(),
+  clearUsage: vi.fn(),
+  // 批量整理（设置页本身不用，但 mock 要与真实 api 形状一致，
+  // 否则 src/lib/api.test.ts 的契约断言和这里的 mock 会漂移）
+  deleteNotes: vi.fn(),
+  setColorMany: vi.fn(),
+  recordUsage: vi.fn(),
 }))
 vi.mock('../lib/api', () => ({ api }))
 
@@ -81,6 +89,8 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
   sidebarWidth: 258,
   closeToTrayHintShown: false,
   globalShortcut: 'Ctrl+Alt+N',
+  firstRunTipShown: false,
+  usageStatsEnabled: true,
   ...over,
 })
 
@@ -179,6 +189,22 @@ beforeEach(() => {
   api.importFont.mockReset()
   api.readFont.mockReset()
   api.removeFont.mockReset().mockResolvedValue(undefined)
+  // 统计默认「还没有任何数据」：抽屉挂载就读一次，不给默认值会变成
+  // undefined.then 报错，把所有用例一起带崩（与 pendingUpdate 同一个坑）。
+  api.usageStats.mockReset().mockResolvedValue({
+    stats: {
+      firstUseDate: null,
+      searchCount: 0,
+      searchFollowedOpenCount: 0,
+      activeDays: [],
+      recordsCreated: 0,
+    },
+    recallRate: null,
+    week2Retained: null,
+    activeDaysLast7: 0,
+    since: null,
+  })
+  api.clearUsage.mockReset().mockResolvedValue(undefined)
   dlg.save.mockReset().mockResolvedValue('D:/b.nbbackup')
   dlg.open.mockReset().mockResolvedValue('D:/dir')
   vi.spyOn(window, 'confirm').mockReset()

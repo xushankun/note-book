@@ -31,6 +31,8 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
   sidebarWidth: 258,
   closeToTrayHintShown: false,
   globalShortcut: 'Ctrl+Alt+N',
+  firstRunTipShown: false,
+  usageStatsEnabled: true,
   ...over,
 })
 

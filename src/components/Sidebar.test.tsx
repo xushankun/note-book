@@ -15,7 +15,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Sidebar, type SidebarControl } from './Sidebar'
 import { ESTIMATED_ROW_H } from '../lib/listWindow'
 import type { Store } from '../hooks/useStore'
-import type { AppInfo, NoteSummary, Settings } from '../types'
+import type { Selection } from '../hooks/useSelection'
+import type { AppInfo, ColorKey, NoteSummary, Settings } from '../types'
 
 /* vi.mock 会被提升到文件最顶端，工厂里不能引用普通变量。
  * 用 vi.hoisted 把 mock 的桩提前创建好，工厂就能安全闭包引用。 */
@@ -33,6 +34,8 @@ const settings: Settings = {
   sidebarWidth: 258,
   closeToTrayHintShown: false,
   globalShortcut: 'Ctrl+Alt+N',
+  firstRunTipShown: false,
+  usageStatsEnabled: true,
 }
 
 const info = (over: Partial<AppInfo> = {}): AppInfo => ({
@@ -760,3 +763,206 @@ describe('Sidebar 窗口化渲染', () => {
   })
 })
 
+
+/* ================= 批量整理（选择模式） =================
+ *
+ * 这里守的核心是一件事：**选择模式只改变点击语义，不改变其他任何东西**。
+ * 普通模式下点行必须仍然是「打开这条」—— 那是列表最基础的交互，
+ * 一旦被批量功能带偏，日常使用会立刻觉得"点了没反应"。
+ */
+
+/** 直接构造 Selection，不走 useSelection：测试要能精确控制"已选哪几条"。 */
+function fakeSelection(over: Partial<Selection> = {}): Selection {
+  const ids = over.ids ?? new Set<string>()
+  return {
+    active: true,
+    ids,
+    count: ids.size,
+    has: (id: string) => ids.has(id),
+    enter: vi.fn(),
+    exit: vi.fn(),
+    toggle: vi.fn(),
+    toggleRange: vi.fn(),
+    setAll: vi.fn(),
+    clear: vi.fn(),
+    prune: vi.fn(),
+    ...over,
+  }
+}
+
+function renderWithSelection(opts: {
+  store: Store
+  selection: Selection
+  onSelect?: (id: string) => void
+  onRowSelect?: (id: string, shift: boolean) => void
+  onBulkDelete?: () => void
+  onBulkColor?: (c: ColorKey | null) => void
+}) {
+  return render(
+    <Sidebar
+      store={opts.store}
+      onSelect={opts.onSelect ?? noop}
+      onCapture={noop}
+      onSettings={noop}
+      onTrash={noop}
+      onRowMenu={noop}
+      onNew={noop}
+      selection={opts.selection}
+      onRowSelect={opts.onRowSelect}
+      onBulkDelete={opts.onBulkDelete}
+      onBulkColor={opts.onBulkColor}
+    />,
+  )
+}
+
+describe('Sidebar 批量整理', () => {
+  const twoNotes = () => fakeStore({ notes: [summary('n1'), summary('n2')] })
+
+  it('选择模式下点行是勾选，不是打开', () => {
+    const onSelect = vi.fn()
+    const onRowSelect = vi.fn()
+    const { container } = renderWithSelection({
+      store: twoNotes(),
+      selection: fakeSelection(),
+      onSelect,
+      onRowSelect,
+    })
+
+    fireEvent.click(container.querySelector('[data-id="n1"]')!)
+    expect(onRowSelect).toHaveBeenCalledWith('n1', false)
+    expect(onSelect).not.toHaveBeenCalled()
+  })
+
+  it('普通模式下点行仍然是打开（不能被批量功能带偏）', () => {
+    const onSelect = vi.fn()
+    const { container } = renderWithSelection({
+      store: twoNotes(),
+      selection: fakeSelection({ active: false, ids: new Set(), count: 0 }),
+      onSelect,
+    })
+
+    fireEvent.click(container.querySelector('[data-id="n1"]')!)
+    expect(onSelect).toHaveBeenCalledWith('n1')
+  })
+
+  it('Shift+点击把 shift 传上去（范围选择靠它）', () => {
+    const onRowSelect = vi.fn()
+    const { container } = renderWithSelection({
+      store: twoNotes(),
+      selection: fakeSelection(),
+      onRowSelect,
+    })
+
+    fireEvent.click(container.querySelector('[data-id="n1"]')!, { shiftKey: true })
+    expect(onRowSelect).toHaveBeenCalledWith('n1', true)
+  })
+
+  it('选择模式下用复选框替掉颜色点，已选的显示勾选态', () => {
+    const { container } = renderWithSelection({
+      store: fakeStore({ notes: [summary('n1', { color: 'blue' }), summary('n2', { color: 'blue' })] }),
+      selection: fakeSelection({ ids: new Set(['n1']) }),
+    })
+
+    const row1 = container.querySelector('[data-id="n1"]')!
+    const row2 = container.querySelector('[data-id="n2"]')!
+
+    // 勾选框出现，颜色点消失（258px 放不下两个前置元素）
+    expect(row1.querySelector('.sel-box')).not.toBeNull()
+    expect(row1.querySelector('.dot')).toBeNull()
+    expect(row1.querySelector('.sel-box')!.classList.contains('on')).toBe(true)
+
+    expect(row2.querySelector('.sel-box')!.classList.contains('on')).toBe(false)
+    expect(row1.classList.contains('picked')).toBe(true)
+    expect(row2.classList.contains('picked')).toBe(false)
+  })
+
+  it('普通模式下颜色点还在（不因为新增选择模式而丢信息）', () => {
+    const { container } = renderWithSelection({
+      store: fakeStore({ notes: [summary('n1', { color: 'blue' })] }),
+      selection: fakeSelection({ active: false, ids: new Set(), count: 0 }),
+    })
+    const row = container.querySelector('[data-id="n1"]')!
+    expect(row.querySelector('.dot')).not.toBeNull()
+    expect(row.querySelector('.sel-box')).toBeNull()
+  })
+
+  it('底部从「共 N 条 + 回收站」换成整理操作条', () => {
+    const { container } = renderWithSelection({
+      store: twoNotes(),
+      selection: fakeSelection({ ids: new Set(['n1']) }),
+    })
+
+    expect(screen.getByText('已选 1 条')).toBeTruthy()
+    // 回收站入口让位给整理动作，避免两个语义混在同一行
+    expect(screen.queryByTitle('回收站')).toBeNull()
+    expect(container.querySelector('.sel-foot')).not.toBeNull()
+  })
+
+  it('全选按钮调用 setAll 并把所有当前可见 id 传进去', () => {
+    const selection = fakeSelection()
+    renderWithSelection({ store: twoNotes(), selection })
+
+    fireEvent.click(screen.getByText('全选'))
+    expect(selection.setAll).toHaveBeenCalledWith(['n1', 'n2'], true)
+  })
+
+  it('已全选时按钮变成「全不选」', () => {
+    const selection = fakeSelection({ ids: new Set(['n1', 'n2']) })
+    renderWithSelection({ store: twoNotes(), selection })
+
+    expect(screen.getByText('全不选')).toBeTruthy()
+    fireEvent.click(screen.getByText('全不选'))
+    expect(selection.setAll).toHaveBeenCalledWith(['n1', 'n2'], false)
+  })
+
+  it('取消按钮退出选择模式', () => {
+    const selection = fakeSelection()
+    renderWithSelection({ store: twoNotes(), selection })
+
+    fireEvent.click(screen.getByText('取消'))
+    expect(selection.exit).toHaveBeenCalled()
+  })
+
+  it('点删除触发批量删除回调', () => {
+    const onBulkDelete = vi.fn()
+    renderWithSelection({
+      store: twoNotes(),
+      selection: fakeSelection({ ids: new Set(['n1']) }),
+      onBulkDelete,
+    })
+
+    fireEvent.click(screen.getByTitle('移到回收站（可恢复）'))
+    expect(onBulkDelete).toHaveBeenCalled()
+  })
+
+  it('一条没选时删除按钮是禁用的（避免"点了没反应"）', () => {
+    renderWithSelection({ store: twoNotes(), selection: fakeSelection() })
+    const btn = screen.getByTitle('移到回收站（可恢复）') as HTMLButtonElement
+    expect(btn.disabled).toBe(true)
+  })
+
+  it('点颜色点把颜色传上去，清除色传 null', () => {
+    const onBulkColor = vi.fn()
+    renderWithSelection({
+      store: twoNotes(),
+      selection: fakeSelection({ ids: new Set(['n1']) }),
+      onBulkColor,
+    })
+
+    fireEvent.click(screen.getByLabelText('标为蓝'))
+    expect(onBulkColor).toHaveBeenCalledWith('blue')
+
+    fireEvent.click(screen.getByLabelText('清除颜色'))
+    expect(onBulkColor).toHaveBeenCalledWith(null)
+  })
+
+  it('选择模式下拖拽提示消失（整理时不该误触排序）', () => {
+    const { container } = renderWithSelection({
+      store: twoNotes(),
+      selection: fakeSelection(),
+    })
+    const row = container.querySelector('[data-id="n1"]')!
+    // 提示改为「点击勾选」，不再是拖动
+    expect(row.getAttribute('title')).toBe('点击勾选（Shift 连选）')
+  })
+})

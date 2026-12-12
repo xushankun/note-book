@@ -436,6 +436,74 @@ impl Db {
         Ok(())
     }
 
+    /// 批量移到回收站，返回实际被移动的条数。
+    ///
+    /// 与逐条调 `trash` 的区别不只是性能：
+    ///   - 单事务：要么全进回收站，要么一条都不动。逐条调用时若第 7 条失败，
+    ///     前 6 条已经删了、用户却只看到「操作失败」，不知道到底删了几条；
+    ///   - 只动 `deleted_at IS NULL` 的行：已在回收站里的不重复处理，
+    ///     否则会把它的 deleted_at 刷新，30 天保留期被无限续上。
+    ///
+    /// 找不到的 id 静默跳过（返回的条数会小于传入数量）——批量操作里
+    /// 「有一条已经被别的窗口删了」是常态，不该让整批失败。
+    pub fn trash_many(&mut self, ids: &[String]) -> AppResult<i64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().timestamp_millis();
+        let placeholders = std::iter::repeat("?")
+            .take(ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "UPDATE notes SET deleted_at = ?1, remind_at = NULL, remind_state = 'none', pinned = 0
+             WHERE deleted_at IS NULL AND id IN ({placeholders})"
+        );
+
+        let tx = self.conn.transaction()?;
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(now)];
+        for id in ids {
+            params_vec.push(Box::new(id.clone()));
+        }
+        let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
+        let n = tx.execute(&sql, refs.as_slice())? as i64;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// 批量改色，返回受影响条数。
+    ///
+    /// 同样只动未删除的便笺：给回收站里的条目改色没有意义，
+    /// 也会让「共 N 条」之外的视图出现意料之外的颜色。
+    pub fn set_color_many(&mut self, ids: &[String], color: Option<&str>) -> AppResult<i64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().timestamp_millis();
+        let placeholders = std::iter::repeat("?")
+            .take(ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "UPDATE notes SET color = ?1, updated_at = ?2
+             WHERE deleted_at IS NULL AND id IN ({placeholders})"
+        );
+
+        let tx = self.conn.transaction()?;
+        // 参数顺序：color 在最前、updated_at 其次，与 SQL 里的 ?1/?2 对应
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(color.map(|c| c.to_string())),
+            Box::new(now),
+        ];
+        for id in ids {
+            params_vec.push(Box::new(id.clone()));
+        }
+        let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
+        let n = tx.execute(&sql, refs.as_slice())? as i64;
+        tx.commit()?;
+        Ok(n)
+    }
+
     pub fn restore(&mut self, id: &str) -> AppResult<()> {
         let now = Utc::now().timestamp_millis();
         let n = self.conn.execute(
@@ -1838,6 +1906,82 @@ mod tests {
         assert_eq!(db.list("", None, true).unwrap().len(), 1);
         db.restore(&n.id).unwrap();
         assert_eq!(db.list("", None, false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn trash_many_is_all_or_nothing_and_skips_unknown() {
+        let mut db = tmp_db();
+        let a = db.create("A", None, false).unwrap();
+        let b = db.create("B", None, false).unwrap();
+        let c = db.create("C", None, false).unwrap();
+
+        // 混一个不存在的 id：不该让整批失败，只是它不算数
+        let ids = vec![a.id.clone(), b.id.clone(), "nope-not-exist".to_string()];
+        let moved = db.trash_many(&ids).unwrap();
+        assert_eq!(moved, 2, "只应移动真实存在的两条");
+        assert_eq!(db.list("", None, false).unwrap().len(), 1, "剩下 C");
+        assert_eq!(db.list("", None, true).unwrap().len(), 2, "两条进了回收站");
+        assert!(db.get(&c.id).unwrap().is_some());
+    }
+
+    /// 已经在回收站里的条目不应被再次「移动」——
+    /// 重复处理会刷新 deleted_at，把 30 天保留期无限续上。
+    #[test]
+    fn trash_many_does_not_refresh_existing_trash() {
+        let mut db = tmp_db();
+        let n = db.create("已删过", None, false).unwrap();
+        db.trash(&n.id).unwrap();
+
+        let first_deleted_at: i64 = db
+            .conn
+            .query_row("SELECT deleted_at FROM notes WHERE id = ?1", params![n.id], |r| r.get(0))
+            .unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        let moved = db.trash_many(&[n.id.clone()]).unwrap();
+        assert_eq!(moved, 0, "已在回收站的应被 WHERE 条件排除");
+
+        let after: i64 = db
+            .conn
+            .query_row("SELECT deleted_at FROM notes WHERE id = ?1", params![n.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after, first_deleted_at, "删除时间不能被刷新");
+    }
+
+    #[test]
+    fn set_color_many_only_touches_live_notes() {
+        let mut db = tmp_db();
+        let a = db.create("A", None, false).unwrap();
+        let b = db.create("B", None, false).unwrap();
+        let dead = db.create("已删", None, false).unwrap();
+        db.trash(&dead.id).unwrap();
+
+        let n = db
+            .set_color_many(&[a.id.clone(), b.id.clone(), dead.id.clone()], Some("blue"))
+            .unwrap();
+        assert_eq!(n, 2, "回收站里的不参与改色");
+
+        assert_eq!(db.get(&a.id).unwrap().unwrap().color.as_deref(), Some("blue"));
+        assert_eq!(db.get(&b.id).unwrap().unwrap().color.as_deref(), Some("blue"));
+        assert_eq!(db.get(&dead.id).unwrap().unwrap().color, None, "已删除的保持原样");
+    }
+
+    #[test]
+    fn set_color_many_can_clear_color() {
+        let mut db = tmp_db();
+        let a = db.create("A", Some("pink"), false).unwrap();
+        let n = db.set_color_many(&[a.id.clone()], None).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(db.get(&a.id).unwrap().unwrap().color, None, "传 None 表示清空颜色");
+    }
+
+    #[test]
+    fn trash_many_empty_input_is_noop() {
+        let mut db = tmp_db();
+        let a = db.create("A", None, false).unwrap();
+        assert_eq!(db.trash_many(&[]).unwrap(), 0);
+        assert_eq!(db.set_color_many(&[], Some("blue")).unwrap(), 0);
+        assert!(db.get(&a.id).unwrap().is_some(), "空列表不该动任何数据");
     }
 
     #[test]

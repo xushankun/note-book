@@ -122,6 +122,27 @@ pub struct Settings {
     /// 全部悄悄重置。加 default 才能真正兼容旧配置。
     #[serde(default = "default_global_shortcut")]
     pub global_shortcut: String,
+    /// 首启引导条是否已被用户关掉。
+    ///
+    /// 加 `#[serde(default)]`（bool 默认 false）：老配置里没有这一项，
+    /// 缺字段会让整份 settings 反序列化失败 —— 而 `settings()` 的兜底是
+    /// 「解析失败回落默认值」，等于把主题、字号、侧栏宽一起悄悄重置。
+    ///
+    /// 默认 false 意味着**升级上来的老用户也会看到一次引导条**。这是
+    /// 有意为之：他们同样从没被告知过全局快捷键，而这条提示只出现一次，
+    /// 关掉后永久不再出现。
+    #[serde(default)]
+    pub first_run_tip_shown: bool,
+    /// 本地使用统计开关（PRD NFR-11：仅存本地、不含正文、可关闭）。
+    ///
+    /// 默认**开启**：不开启就拿不到 M-06（找回成功率）与 M-07（周留存）的
+    /// 任何数据，产品无法回答「有没有用」。但它是可关的，且关掉后不再写入。
+    #[serde(default = "default_true")]
+    pub usage_stats_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_global_shortcut() -> String {
@@ -141,6 +162,8 @@ impl Default for Settings {
             sidebar_width: 258,
             close_to_tray_hint_shown: false,
             global_shortcut: default_global_shortcut(),
+            first_run_tip_shown: false,
+            usage_stats_enabled: true,
         }
     }
 }

@@ -9,6 +9,8 @@ const settings: Settings = {
   sidebarWidth: 258,
   closeToTrayHintShown: false,
   globalShortcut: 'Ctrl+Alt+N',
+  firstRunTipShown: false,
+  usageStatsEnabled: true,
 }
 
 const note = (id: string, over: Partial<Note> = {}): Note => ({

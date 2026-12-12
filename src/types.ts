@@ -74,6 +74,29 @@ export interface Settings {
   closeToTrayHintShown: boolean
   /** 唤出窗口的全局快捷键，如 `Ctrl+Alt+N`；空串表示关闭 */
   globalShortcut: string
+  /** 首启引导条是否已被关掉。false 时主窗顶部显示一次快捷键提示 */
+  firstRunTipShown: boolean
+  /** 本地使用统计开关（仅存本地、不含正文）。关掉后不再写入 */
+  usageStatsEnabled: boolean
+}
+
+/** 本地使用统计的原始计数与推导指标（PRD M-06 / M-07） */
+export interface UsageStats {
+  firstUseDate: string | null
+  searchCount: number
+  searchFollowedOpenCount: number
+  activeDays: string[]
+  recordsCreated: number
+}
+
+export interface UsageSummary {
+  stats: UsageStats
+  /** M-06 找回成功率，0~1；样本为 0 时 null（不代表 0%） */
+  recallRate: number | null
+  /** M-07 周留存；数据不足以判断时 null */
+  week2Retained: boolean | null
+  activeDaysLast7: number
+  since: string | null
 }
 
 export interface AppInfo {

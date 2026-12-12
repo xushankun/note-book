@@ -14,6 +14,7 @@ import { subLine } from '../lib/sublabel'
 import { ESTIMATED_ROW_H, indexAtOffset, offsetsOf, totalOf, windowOf } from '../lib/listWindow'
 import {
   IconBolt,
+  IconCheck,
   IconInbox,
   IconPlus,
   IconSearch,
@@ -23,6 +24,7 @@ import {
   ICON,
 } from './icons'
 import type { Store } from '../hooks/useStore'
+import type { Selection } from '../hooks/useSelection'
 
 /* 视口高度还没量到时（首帧、jsdom 里没有布局）先按这个排窗口。
  * 不拿 0 当哨兵：0 会让首帧退化成「整份列表全量渲染」，正好是要避免的那件事。 */
@@ -54,6 +56,22 @@ interface Props {
   onTrash: () => void
   onRowMenu: (id: string, x: number, y: number) => void
   onNew: () => void
+  /**
+   * 插在侧栏顶部操作区与搜索框之间的内容（目前用于首启引导条）。
+   *
+   * 用插槽而不是让 Sidebar 自己判断：引导条要不要显示、关掉后写什么，
+   * 属于 App 的状态；Sidebar 只负责「这个位置有一个空档」。
+   */
+  topSlot?: React.ReactNode
+  /**
+   * 批量整理状态。不传 = 不具备批量能力（老调用方、单测），
+   * 此时列表的一切交互与加这个功能之前**完全一致**。
+   */
+  selection?: Selection
+  /** 选择模式下点某一行：`shift` 表示要按范围选 */
+  onRowSelect?: (id: string, shift: boolean) => void
+  onBulkDelete?: () => void
+  onBulkColor?: (c: ColorKey | null) => void
 }
 
 function Highlight({ text, query }: { text: string; query: string }) {
@@ -76,6 +94,11 @@ export function Sidebar({
   onTrash,
   onRowMenu,
   onNew,
+  topSlot,
+  selection,
+  onRowSelect,
+  onBulkDelete,
+  onBulkColor,
 }: Props) {
   const { state, actions } = store
   const { notes, query, filterColor, onlyRemind, current, settings, info } = state
@@ -523,7 +546,9 @@ export function Sidebar({
             : '还没有便笺。按 Ctrl K 记第一条。'
       : ''
 
-  const canDrag = !query.trim() && !filterColor && !onlyRemind
+  /* 选择模式下拖拽必须停用：整理时按住行想勾选，稍微一移就会变成拖动排序，
+   * 而排序是有副作用的写操作 —— 用户只是想多选几条，结果顺序被打乱了。 */
+  const dragEnabled = !query.trim() && !filterColor && !onlyRemind && !selection?.active
 
   return (
     <aside className="sidebar">
@@ -544,6 +569,8 @@ export function Sidebar({
           </button>
         </div>
       </div>
+
+      {topSlot}
 
       <div className="search-wrap">
         <IconSearch />
@@ -645,12 +672,16 @@ export function Sidebar({
               }
             }
 
+            const selMode = !!selection?.active
+            const picked = selMode && !!selection?.has(n.id)
+
             return (
               <button
                 key={n.id}
                 data-id={n.id}
-                className={`item${current?.id === n.id ? ' active' : ''}${
-                  isDragged ? ' dragging' : ''
+                className={`item${current?.id === n.id && !selMode ? ' active' : ''}${
+                  picked ? ' picked' : ''
+                }${isDragged ? ' dragging' : ''
                 }${markBefore ? ' drop-before' : ''}${markAfter ? ' drop-after' : ''}${
                   shift !== 0 ? ' shifting' : ''
                 }`}
@@ -665,18 +696,40 @@ export function Sidebar({
                   // 被拖的行要压在其他行上面，否则移到某一行上方时会被那行盖住
                   zIndex: isDragged ? 2 : undefined,
                 }}
-                onClick={() => onSelect(n.id)}
-                onPointerDown={(e) => onRowPointerDown(e, n.id)}
+                /* 选择模式下点击的语义变了：从「打开这条」变成「勾选这条」。
+                   这是整个功能里唯一改动既有交互的地方，所以只在 selMode 下分支，
+                   其余情况与加这个功能之前逐字一致。 */
+                onClick={(e) => {
+                  if (selMode) {
+                    onRowSelect?.(n.id, e.shiftKey)
+                    return
+                  }
+                  onSelect(n.id)
+                }}
+                onPointerDown={(e) => {
+                  if (selMode) return // 整理时不启动拖拽，见 dragEnabled 的说明
+                  onRowPointerDown(e, n.id)
+                }}
                 onContextMenu={(e) => {
                   e.preventDefault()
                   onRowMenu(n.id, e.clientX, e.clientY)
                 }}
-                title={canDrag ? '按住可拖动调整顺序' : undefined}
+                title={
+                  selMode ? '点击勾选（Shift 连选）' : dragEnabled ? '按住可拖动调整顺序' : undefined
+                }
               >
-                <span
-                  className={`dot${n.color ? '' : ' blank'}`}
-                  style={n.color ? { background: `var(--c-${n.color})` } : undefined}
-                />
+                {/* 选择模式下用复选框**替换**颜色点：258px 的侧栏塞不下两个 15px 的
+                    前置元素，而"这条勾没勾"此刻比"它是什么颜色"重要得多。 */}
+                {selMode ? (
+                  <span className={`sel-box${picked ? ' on' : ''}`} aria-hidden="true">
+                    <IconCheck />
+                  </span>
+                ) : (
+                  <span
+                    className={`dot${n.color ? '' : ' blank'}`}
+                    style={n.color ? { background: `var(--c-${n.color})` } : undefined}
+                  />
+                )}
                 <span className="item-main">
                   <div className="item-title">
                     <Highlight text={n.title || '未命名'} query={query} />
@@ -700,15 +753,73 @@ export function Sidebar({
         )}
       </div>
 
-      <div className="side-foot">
-        {/* 底部只留统计与回收站。新建已上移到顶部操作区。 */}
-        <span className="foot-count">{info ? `共 ${filtered.length} 条` : ''}</span>
-        <button className="foot-btn" onClick={onTrash} title="回收站">
-          <IconTrash size={ICON.sm} />
-          回收站
-          {info && info.trashCount > 0 ? <span className="badge">{info.trashCount}</span> : null}
-        </button>
-      </div>
+      {/* 选择模式下底部换成整理操作条。
+          放在这里而不是顶部：顶部是「便笺 / + / 快捷记录 / 设置」，整理时
+          那些入口都用不上，但把整块换掉会让人找不到退出；底部本来就是
+          「状态 + 低频动作」的位置，语义正好对上。 */}
+      {selection?.active ? (
+        <div className="side-foot sel-foot">
+          <div className="sel-row">
+            <span className="foot-count">已选 {selection.count} 条</span>
+            <button
+              className="foot-btn"
+              onClick={() =>
+                selection.setAll(
+                  filtered.map((n) => n.id),
+                  selection.count < filtered.length,
+                )
+              }
+            >
+              {selection.count >= filtered.length && filtered.length > 0 ? '全不选' : '全选'}
+            </button>
+            <button className="foot-btn" onClick={selection.exit}>
+              取消
+            </button>
+          </div>
+          <div className="sel-row">
+            {/* 七个点：六色 + 清除。每个 14px，连间距约 130px。
+                用圆点而不是下拉框：批量改色本来就是"点一下就完事"的动作，
+                让它多一步展开没有必要。 */}
+            <div className="sel-colors">
+              {COLORS.map((c) => (
+                <button
+                  key={c}
+                  className="sel-dot"
+                  style={{ background: `var(--c-${c})` }}
+                  title={COLOR_LABEL[c]}
+                  aria-label={`标为${COLOR_LABEL[c]}`}
+                  onClick={() => onBulkColor?.(c)}
+                />
+              ))}
+              <button
+                className="sel-dot sel-dot-none"
+                title="清除颜色"
+                aria-label="清除颜色"
+                onClick={() => onBulkColor?.(null)}
+              />
+            </div>
+            <button
+              className="foot-btn danger"
+              disabled={selection.count === 0}
+              onClick={onBulkDelete}
+              title="移到回收站（可恢复）"
+            >
+              <IconTrash size={ICON.sm} />
+              删除
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="side-foot">
+          {/* 底部只留统计与回收站。新建已上移到顶部操作区。 */}
+          <span className="foot-count">{info ? `共 ${filtered.length} 条` : ''}</span>
+          <button className="foot-btn" onClick={onTrash} title="回收站">
+            <IconTrash size={ICON.sm} />
+            回收站
+            {info && info.trashCount > 0 ? <span className="badge">{info.trashCount}</span> : null}
+          </button>
+        </div>
+      )}
 
       <div
         className="resizer"

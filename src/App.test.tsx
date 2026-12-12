@@ -9,7 +9,7 @@
  *  正确的动作上」。所有 api 与 Tauri 边界都 mock 掉。
  */
 
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
 import type { Store } from './hooks/useStore'
@@ -83,6 +83,13 @@ const api = vi.hoisted(() => ({
   stickerCanWrite: vi.fn(async () => true),
   toggleStickerTodo: vi.fn(),
   showNoteInMain: vi.fn(async () => undefined),
+  // 批量整理（右键「多选」进入、底部操作条触发）
+  deleteNotes: vi.fn(async () => 0),
+  setColorMany: vi.fn(async () => 0),
+  // 本地使用统计：App 在搜索/新建/打开结果时上报，缺了会抛 not a function
+  recordUsage: vi.fn(async () => undefined),
+  usageStats: vi.fn(async () => null),
+  clearUsage: vi.fn(async () => undefined),
 }))
 vi.mock('./lib/api', () => ({ api }))
 
@@ -175,6 +182,8 @@ const settings = (): Settings => ({
   sidebarWidth: 258,
   closeToTrayHintShown: false,
   globalShortcut: 'Ctrl+Alt+N',
+  firstRunTipShown: false,
+  usageStatsEnabled: true,
 })
 
 const info = (): AppInfo => ({
@@ -225,6 +234,8 @@ interface StoreOpts {
   switching?: boolean
   /** 传 null 表示 boot 中途失败、还没拿到 AppInfo（fatal 页的兜底文案要靠它验证）。 */
   info?: AppInfo | null
+  /** 覆盖部分设置项（首启引导条、统计开关等用例需要） */
+  settings?: Partial<Settings>
 }
 
 function setStore(o: StoreOpts = {}) {
@@ -249,7 +260,7 @@ function setStore(o: StoreOpts = {}) {
     state: {
       notes: o.notes ?? [],
       current: o.current ?? null,
-      settings: settings(),
+      settings: { ...settings(), ...(o.settings ?? {}) },
       info: o.info === undefined ? info() : o.info,
       trash: [],
       query: o.query ?? '',
@@ -1432,5 +1443,141 @@ describe('拖放导入 txt / md', () => {
     await waitWebview()
     unmount()
     expect(webview.off).toHaveBeenCalled()
+  })
+})
+
+/* ================= 首启引导与批量整理 =================
+ *
+ * 这两块都是"补产品缺口"的改动，测的重点不是像素，而是**几个不能错的承诺**：
+ *   - 引导条：说用户真实的快捷键、关掉就不再出现；
+ *   - 批量整理：选择模式下点击不打开便笺、删除必须二次确认、删除后退出模式。
+ */
+
+describe('App 首启引导', () => {
+  it('没关过引导时显示用户实际的快捷键', () => {
+    setStore({ settings: { firstRunTipShown: false, globalShortcut: 'Ctrl+Shift+J' } })
+    render(<App />)
+    expect(screen.getByText('Ctrl+Shift+J')).toBeTruthy()
+    // 写死 Ctrl+Alt+N 的话，改过快捷键的用户照着按没反应
+    expect(screen.queryByText('Ctrl+Alt+N')).toBeNull()
+  })
+
+  it('关过之后不再出现', () => {
+    setStore({ settings: { firstRunTipShown: true } })
+    render(<App />)
+    expect(screen.queryByTitle('知道了，不再提示')).toBeNull()
+  })
+
+  it('点关闭：立刻隐藏并写进设置（关掉后永久不再出现靠这个落盘）', async () => {
+    const { actions } = setStore({ settings: { firstRunTipShown: false } })
+    api.updateSettings.mockResolvedValue(null)
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('知道了，不再提示'))
+    expect(actions.setSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ firstRunTipShown: true }),
+    )
+    await waitFor(() => expect(api.updateSettings).toHaveBeenCalled())
+  })
+})
+
+describe('App 批量整理', () => {
+  /** 打开右键菜单 → 点「多选」，进入选择模式。 */
+  async function enterSelection(container: HTMLElement, title: string) {
+    const row = Array.from(container.querySelectorAll('.item')).find((b) =>
+      b.textContent?.includes(title),
+    )
+    fireEvent.contextMenu(row!, { clientX: 10, clientY: 10 })
+    await waitFor(() => expect(screen.getByText('多选')).toBeTruthy())
+    fireEvent.click(screen.getByText('多选'))
+  }
+
+  it('右键「多选」进入选择模式，并先把这一条选上', async () => {
+    setStore({ notes: [summary('n1', { title: '甲' })], settings: { firstRunTipShown: true } })
+    const { container } = render(<App />)
+
+    await enterSelection(container, '甲')
+    await waitFor(() => expect(screen.getByText('已选 1 条')).toBeTruthy())
+  })
+
+  it('选择模式下点行只勾选，不会切换正文', async () => {
+    setStore({ notes: [summary('n1', { title: '甲' }), summary('n2', { title: '乙' })], settings: { firstRunTipShown: true } })
+    api.getNote.mockResolvedValue(note('n2', { title: '乙', content: '乙正文' }))
+    const { container } = render(<App />)
+
+    await enterSelection(container, '甲')
+    const row2 = Array.from(container.querySelectorAll('.item')).find((b) => b.textContent?.includes('乙'))
+    fireEvent.click(row2!)
+
+    // 点的是"乙"，已选应变成 2 条；若误当成打开，会去调 getNote 并把正文切成乙
+    await waitFor(() => expect(screen.getByText('已选 2 条')).toBeTruthy())
+  })
+
+  it('批量删除必须先确认，确认前不发命令', async () => {
+    api.deleteNotes.mockResolvedValue(2)
+    setStore({ notes: [summary('n1'), summary('n2')], settings: { firstRunTipShown: true } })
+    const { container } = render(<App />)
+
+    await enterSelection(container, '标题')
+    fireEvent.click(screen.getByText('全选'))
+    fireEvent.click(screen.getByTitle('移到回收站（可恢复）'))
+
+    await waitFor(() => expect(screen.getByText(/删除选中的 2 条/)).toBeTruthy())
+    expect(api.deleteNotes).not.toHaveBeenCalled()
+  })
+
+  it('确认后一次性提交全部 id 并退出选择模式', async () => {
+    api.deleteNotes.mockResolvedValue(2)
+    setStore({ notes: [summary('n1'), summary('n2')], settings: { firstRunTipShown: true } })
+    const { container } = render(<App />)
+
+    await enterSelection(container, '标题')
+    fireEvent.click(screen.getByText('全选'))
+    fireEvent.click(screen.getByTitle('移到回收站（可恢复）'))
+    await waitFor(() => expect(screen.getByText(/删除选中的 2 条/)).toBeTruthy())
+
+    const confirm = container.querySelector('.confirm') as HTMLElement
+    fireEvent.click(within(confirm).getByText('删除'))
+
+    // 一次命令带全部 id，而不是循环调 deleteNote 两次
+    await waitFor(() => expect(api.deleteNotes).toHaveBeenCalledWith(['n1', 'n2']))
+    expect(api.deleteNote).not.toHaveBeenCalled()
+    // 删完要退出模式，否则用户面对一个空的选择条
+    await waitFor(() => expect(screen.queryByText(/已选 \d+ 条/)).toBeNull())
+  })
+
+  it('批量改色把选中的 id 与颜色一起提交，且留在选择模式里继续调', async () => {
+    api.setColorMany.mockResolvedValue(1)
+    setStore({ notes: [summary('n1')], settings: { firstRunTipShown: true } })
+    const { container } = render(<App />)
+
+    await enterSelection(container, '标题')
+    fireEvent.click(screen.getByLabelText('标为绿'))
+
+    await waitFor(() => expect(api.setColorMany).toHaveBeenCalledWith(['n1'], 'green'))
+    // 改色是"边看边调"的动作，不该因为改了一次就把选中清掉
+    expect(screen.getByText('已选 1 条')).toBeTruthy()
+  })
+
+  it('Esc 退出选择模式', async () => {
+    setStore({ notes: [summary('n1')], settings: { firstRunTipShown: true } })
+    const { container } = render(<App />)
+
+    await enterSelection(container, '标题')
+    await waitFor(() => expect(screen.getByText('已选 1 条')).toBeTruthy())
+
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByText(/已选 \d+ 条/)).toBeNull())
+  })
+
+  it('选择模式下按 Delete 走批量确认，而不是删掉当前打开的那一条', async () => {
+    setStore({ notes: [summary('n1'), summary('n2')], settings: { firstRunTipShown: true } })
+    const { container } = render(<App />)
+
+    await enterSelection(container, '标题')
+    fireEvent.keyDown(document, { key: 'Delete' })
+
+    // 出现的是批量确认，单条删除的 confirmDel 不应该被触发
+    await waitFor(() => expect(screen.getByText(/删除选中的/)).toBeTruthy())
   })
 })

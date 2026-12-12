@@ -314,6 +314,11 @@ pub fn run() {
             commands::discard_update,
             commands::quit_for_update,
             commands::exit_app,
+            commands::record_usage,
+            commands::usage_stats,
+            commands::clear_usage,
+            commands::delete_notes,
+            commands::set_color_many,
         ])
         .run(tauri::generate_context!())
         .expect("便笺启动失败");

@@ -3,12 +3,13 @@
  *  - 明确写出「与网页原型的差异」，不隐藏降级
  */
 
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { save as saveDialog, open as openDialog } from '@tauri-apps/plugin-dialog'
 import { api } from '../lib/api'
 import { fmtAge, stampName } from '../lib/text'
-import type { BackupStatus, FontFamily, FontSize, ThemeMode } from '../types'
+import type { BackupStatus, FontFamily, FontSize, ThemeMode, UsageSummary } from '../types'
 import { FONT_OPTIONS, customFamilyName, customFontValue } from '../lib/fonts'
+import { usageLine } from '../lib/usageText'
 import { PRESET_HELP, detectablePresets, presetAvailable } from '../lib/fontDetect'
 import type { Store } from '../hooks/useStore'
 import { Drawer, InfoTip, Row, Seg } from './Overlays'
@@ -46,6 +47,19 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
   /** 全局快捷键输入框的草稿。单独存是为了「没点应用就不生效」：
    *  直接绑 settings 会在每次按键都触发一次注册请求。 */
   const [shortcutDraft, setShortcutDraft] = useState(settings.globalShortcut)
+  /** 本地使用统计视图（PRD M-06 / M-07）。挂载时读一次，清除后再读。 */
+  const [usage, setUsage] = useState<UsageSummary | null>(null)
+  const reloadUsage = useCallback(() => {
+    void api
+      .usageStats()
+      .then(setUsage)
+      .catch(() => {
+        /* 统计读不出来不该影响设置页的其他功能，静默降级为不显示指标 */
+      })
+  }, [])
+  useEffect(() => {
+    reloadUsage()
+  }, [reloadUsage])
 
   /* 预设字体的本机可用性。
    *
@@ -473,6 +487,51 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
             <IconFolder size={ICON.md} />
           </button>
         </div>
+
+        {/* 本地使用统计（PRD NFR-11 的承诺落到界面上）。
+            放「数据」组内而不是单开一组：它回答的同样是「我的数据在哪、谁在用」，
+            而且只占一行 + 一行小字，不值得再起一个分组标题。
+            开关默认开 —— 不开就拿不到 M-06/M-07，产品无法回答"有没有用"；
+            但关掉后后端不再写入（不只是界面上藏起来，见 commands::record_usage）。 */}
+        <Row
+          label="使用统计"
+          desc={settings.usageStatsEnabled ? '仅存本地 · 不含正文' : '已关闭，不再记录'}
+          info="记录搜索次数、以及「搜完 30 秒内是否打开了结果」，用来算找回成功率与第 2 周是否还在用。只存聚合计数，不存标题、正文和搜索词，不联网。"
+        >
+          <Seg<'on' | 'off'>
+            value={settings.usageStatsEnabled ? 'on' : 'off'}
+            options={[
+              { v: 'on', label: '开' },
+              { v: 'off', label: '关' },
+            ]}
+            onChange={(v) => void patch({ usageStatsEnabled: v === 'on' })}
+          />
+        </Row>
+        {/* 指标只在开着且有数据时显示。一项都没有时摆一排 0 只会让人以为坏了。 */}
+        {settings.usageStatsEnabled && usage && usage.stats.searchCount > 0 && (
+          <div className="usage-note">{usageLine(usage)}</div>
+        )}
+        {usage && (usage.stats.searchCount > 0 || usage.activeDaysLast7 > 0) && (
+          <div className="act-row">
+            <button
+              className="btn ghost"
+              disabled={busy !== null}
+              onClick={() => {
+                void (async () => {
+                  try {
+                    await api.clearUsage()
+                    reloadUsage()
+                    actions.toast('已清除使用统计')
+                  } catch (e) {
+                    actions.toast('清除失败', String(e))
+                  }
+                })()
+              }}
+            >
+              清除统计
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="sec">

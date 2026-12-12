@@ -6,6 +6,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { api } from './lib/api'
 import { extractTitle } from './lib/text'
+import { createRecallMark } from './lib/recall'
 import { perfMark } from './lib/perf'
 import {
   EVENT_NOTE_CHANGED,
@@ -20,8 +21,10 @@ import { useTrayEvents } from './hooks/useTrayEvents'
 import { useNoteDeletion } from './hooks/useNoteDeletion'
 import { useNoteColor } from './hooks/useNoteColor'
 import { useReminders } from './hooks/useReminders'
+import { useSelection } from './hooks/useSelection'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar, type SidebarControl } from './components/Sidebar'
+import { FirstRunTip } from './components/FirstRunTip'
 import { Editor } from './components/Editor'
 import { CaptureOverlay } from './components/CaptureOverlay'
 import { SettingsDrawer } from './components/SettingsDrawer'
@@ -57,6 +60,17 @@ export default function App() {
   const [draft, setDraft] = useState('')
   const draftRef = useRef('')
   draftRef.current = draft
+
+  /* M-06「找回成功」的判定器。惰性建一次，跨渲染保持。
+   * 规则（30 秒窗口 / 结果集归属 / 一次只算一次）全在 lib/recall.ts，有单测。 */
+  const recallRef = useRef<ReturnType<typeof createRecallMark> | null>(null)
+  if (!recallRef.current) recallRef.current = createRecallMark()
+  const recallMark = recallRef.current
+
+  /* 批量整理。补的是 PRD RK-02（全册最高风险 16 分）缺失的缓解措施：
+   * 搜索只能"找到"，不能帮用户"减量"。 */
+  const selection = useSelection()
+  const [bulkConfirm, setBulkConfirm] = useState(false)
 
   const currentId = state.current?.id ?? null
   const autosave = useAutosave(store, currentId, () => draftRef.current)
@@ -153,6 +167,17 @@ export default function App() {
         const note = await api.getNote(id)
         actions.setCurrent(note)
         await actions.reload()
+
+        /* M-06 的分子：这次打开是不是「刚搜出来的结果之一」、且在 30 秒内。
+         *
+         * 口径写在 lib/recall.ts 里（纯函数、有单测），这里只负责把两边的
+         * 时间点喂进去。写成内联 if 的话，「30 秒」「结果集合」「只能算一次」
+         * 这三条规则会散在组件里，改一处忘一处。
+         *
+         * 只在选中路径上报，不在 reload / 键盘导航里补报：用户从别处
+         * （托盘、贴纸、Ctrl+N）打开一条，本来就不是"搜回来的"。
+         */
+        if (recallMark.consume(id)) void api.recordUsage('searchFollowedOpen').catch(() => {})
       } catch (e) {
         actions.toast('读取失败', String(e))
       } finally {
@@ -218,6 +243,47 @@ export default function App() {
     }
   }, [actions])
 
+  /* ---------- 首启引导条 ----------
+   * 关掉即写进 settings，之后永不再现。先改本地状态让它立刻消失，
+   * 再落盘 —— 反过来会让用户点了 × 之后还得等一次 IO 才看到它走。
+   */
+  const dismissFirstRunTip = useCallback(() => {
+    const next = { ...state.settings, firstRunTipShown: true }
+    actions.setSettings(next)
+    void api.updateSettings(next).catch(() => {
+      /* 落盘失败不提示：下次启动会再看到一次引导，代价远小于一次报错 */
+    })
+  }, [state.settings, actions])
+
+  /* ---------- 本地使用统计（PRD NFR-11） ----------
+   *
+   * 两个 effect 分工：
+   *   1. 搜索**次数**：按 query 变化计，延迟 160ms（略大于 useStore 的 140ms
+   *      防抖），保证连续输入只记一次 —— 否则「一次搜索」会被记成七八次，
+   *      M-06 的分母直接失真；
+   *   2. 搜索**结果集**：用 state.notes 标记。query 非空时 notes 就是当前
+   *      结果集，所以「结果集最后一次更新后的 30 秒」是它最准确的定义。
+   *      列表因编辑而刷新时会续上窗口 —— 这对分子是宽松的，但方向没错：
+   *      用户确实是在搜索上下文里打开了结果。
+   *
+   * 上报全部 catch 掉：统计不该成为任何操作的失败点。
+   */
+  useEffect(() => {
+    if (!state.query.trim()) return
+    const t = setTimeout(() => {
+      void api.recordUsage('search').catch(() => {})
+    }, 160)
+    return () => clearTimeout(t)
+  }, [state.query])
+
+  useEffect(() => {
+    if (!state.query.trim()) {
+      recallMark.clear()
+      return
+    }
+    recallMark.mark(state.notes.map((n) => n.id))
+  }, [state.query, state.notes, recallMark])
+
   /* ---------- 新建 ----------
    * Ctrl+N 和底部「新建」按钮走同一条路，所以抽成一个函数：
    * 两处各写一遍的话，"新建失败怎么提示"迟早会不一致。
@@ -227,6 +293,8 @@ export default function App() {
       // allowEmpty: 新建就是要一条空白便笺 —— 不给 true 的话后端会
       // 以「内容为空」拒绝，这个快捷键从上线起一直是坏的。
       const n = await api.createNote('', null, true)
+      // 统计：新建次数与活跃日。失败静默 —— 统计不该成为新建的失败点。
+      void api.recordUsage('recordCreated').catch(() => {})
       await actions.reload()
       const full = await api.getNote(n.id)
       actions.setCurrent(full)
@@ -265,6 +333,63 @@ export default function App() {
     [actions, currentId],
   )
 
+  /* ---------- 批量整理 ----------
+   *
+   * 三件事都刻意做成"一次事务"：后端 delete_notes / set_color_many 都是
+   * 单事务命令。逐条调用会在中途失败时留下一半改了一半没改的状态，
+   * 而用户看不出到底成了几条。
+   */
+
+  /** 选中的 id 与当前列表求交，保证不会把"已不在列表里"的 id 发上去。 */
+  const pickedIds = useCallback(
+    () => state.notes.filter((n) => selection.ids.has(n.id)).map((n) => n.id),
+    [state.notes, selection.ids],
+  )
+
+  /** 批量移到回收站。先 flush，否则正在编辑的那条会丢最后一段文字。 */
+  const bulkDelete = useCallback(async () => {
+    const ids = pickedIds()
+    if (ids.length === 0) return
+    try {
+      await autosave.flush()
+      const moved = await api.deleteNotes(ids)
+      selection.exit()
+      // 当前正在看的那条被删了，右侧要清空 —— 否则用户对着一张已进回收站的
+      // 便笺继续打字，下一次自动保存会失败并弹一个看不懂的「未找到」。
+      if (currentId && ids.includes(currentId)) actions.setCurrent(null)
+      await actions.reload()
+      void api.appInfo().then((i) => actions.setInfo(i)).catch(() => {})
+      actions.toast('已移到回收站', `${moved} 条，可在回收站恢复`)
+    } catch (e) {
+      actions.toast('批量删除失败', String(e))
+    }
+  }, [pickedIds, autosave, selection, currentId, actions])
+
+  /** 批量改色。不退出选择模式：用户常常要边看边调，退出等于逼他重新选一遍。 */
+  const bulkColor = useCallback(
+    async (c: ColorKey | null) => {
+      const ids = pickedIds()
+      if (ids.length === 0) return
+      try {
+        const n = await api.setColorMany(ids, c)
+        await actions.reload()
+        // 当前便笺也在选中里时，编辑区顶部的颜色点要跟着变
+        if (currentId && ids.includes(currentId)) actions.patchCurrent({ color: c })
+        actions.toast(c ? '已改色' : '已清除颜色', `${n} 条`)
+      } catch (e) {
+        actions.toast('批量改色失败', String(e))
+      }
+    },
+    [pickedIds, currentId, actions],
+  )
+
+  /* 列表刷新后剔除失效 id。不做的话「已选 N 条」会虚高 —— 批量删除提交时
+   * 后端会静默跳过不存在的 id，用户会觉得"明明选了 5 条却只删了 3 条"。 */
+  useEffect(() => {
+    if (!selection.active) return
+    selection.prune(state.notes.map((n) => n.id))
+  }, [selection, state.notes])
+
   const setReminder = useCallback(
     async (ts: number | null) => {
       if (!currentId) return
@@ -293,6 +418,26 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey
+
+      /* 选择模式是一个「模态」：Esc 退出、Del 走批量确认。
+       *
+       * 必须放在所有快捷键之前 —— 尤其是 Del。选择模式下按 Del 的意图是
+       * 「删掉我勾的这几条」，而下面那段 Del 处理的是「删掉当前打开的那一条」。
+       * 不先拦下来，用户在整理时按一下 Del 会悄无声息地删掉一条他根本没勾的便笺。
+       */
+      if (selection.active) {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          selection.exit()
+          return
+        }
+        if (e.key === 'Delete') {
+          e.preventDefault()
+          if (selection.count > 0) setBulkConfirm(true)
+          return
+        }
+        // 选择模式下不接管方向键：用户可能还在滚动列表看要勾哪些
+      }
 
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault()
@@ -442,6 +587,7 @@ export default function App() {
     select,
     historyOpen,
     settingsOpen,
+    selection,
     state.notes,
     state.undo,
     todosOpen,
@@ -505,6 +651,18 @@ export default function App() {
 
   const ctxItems: CtxItem[] = ctx
     ? [
+        {
+          key: 'multi',
+          label: '多选',
+          hint: '',
+          onClick: () => {
+            /* 进入选择模式并先选中这一条。
+             * 从右键进来而不是在界面上再摆一个常驻按钮：整理是低频动作，
+             * 常驻入口会白占版面；而右键是"我要对这条做点什么"的自然起点。 */
+            selection.enter(ctx.id)
+            setCtx(null)
+          },
+        },
         {
           key: 'pin',
           label: state.notes.find((n) => n.id === ctx.id)?.pinned ? '取消置顶' : '置顶',
@@ -602,6 +760,26 @@ export default function App() {
         onTrash={() => setTrashOpen(true)}
         onRowMenu={(id, x, y) => setCtx({ id, x, y })}
         onNew={() => void createNew()}
+        topSlot={
+          state.settings.firstRunTipShown ? null : (
+            <FirstRunTip
+              shortcut={state.settings.globalShortcut}
+              onDismiss={dismissFirstRunTip}
+            />
+          )
+        }
+        selection={selection}
+        onRowSelect={(id, shift) => {
+          // Shift 连选需要知道「上一次点的是哪条」，锚点取集合里的第一条：
+          // 用户通常先点起点、再按住 Shift 点终点，此时第一条就是起点。
+          const anchor = selection.ids.values().next().value ?? null
+          if (shift) selection.toggleRange(anchor, id, state.notes.map((n) => n.id))
+          else selection.toggle(id)
+        }}
+        onBulkDelete={() => {
+          if (selection.count > 0) setBulkConfirm(true)
+        }}
+        onBulkColor={(c) => void bulkColor(c)}
       />
 
       <Editor
@@ -713,6 +891,22 @@ export default function App() {
             void doDelete(c.id, c.title)
           }}
           onCancel={() => setConfirmDel(null)}
+        />
+      )}
+
+      {/* 批量删除的二次确认。
+          单条删除都问了，一次删多条更该问 —— 这是本产品里影响面最大的操作。
+          文案写「可恢复」而不是「不可恢复」：进回收站确实能恢复，如实说比吓人更有效。 */}
+      {bulkConfirm && (
+        <Confirm
+          title={`删除选中的 ${selection.count} 条？`}
+          body="会移到回收站，可以恢复。"
+          ok="删除"
+          onOk={() => {
+            setBulkConfirm(false)
+            void bulkDelete()
+          }}
+          onCancel={() => setBulkConfirm(false)}
         />
       )}
 

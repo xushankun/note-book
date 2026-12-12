@@ -72,6 +72,20 @@ const cases: Case[] = [
   { name: 'getSettings', args: [], cmd: 'get_settings', params: null },
   { name: 'updateSettings', args: [settings], cmd: 'update_settings', params: { settings } },
 
+  // ---------- 批量整理 ----------
+  // 参数名是 ids/color：后端签名 delete_notes(ids) / set_color_many(ids, color)，
+  // 拼错不会被 TS 拦（invoke 的 params 是 any），只会在运行时"删不掉"。
+  { name: 'deleteNotes', args: [['n1', 'n2']], cmd: 'delete_notes', params: { ids: ['n1', 'n2'] } },
+  { name: 'setColorMany', args: [['n1'], 'blue'], cmd: 'set_color_many', params: { ids: ['n1'], color: 'blue' } },
+  { name: 'setColorMany', args: [['n1'], null], cmd: 'set_color_many', params: { ids: ['n1'], color: null } },
+
+  // ---------- 本地使用统计 ----------
+  { name: 'recordUsage', args: ['search'], cmd: 'record_usage', params: { event: 'search' } },
+  { name: 'recordUsage', args: ['searchFollowedOpen'], cmd: 'record_usage', params: { event: 'searchFollowedOpen' } },
+  { name: 'recordUsage', args: ['recordCreated'], cmd: 'record_usage', params: { event: 'recordCreated' } },
+  { name: 'usageStats', args: [], cmd: 'usage_stats', params: null },
+  { name: 'clearUsage', args: [], cmd: 'clear_usage', params: null },
+
   // ---------- 数据 ----------
   { name: 'exportAll', args: ['D:/out'], cmd: 'export_all', params: { path: 'D:/out' } },
   { name: 'exportNoteTxt', args: ['n1', 'D:/out/a.txt'], cmd: 'export_note_txt', params: { id: 'n1', path: 'D:/out/a.txt' } },

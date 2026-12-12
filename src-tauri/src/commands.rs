@@ -1012,3 +1012,71 @@ pub fn exit_app(app: AppHandle) {
     crate::EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
     app.exit(0);
 }
+
+// ---------- 本地使用统计（PRD NFR-11：仅本地、不含正文、可关闭） ----------
+
+/// 上报一次使用事件。
+///
+/// **开关在后端再判一次**，不只在 UI 上藏起来：前端的判断可以被绕过
+/// （旧版本前端、脚本注入），而「关闭后不再写入」是对用户的承诺，
+/// 必须由持有文件的那一层来保证。
+#[tauri::command]
+pub fn record_usage(state: State<'_, AppState>, event: String) -> Result<(), String> {
+    let kind = crate::core::usage::Event::parse(&event).ok_or_else(|| format!("未知事件：{event}"))?;
+    let (dir, enabled) = {
+        let guard = state.db.lock().map_err(|e| format!("数据库锁不可用：{e}"))?;
+        (guard.data_dir().to_path_buf(), guard.settings().usage_stats_enabled)
+    };
+    crate::core::usage::record(&dir, enabled, kind).map_err(|e| e.to_string())
+}
+
+/// 读统计视图（含 M-06 找回成功率、M-07 周留存）。
+///
+/// 不检查开关：关掉只是「不再写入」，存量数据仍然要给用户看。
+#[tauri::command]
+pub fn usage_stats(state: State<'_, AppState>) -> Result<crate::core::usage::UsageSummary, String> {
+    let dir = data_dir_of(&state)?;
+    crate::core::usage::summary(&dir).map_err(|e| e.to_string())
+}
+
+/// 清空统计（用户行使「删除我的数据」的权利）。
+#[tauri::command]
+pub fn clear_usage(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = data_dir_of(&state)?;
+    crate::core::usage::clear(&dir).map_err(|e| e.to_string())
+}
+
+// ---------- 批量整理 ----------
+
+/// 批量移到回收站。
+///
+/// 为什么单独一条命令而不是前端循环调 `delete_note`：
+///   1. 几十条时要几十次 IPC 往返，明显卡顿；
+///   2. 中途失败会留下一半已删、一半没删的状态，用户不知道到底删了几条。
+/// 这里一次锁、一个事务，要么全进回收站，要么一条都不动。
+#[tauri::command]
+pub async fn delete_notes(app: AppHandle, state: State<'_, AppState>, ids: Vec<String>) -> Result<i64, String> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let moved = {
+        let mut guard = state.db.lock().map_err(|e| format!("数据库锁不可用：{e}"))?;
+        guard
+            .trash_many(&ids)
+            .map_err(|e| e.to_string())?
+    };
+    // 贴纸窗要跟着关掉，否则一条已进回收站的便笺还留在桌面上。
+    for id in &ids {
+        crate::sticker_window::hide_for_trashed_note(&app, id);
+    }
+    Ok(moved)
+}
+
+/// 批量改色。同样一次事务，避免「改了一半」。
+#[tauri::command]
+pub fn set_color_many(state: State<'_, AppState>, ids: Vec<String>, color: Option<String>) -> Result<i64, String> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    with_db(&state, |db| db.set_color_many(&ids, color.as_deref()))
+}

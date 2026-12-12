@@ -16,6 +16,7 @@ import type {
   StickerRow,
   StickerToggle,
   UpdateCheck,
+  UsageSummary,
   VersionItem,
 } from '../types'
 
@@ -101,6 +102,20 @@ export const api = {
   /** 返回警告文案（如自启写入失败）；设置本身一定已保存。 */
   updateSettings: (settings: Settings) =>
     invoke<string | null>('update_settings', { settings }),
+
+  // 批量整理
+  /** 批量移到回收站，返回实际移动条数。一个事务，要么全成要么不动 */
+  deleteNotes: (ids: string[]) => invoke<number>('delete_notes', { ids }),
+  /** 批量改色；传 null 表示清空颜色 */
+  setColorMany: (ids: string[], color: ColorKey | null) =>
+    invoke<number>('set_color_many', { ids, color }),
+
+  // 本地使用统计（PRD NFR-11）
+  /** 上报一次使用事件。开关在后端再判一次，关掉后不写入 */
+  recordUsage: (event: 'search' | 'searchFollowedOpen' | 'recordCreated') =>
+    invoke<void>('record_usage', { event }),
+  usageStats: () => invoke<UsageSummary>('usage_stats'),
+  clearUsage: () => invoke<void>('clear_usage'),
 
   // 数据
   exportAll: (path: string) => invoke<number>('export_all', { path }),
