@@ -313,6 +313,8 @@ npm run check                # 类型检查 + 单元测试 + 覆盖率门槛
 npm run e2e:dev              # 端到端（自动按需构建，35~90s）
 node .shots/probe-sticker.mjs # 多窗口验收（31 条），需先有 debug exe
 node .shots/verify-v032.mjs   # 视觉与交互核对（47 条），同上
+node .shots/probe-wal.mjs     # WAL 归零专项（5 条），同上
+node .shots/probe-update.mjs  # 更新链路专项（13 条，验到待安装为止），需要旧版本号的构建
 node .shots/e2e.mjs --exe <path>  # 换成任意带调试端口的产物（release 版也行）
 cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（195 条）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
@@ -752,6 +754,12 @@ Run workflow，选 **main 分支**，`dry_run` 默认勾着 —— 跑的质量�
 - **exe 本身没有 Authenticode 签名**，所以首次运行有 SmartScreen 提示，更新时可能被
   360/火绒判成「安装包替换程序自身」而拦截。被拦时应用不退出，停在「安装没能开始」并允许重试；
   代码层面消不掉这个判定，根治只有买证书。
+- **实测到哪一步了**（2026-12-12，本机装有 360）：检查 / 资产挑选 / 下载 / 验签
+  **四步全部通过**（`.shots/probe-update.mjs`，13 条），并含一条反向断言 ——
+  篡改一个字节后必须被拒，证明校验真的在跑而不是摆设。
+  下载 2.9 MB 用时 5.1 s，**360 未拦截下载**。
+  仍然没验的是**拉起安装器那一步**：它要弹 UAC，且被拦时正是需要人眼确认
+  「应用有没有留在原地」。验收方法与要观察的现象写在 `docs/RELEASING.md`。
 - 本地验安装版时要关掉 `createUpdaterArtifacts`（没有签名私钥构建会失败），
   所以那种包只适合自测，不能当发布资产。
 
