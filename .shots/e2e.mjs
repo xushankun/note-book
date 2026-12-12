@@ -678,6 +678,11 @@ async function main() {
         "![...document.querySelectorAll('button')].some(b => b.title === '历史版本')",
       )
       log(noBtn, '编辑区已无「历史版本」入口')
+
+      /* 造完就彻底删掉。后面 11.7 断言「便笺总数 = 6 示例 + 1 浮层 + 2 导入」，
+       * 少清这一条会让那条断言凭空多 1 —— 而失败信息只说"实际 10 条"，
+       * 看不出是谁多出来的。测试自己制造的数据必须自己收干净。 */
+      await ipc(cdp, 'purge_note', { id })
     } else {
       log(false, '历史版本数据校验：建便笺失败', '跳过')
     }
@@ -697,7 +702,12 @@ async function main() {
    * 「写进磁盘的那个文件」—— 中间还隔着一次 fs::write。
    */
   const exportPath = path.join(TEST_EXPORT_DIR, 'export-one.txt')
-  const exNote = (histList || [])[0]
+  /* 自己取一条来导出，不依赖别的段落留下的变量。
+   * 上一版这里用的是历史版本段落里的 `histList`，那段被删掉之后变量就不存在了 ——
+   * 38 条断言全过，脚本却在末尾抛 ReferenceError 退出码 1。
+   * 教训：段落之间不要靠"上面定义的变量"耦合，删一段会静默带走另一段的依赖。 */
+  const exList = await ipc(cdp, 'list_notes', { query: '', includeTrash: false })
+  const exNote = (exList?.v || [])[0]
   if (exNote) {
     const er = await ipc(cdp, 'export_note_txt', { id: exNote.id, path: exportPath })
     log(er?.ok === true, '导出单条 txt 命令成功', er?.ok ? '' : String(er?.e).slice(0, 60))
