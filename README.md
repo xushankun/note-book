@@ -211,7 +211,7 @@ src-tauri/                Rust 后端
 scripts/                  图标生成、产物校验、e2e 配置生成、回归编排、zip 解包、Secret 上传
 .shots/                   端到端与专项测试脚本（截图产物不入库）
   e2e.mjs                 69 条端到端断言（CDP 驱动真实 WebView2）
-  probe-sticker.mjs       31 条多窗口验收（贴纸窗作为独立 CDP target）
+  probe-sticker.mjs       32 条多窗口验收（贴纸窗作为独立 CDP target）
   verify-v032.mjs         47 条视觉与交互核对（真实布局、主题与字号）
   backup_test.mjs         14 条备份/恢复专项
   shot-settings-full.mjs  设置页整页截图 + 布局量测（人工核对用，非断言）
@@ -252,7 +252,7 @@ WAL 模式。**v0.6.1 起 `notes.db-wal` 会在「关窗到托盘」和「退出
 ### 日常回归（改完代码就跑这个）
 
 ```bash
-npm run regress               # 完整：单元 + e2e + 多窗口 + 视觉 + Rust
+npm run regress               # 完整：单元 + e2e + 多窗口 + 视觉 + 交互 + UIA + Rust
 npm run regress -- --fast     # 只单元（约 27s，改前端时用）
 npm run regress -- --no-e2e   # 单元 + Rust（改后端时用）
 npm run regress -- --no-multi # 跳过两层探针（少等一分钟）
@@ -268,9 +268,11 @@ npm run regress -- --no-multi # 跳过两层探针（少等一分钟）
 ════════════════════════════════════════
  ✓ 单元     922 条通过      覆盖 97.05%
  ✓ e2e    69/69 通过
- ✓ 多窗口    31/31 通过
+ ✓ 多窗口    32/32 通过
  ✓ 视觉     47/47 通过
- ✓ Rust   195 条通过
+ ✓ 交互     14/14 通过
+ ✓ UIA      16/16 通过
+ ✓ Rust   200 条通过
 ════════════════════════════════════════
 ```
 
@@ -292,7 +294,7 @@ debug exe，不额外编译，合起来约 55s。少了这两层，改贴纸窗�
 | 改了 Rust，首次 | 再加一次 test profile 全量编译，约 5~7 分钟量级 |
 
 > **profile 隔离是硬约束**：`cargo test` 用 test profile，`tauri build --debug` 用 dev
-> profile，产物不共享且互相让对方的缓存失效。所以「五层都跑」必然有一层要付一次
+> profile，产物不共享且互相让对方的缓存失效。所以「七层都跑」必然有一层要付一次
 > 全量编译 —— 这不是脚本能优化掉的，是 Rust 构建模型的固有成本。脚本能做的是：
 > e2e 只在源码比 exe 新时才构建，以及把两层各编一次而不是编三次。
 >
@@ -311,12 +313,14 @@ debug exe，不额外编译，合起来约 55s。少了这两层，改贴纸窗�
 ```bash
 npm run check                # 类型检查 + 单元测试 + 覆盖率门槛
 npm run e2e:dev              # 端到端（自动按需构建，35~90s）
-node .shots/probe-sticker.mjs # 多窗口验收（31 条），需先有 debug exe
+node .shots/probe-sticker.mjs # 多窗口验收（32 条），需先有 debug exe
 node .shots/verify-v032.mjs   # 视觉与交互核对（47 条），同上
+node .shots/verify-round.mjs  # 交互细节核对（14 条：拖动排序 / Del / 空白草稿），同上
+python uia/run.py             # 原生窗口层（16 条：单实例 / 关窗进托盘 / 提醒到点），零第三方依赖
 node .shots/probe-wal.mjs     # WAL 归零专项（5 条），同上
 node .shots/probe-update.mjs  # 更新链路专项（13 条，验到待安装为止），需要旧版本号的构建
 node .shots/e2e.mjs --exe <path>  # 换成任意带调试端口的产物（release 版也行）
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（195 条）
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（200 条）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（6 项）
 ```
@@ -443,7 +447,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 - 剩下那一点是**单元测试做不到**的东西：真实布局（jsdom 里 `getBoundingClientRect` 恒为 0）、
   pointer capture、以及只有在 WebView2 里才会走到的分支。
-- 这些归 e2e（69 条）+ 两层探针（多窗口 31 条、视觉 47 条）+ Rust 命令层测试保证。
+- 这些归 e2e（69 条）+ 三层探针（多窗口 32 条、视觉 47 条、交互 14 条）+ UIA 16 条 + Rust 命令层测试保证。
 
 所以不要再写「前端覆盖率 100%」—— 那只是十三个纯逻辑文件的数字。
 要说「lib 层 100%，全 src 97.0%，端到端另算」。
@@ -469,7 +473,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### Rust 测试
 
-195 条，分两层（`cargo test --lib -- --list` 汇总）。
+200 条，分两层（`cargo test --lib -- --list` 汇总）。
 
 > **有两条的「通过」可能是空跑，别被 195 这个数字骗了。**
 > `core/update.rs` 的 `check_live_release` 与 `download_live_installer` 要真连 GitHub，
@@ -506,7 +510,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 端到端测试
 
-69 条，跑的是真实 WebView2 内核。多窗口与真实布局不在这里，分别由 `.shots/probe-sticker.mjs`（31 条）与 `.shots/verify-v032.mjs`（47 条）覆盖。覆盖：首屏渲染、待办勾选、自动保存落库、**防串稿**、搜索高亮、Ctrl+K 浮层、设置抽屉（含「关于与更新」区块与版本号）、主题切换、颜色标签、置顶、删除二次确认、撤销、回收站、**导出单条 txt（校验落到磁盘的那个文件真带 BOM、真用 CRLF、不存在的 id 会报错且不留空文件）**、**拖放导入（真实 GBK / BOM 文件解码校验）**、数据一致性。
+69 条，跑的是真实 WebView2 内核。多窗口与真实布局不在这里，分别由 `.shots/probe-sticker.mjs`（32 条）、`.shots/verify-v032.mjs`（47 条）与 `uia/run.py`（16 条原生窗口）覆盖。覆盖：首屏渲染、待办勾选、自动保存落库、**防串稿**、搜索高亮、Ctrl+K 浮层、设置抽屉（含「关于与更新」区块与版本号）、主题切换、颜色标签、置顶、删除二次确认、撤销、回收站、**导出单条 txt（校验落到磁盘的那个文件真带 BOM、真用 CRLF、不存在的 id 会报错且不留空文件）**、**拖放导入（真实 GBK / BOM 文件解码校验）**、数据一致性。
 
 > 导出这几条值得单说：Rust 单测测的是 `render_txt` 的**返回值**，e2e 测的是
 > **写进磁盘的文件** —— 中间隔着一次 `fs::write`，编码在这个环节出错单测发现不了。
@@ -591,7 +595,7 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 | 端到端（NSIS 安装后的程序） | 装后能启动并渲染（见下） | 手动 |
 
 > 这张表是**某一次**的实测快照，条数随测试增加会变。要当前数字就自己跑
-> `npm run regress`（五层汇总）或 `npm run check`（只单元）。
+> `npm run regress`（七层汇总）或 `npm run check`（只单元）。
 >
 > 表里没有 `cargo check` —— 流水线已经不跑它了，`cargo test` 编译的是它的严格超集
 > （见上一节）。本地愿意跑可以跑，但它不构成额外的一道门。
