@@ -400,6 +400,15 @@ export function UpdateSection({ store, currentVersion, flushPending }: Props) {
             v{pending.version} 已就绪
             <span className="upd-size">{mb(pending.size)}</span>
           </div>
+          {/* 前置告知：**在点之前**就说清会有安全软件弹窗。
+              原来只有 blocked 分支（事后）才提这件事，于是用户的真实体验是
+              「点了更新 → 应用没了 → 360 才问我允不允许」，两边对不上。
+              实测本机 360 安全卫士每次都会弹「程序正在修改系统文件」，
+              必须在点之前让人知道该盯什么。 */}
+          <div className="upd-sub upd-warnline">
+            更新要替换程序文件，安全软件（360、火绒等）通常会弹窗要求授权，请留意并选择「允许」。
+            若被拦下也不要紧：应用会留在原地，可以直接重试。
+          </div>
           {pending.notes && <NotesBody text={pending.notes} />}
           <div className="upd-actions">
             <button className="btn primary" onClick={() => void doInstall()}>
@@ -422,7 +431,11 @@ export function UpdateSection({ store, currentVersion, flushPending }: Props) {
       {phase === 'installing' && (
         <div className="upd-panel upd-ok">
           <div className="upd-title">正在安装…</div>
-          <div className="upd-sub">应用会自动关闭并重启，便笺数据不受影响。</div>
+          <div className="upd-sub">
+            应用即将关闭，装完会自动回来，便笺数据不受影响。
+            <br />
+            此刻若安全软件弹出授权窗口，请立刻选择「允许」—— 晚于它自动拒绝，这次更新就会中断。
+          </div>
         </div>
       )}
 
@@ -432,7 +445,10 @@ export function UpdateSection({ store, currentVersion, flushPending }: Props) {
           <div className="upd-title">安装被拦下了</div>
           <div className="upd-sub">
             安装程序刚启动就退出，多半是安全软件把「未签名的安装包替换程序文件」
-            当成可疑行为。在它的弹窗里选「允许」，或把本程序加进信任区，再重试。
+            当成可疑行为并拦下了。两件事按顺序试：
+            <b>① 放行弹窗</b>（别等它自动拒绝）；<b>② 仍不行就把安装目录加进信任区</b>
+            —— 位置见下方「数据文件位于…」。安装包没有 Authenticode 签名，
+            这条判定在代码层面消不掉，只能靠放行。
           </div>
           <div className="upd-actions">
             <button className="btn" onClick={() => void doInstall()}>
