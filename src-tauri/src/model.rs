@@ -103,7 +103,20 @@ pub struct VersionItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
+    /// 每个字段都必须能单独缺省。
+    ///
+    /// 原来只有 font_family / global_shortcut / first_run_tip_shown /
+    /// usage_stats_enabled 带 default，theme / font_size / sidebar_width /
+    /// close_to_tray_hint_shown 没有。而 `settings()` 的兜底是「整份 JSON
+    /// 解析失败就回落默认值」—— 只要以后新增一个必填字段，或者某个老版本
+    /// 恰好没写这一项，用户的主题、字号、侧栏宽会**一起**被悄悄重置。
+    ///
+    /// 这条是 2026-12-12 写迁移夹具时测出来的：手工造了一份缺
+    /// `closeToTrayHintShown` 的老配置，读回来 theme 变成 system。
+    /// 缺一个字段就丢全部偏好，代价和「字段不兼容」完全不成比例。
+    #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_font_size")]
     pub font_size: String,
     /// 界面与正文字体标识（system / yahei / source / kaiti / dengxian）。
     ///
@@ -112,7 +125,9 @@ pub struct Settings {
     /// 存标识而不是完整 CSS 栈：字体栈是前端的事，改栈不该动已有数据。
     #[serde(default = "default_font_family")]
     pub font_family: String,
+    #[serde(default = "default_sidebar_width")]
     pub sidebar_width: i64,
+    #[serde(default)]
     pub close_to_tray_hint_shown: bool,
     /// 唤出窗口的全局快捷键，形如 `Ctrl+Alt+N`；空串表示关闭。
     ///
@@ -145,6 +160,18 @@ fn default_true() -> bool {
     true
 }
 
+fn default_theme() -> String {
+    "system".to_string()
+}
+
+fn default_font_size() -> String {
+    "md".to_string()
+}
+
+fn default_sidebar_width() -> i64 {
+    258
+}
+
 fn default_global_shortcut() -> String {
     "Ctrl+Alt+N".to_string()
 }
@@ -155,11 +182,13 @@ fn default_font_family() -> String {
 
 impl Default for Settings {
     fn default() -> Self {
+        // 刻意复用上面几个 default 函数：这些值在「字段缺省的 JSON」和
+        // 「全新安装」两条路径上必须是同一个，写两遍迟早会不一致。
         Self {
-            theme: "system".into(),
-            font_size: "md".into(),
+            theme: default_theme(),
+            font_size: default_font_size(),
             font_family: default_font_family(),
-            sidebar_width: 258,
+            sidebar_width: default_sidebar_width(),
             close_to_tray_hint_shown: false,
             global_shortcut: default_global_shortcut(),
             first_run_tip_shown: false,
