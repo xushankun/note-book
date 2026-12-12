@@ -209,9 +209,9 @@ src-tauri/                Rust 后端
 
 scripts/                  图标生成、产物校验、e2e 配置生成、回归编排、zip 解包、Secret 上传
 .shots/                   端到端与专项测试脚本（截图产物不入库）
-  e2e.mjs                 73 条端到端断言（CDP 驱动真实 WebView2）
+  e2e.mjs                 69 条端到端断言（CDP 驱动真实 WebView2）
   probe-sticker.mjs       31 条多窗口验收（贴纸窗作为独立 CDP target）
-  verify-v032.mjs         52 条视觉与交互核对（真实布局、字体像素测量）
+  verify-v032.mjs         47 条视觉与交互核对（真实布局、主题与字号）
   backup_test.mjs         14 条备份/恢复专项
   shot-settings-full.mjs  设置页整页截图 + 布局量测（人工核对用，非断言）
   verify-update-link.mjs  发版后实测 check_update 能否取到新版本
@@ -262,9 +262,9 @@ npm run regress -- --no-multi # 跳过两层探针（少等一分钟）
  回归结果  通过   5/5 层
 ════════════════════════════════════════
  ✓ 单元     881 条通过      覆盖 97.03%
- ✓ e2e    73/73 通过
+ ✓ e2e    69/69 通过
  ✓ 多窗口    31/31 通过
- ✓ 视觉     52/52 通过
+ ✓ 视觉     47/47 通过
  ✓ Rust   195 条通过
 ════════════════════════════════════════
 ```
@@ -307,7 +307,7 @@ debug exe，不额外编译，合起来约 55s。少了这两层，改贴纸窗�
 npm run check                # 类型检查 + 单元测试 + 覆盖率门槛
 npm run e2e:dev              # 端到端（自动按需构建，35~90s）
 node .shots/probe-sticker.mjs # 多窗口验收（31 条），需先有 debug exe
-node .shots/verify-v032.mjs   # 视觉与交互核对（52 条），同上
+node .shots/verify-v032.mjs   # 视觉与交互核对（47 条），同上
 node .shots/e2e.mjs --exe <path>  # 换成任意带调试端口的产物（release 版也行）
 cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（195 条）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
@@ -435,7 +435,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 - 剩下那一点是**单元测试做不到**的东西：真实布局（jsdom 里 `getBoundingClientRect` 恒为 0）、
   pointer capture、以及只有在 WebView2 里才会走到的分支。
-- 这些归 e2e（73 条）+ 两层探针（多窗口 31 条、视觉 52 条）+ Rust 命令层测试保证。
+- 这些归 e2e（69 条）+ 两层探针（多窗口 31 条、视觉 47 条）+ Rust 命令层测试保证。
 
 所以不要再写「前端覆盖率 100%」—— 那只是十三个纯逻辑文件的数字。
 要说「lib 层 100%，全 src 97.0%，端到端另算」。
@@ -498,7 +498,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 端到端测试
 
-73 条，跑的是真实 WebView2 内核。多窗口与真实布局不在这里，分别由 `.shots/probe-sticker.mjs`（31 条）与 `.shots/verify-v032.mjs`（52 条）覆盖。覆盖：首屏渲染、待办勾选、自动保存落库、**防串稿**、搜索高亮、Ctrl+K 浮层、设置抽屉（含「关于与更新」区块与版本号）、主题切换、颜色标签、置顶、删除二次确认、撤销、回收站、历史回滚、**导出单条 txt（校验落到磁盘的那个文件真带 BOM、真用 CRLF、不存在的 id 会报错且不留空文件）**、**拖放导入（真实 GBK / BOM 文件解码校验）**、数据一致性。
+69 条，跑的是真实 WebView2 内核。多窗口与真实布局不在这里，分别由 `.shots/probe-sticker.mjs`（31 条）与 `.shots/verify-v032.mjs`（47 条）覆盖。覆盖：首屏渲染、待办勾选、自动保存落库、**防串稿**、搜索高亮、Ctrl+K 浮层、设置抽屉（含「关于与更新」区块与版本号）、主题切换、颜色标签、置顶、删除二次确认、撤销、回收站、**导出单条 txt（校验落到磁盘的那个文件真带 BOM、真用 CRLF、不存在的 id 会报错且不留空文件）**、**拖放导入（真实 GBK / BOM 文件解码校验）**、数据一致性。
 
 > 导出这几条值得单说：Rust 单测测的是 `render_txt` 的**返回值**，e2e 测的是
 > **写进磁盘的文件** —— 中间隔着一次 `fs::write`，编码在这个环节出错单测发现不了。
