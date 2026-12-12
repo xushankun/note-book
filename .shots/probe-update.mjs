@@ -144,6 +144,7 @@ if (!c.available) {
   process.exit(2)
 }
 
+check(c.available === true, '发现新版本', `${c.current} -> ${c.latest}`)
 check(c.latest === EXPECT_LATEST, '最新版本号正确', `${c.latest}（期望 ${EXPECT_LATEST}）`)
 check(
   new RegExp(`note-book_${EXPECT_LATEST.replace(/\./g, '\\.')}_x64-setup\\.exe$`).test(c.url || ''),
@@ -154,14 +155,23 @@ check(c.size > 2_000_000, '拿到了体积（>2 MB）', `${((c.size || 0) / 1024
 check(!!c.sha256, '拿到了 sha256（用于校验下载完整性）', (c.sha256 || '').slice(0, 16) + '…')
 check((c.notes || '').length > 100, '拿到了发布说明正文', `${(c.notes || '').length} 字符`)
 
-check((c.notes || '').length > 100, '拿到了发布说明正文', `${(c.notes || '').length} 字符`)
-
 // ---- 2. 下载（真实从 GitHub 拉 2.8 MB）----
 console.log('\n开始下载（真实网络，约 3 MB）…')
 const t0 = Date.now()
-await evalJs(`(async () => await window.__TAURI__.core.invoke('download_update', ${JSON.stringify({
-  version: c.latest, url: c.url, size: c.size, sha256: c.sha256, notes: c.notes || '',
-})}))()`)
+try {
+  await evalJs(`(async () => await window.__TAURI__.core.invoke('download_update', ${JSON.stringify({
+    version: c.latest, url: c.url, size: c.size, sha256: c.sha256, notes: c.notes || '',
+  })}))()`)
+} catch (e) {
+  // 下载失败以前是未捕获异常：脚本直接退出，除了「EXIT=1」什么都没留下
+  // （2026-12-12 发 0.6.2 后第一次跑就撞上了，重跑又好了，无从判断是网络
+  // 抖动还是 360 拦了）。这里必须把错误原文打出来。
+  console.log(`[FAIL] 下载或验签失败：${String(e).slice(0, 300)}`)
+  kill(child)
+  await sleep(600)
+  fs.rmSync(DATA, { recursive: true, force: true })
+  process.exit(1)
+}
 const ms = Date.now() - t0
 const pending = await evalJs(`(async () => await window.__TAURI__.core.invoke('pending_update'))()`)
 console.log('pending_update ->', JSON.stringify(pending, null, 0))
