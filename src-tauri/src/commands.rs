@@ -970,7 +970,20 @@ pub fn quit_for_update(app: AppHandle) {
 /// 要先等前端落盘。这里只负责「退」，前置的 flush 由前端在调用前完成
 /// （见 `tray::EVENT_QUIT_REQUESTED`）。
 #[tauri::command]
-pub fn exit_app(app: AppHandle) {
+pub fn exit_app(app: AppHandle, state: State<'_, AppState>) {
+    /* 退出前把 WAL 归零。
+     *
+     * 与 `hide_main_window` 同一个理由：这是"确定没有写入"的时刻
+     * （前端在这一步之前已经 flush 过，见 tray::EVENT_QUIT_REQUESTED），
+     * 而进程一退出，`notes.db-wal` 就会成为遗留文件 —— 下次用户想
+     * 手动备份时，会对着一个 4 MB 的 -wal 与 108 KB 的主库不知所措。
+     *
+     * 失败忽略：已经要退出了，checkpoint 失败不该拦住退出。
+     */
+    if let Ok(mut db) = state.db.lock() {
+        let _ = db.checkpoint();
+    }
+
     // 理由同 quit_for_update：退出不是「撕掉贴纸」，记录必须留着，
     // 否则用户下次开机会发现自己贴的便笺全没了。
     crate::EXITING.store(true, std::sync::atomic::Ordering::SeqCst);

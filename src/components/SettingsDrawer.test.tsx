@@ -25,7 +25,6 @@ const api = vi.hoisted(() => ({
   backupStatus: vi.fn(),
   appInfo: vi.fn(),
   revealDataDir: vi.fn(),
-  checkpointWal: vi.fn(),
   // 自导入字体
   listFonts: vi.fn(),
   importFont: vi.fn(),
@@ -157,7 +156,6 @@ beforeEach(() => {
   })
   api.appInfo.mockReset().mockResolvedValue(info())
   api.revealDataDir.mockReset().mockResolvedValue(undefined)
-  api.checkpointWal.mockReset().mockResolvedValue(undefined)
   // 默认「磁盘上没有已下载的更新」——绝大多数用例都不关心更新功能，
   // 不设这个默认值会让 UpdateSection 的挂载请求变成 undefined.then 报错
   api.pendingUpdate.mockReset().mockResolvedValue(null)

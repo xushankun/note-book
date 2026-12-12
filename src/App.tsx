@@ -22,6 +22,7 @@ import { useNoteColor } from './hooks/useNoteColor'
 import { useReminders } from './hooks/useReminders'
 import { useSelection } from './hooks/useSelection'
 import { useCtxMenu } from './hooks/useCtxMenu'
+import { resolveHotkey } from './lib/hotkeys'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar, type SidebarControl } from './components/Sidebar'
 import { FirstRunTip } from './components/FirstRunTip'
@@ -411,164 +412,75 @@ export default function App() {
   // 逻辑全在 useImportDrop 里（有单测）：遮罩的亮/灭、扩展名分拣、导入后的提示。
   const dragOver = useImportDrop(store)
 
-  /* ---------- 键盘 ---------- */
+  /* ---------- 键盘 ----------
+   *
+   * 决策在 `lib/hotkeys.ts`（纯函数，可穷举测试），这里只把意图变成动作。
+   * 那段逻辑原来有 175 行、8 类分支，每条 if 背后都是一次真实事故，
+   * 但此前只能靠"渲染整个 App、摆好状态、派发事件"来验证。
+   */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey
+      const ae = document.activeElement as HTMLElement | null
+      const intent = resolveHotkey(e, {
+        selectionActive: selection.active,
+        selectionCount: selection.count,
+        modalOpen: !!(capture || confirmDel || ctx || settingsOpen || trashOpen),
+        todosOpen,
+        hasCurrent: !!currentId,
+        tag: ae?.tagName ?? null,
+        isContentEditable: !!ae?.isContentEditable,
+        inSearch: !!ae?.closest('.search-wrap'),
+        inList: !!ae?.closest('.list'),
+        ids: state.notes.map((n) => n.id),
+        // 导航基准是"焦点所在行"，不是当前打开的便笺 —— 见 lib/hotkeys.ts 的说明
+        focusedId: ae?.dataset.id ?? null,
+        currentId,
+        canUndo: !!state.undo,
+      })
+      if (intent.kind === 'none') return
+      e.preventDefault()
 
-      /* 选择模式是一个「模态」：Esc 退出、Del 走批量确认。
-       *
-       * 必须放在所有快捷键之前 —— 尤其是 Del。选择模式下按 Del 的意图是
-       * 「删掉我勾的这几条」，而下面那段 Del 处理的是「删掉当前打开的那一条」。
-       * 不先拦下来，用户在整理时按一下 Del 会悄无声息地删掉一条他根本没勾的便笺。
-       */
-      if (selection.active) {
-        if (e.key === 'Escape') {
-          e.preventDefault()
+      switch (intent.kind) {
+        case 'exitSelection':
           selection.exit()
-          return
+          break
+        case 'bulkDelete':
+          setBulkConfirm(true)
+          break
+        case 'capture':
+          setCapture(true)
+          break
+        case 'focusSearch': {
+          const inp = document.querySelector<HTMLInputElement>('.search-wrap input')
+          inp?.focus()
+          inp?.select()
+          break
         }
-        if (e.key === 'Delete') {
-          e.preventDefault()
-          if (selection.count > 0) setBulkConfirm(true)
-          return
-        }
-        // 选择模式下不接管方向键：用户可能还在滚动列表看要勾哪些
-      }
-
-      if (mod && e.key.toLowerCase() === 'k') {
-        e.preventDefault()
-        setCapture(true)
-        return
-      }
-      if (mod && e.key.toLowerCase() === 'f') {
-        e.preventDefault()
-        const inp = document.querySelector<HTMLInputElement>('.search-wrap input')
-        inp?.focus()
-        inp?.select()
-        return
-      }
-      if (mod && e.key.toLowerCase() === 'n') {
-        e.preventDefault()
-        void createNew()
-        return
-      }
-      if (mod && e.key.toLowerCase() === 's') {
-        // 用户肌肉记忆会按 Ctrl S，接了它别让保存对话框弹出来
-        e.preventDefault()
-        void autosave.flush()
-        return
-      }
-      if (mod && e.key.toLowerCase() === 'z' && state.undo && document.activeElement?.tagName !== 'TEXTAREA') {
-        e.preventDefault()
-        void undoDelete()
-        return
-      }
-
-      /* ---------- 列表键盘导航（PRD FR-04 规则 7）----------
-       *
-       * 目标只有一个：不碰鼠标能走完「搜索 → 选中 → 改 → 落盘」。
-       * 以前列表只能用鼠标点，用久了会有明显的「离开键盘」的断裂感。
-       *
-       * 三条边界，每条都对应一个真实的误触：
-       *   1. 正文里按 ↑↓ 是移动光标 —— 绝不能接管，否则打字时跳条。
-       *   2. 搜索框里按 ↓ 应当进入列表 —— 这正是键盘流的入口，
-       *      所以 INPUT 只在搜索框里放行。
-       *   3. 模态弹层开着时（确认框/右键菜单/设置/回收站/历史版本/浮层）
-       *      方向键属于那一层。
-       *
-       * 待办抽屉刻意**不**列进去：它停在右侧（宽 min(400px, 92vw)），
-       * 正文和列表左半边仍然看得见、点得到，性质是侧栏而不是模态层。
-       * 之前照着其他抽屉的写法把它一起挡了，结果一旦打开待办抽屉，
-       * 搜索框按 ↓、回车进正文、方向键换条全部失效 —— 而这个抽屉
-       * 恰恰是「一边看待办一边改正文」时开着的，等于在最需要的场景里失灵。
-       */
-      if (
-        !mod &&
-        !e.altKey &&
-        !e.shiftKey &&
-        (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter')
-      ) {
-        const ae = document.activeElement as HTMLElement | null
-        const tag = ae?.tagName
-        const inSearch = !!ae?.closest('.search-wrap')
-
-        if (ae?.isContentEditable) return
-        if (tag === 'TEXTAREA') return
-        if (tag === 'INPUT' && !inSearch) return
-        // 注意这里没有 todosOpen：待办抽屉是侧栏不是模态层，见上面的说明
-        if (capture || confirmDel || ctx || settingsOpen || trashOpen) return
-
-        /* 顺序以 state.notes 为准，不再从 DOM 里刮出来。
-         *
-         * 列表窗口化之后 DOM 里只有视口附近的行，按 DOM 顺序找「下一行」
-         * 会在窗口边界处停住 —— 下面明明还有几百条，方向键却说「到底了」。
-         * 数据顺序就是用户看到的顺序，而且与渲染与否无关。 */
-        const list = state.notes
-
-        if (e.key === 'Enter') {
-          if (!inSearch && !ae?.closest('.list')) return
-          e.preventDefault()
-          // 搜索框里回车 = 选中第一条并开始编辑，这是最常见的动作
-          if (inSearch && list.length) {
-            const id = list[0]!.id
-            if (id !== currentId) void select(id)
-          }
+        case 'new':
+          void createNew()
+          break
+        case 'flush':
+          void autosave.flush()
+          break
+        case 'undo':
+          void undoDelete()
+          break
+        case 'select':
+          if (intent.id !== currentId) void select(intent.id)
+          /* 焦点交给列表自己处理：目标行可能还在窗口之外、根本没有 DOM。
+           * 它会先把那一行滚进来，等渲染出来之后再聚焦 —— 比在外面轮询
+           * 「等元素出现」可靠得多。 */
+          if (intent.reveal) listCtl.current?.reveal(intent.id, true)
+          break
+        case 'edit':
+          if (intent.id && intent.id !== currentId) void select(intent.id)
           document.querySelector<HTMLTextAreaElement>('.ed-body')?.focus()
-          return
+          break
+        case 'deleteCurrent': {
+          const t = state.notes.find((n) => n.id === currentId)
+          setConfirmDel({ id: currentId!, title: t?.title || '未命名' })
+          break
         }
-
-        if (!list.length) return
-        e.preventDefault()
-
-        const cur = list.findIndex((n) => n.id === ae?.dataset.id)
-        const step = e.key === 'ArrowDown' ? 1 : -1
-        const nextIndex =
-          cur === -1
-            ? (step === 1 ? 0 : list.length - 1)
-            : Math.min(list.length - 1, Math.max(0, cur + step))
-        const nextId = list[nextIndex]!.id
-        if (nextId !== currentId) void select(nextId)
-        /* 焦点交给列表自己去处理：目标行可能还在窗口之外、根本没有 DOM。
-         * 它会先把那一行滚进来，等渲染出来之后再聚焦 —— 比在外面轮询
-         * 「等元素出现」可靠得多。 */
-        listCtl.current?.reveal(nextId, true)
-        return
-      }
-
-      /* ---------- Del 删除当前选中 ----------
-       *
-       * 这条最容易出错的地方不是删除本身，而是"什么情况下不该删"：
-       *   1. 光标在正文/搜索框里 —— 用户按 Delete 是要删一个字，
-       *      绝不能把整条便笺删了。这是数据丢失级事故。
-       *   2. 有弹层开着（确认框、右键菜单、抽屉、快速记录浮层）——
-       *      此时按 Delete 的意图属于那一层，不该穿透到底下的列表。
-       *   3. 没有选中任何便笺 —— 无事可做。
-       *
-       * 只在真正命中时 preventDefault：否则会连带吃掉浏览器的默认行为。
-       */
-      if (e.key === 'Delete') {
-        // 带修饰键的 Delete 不接管（Alt+Del 之类另有含义）
-        if (mod || e.altKey || e.shiftKey) return
-        const ae = document.activeElement as HTMLElement | null
-        const tag = ae?.tagName
-        // 输入类元素里一律不接管
-        if (tag === 'TEXTAREA' || tag === 'INPUT' || ae?.isContentEditable) return
-        // 弹层开着时不接管。
-        //
-        // todosOpen 在这里**要挡**，和上面方向键的处理刻意不同：
-        // Delete 是删除整条便笺，代价不可逆（虽然有撤销条兜底）。
-        // 待办抽屉开着时按 Delete 的意图最多是删一个待办项，绝不会是想删整条
-        // 便笺；退一步说，就算用户真想删，按了没反应也只是多按一次，
-        // 而误删一条正在写的便笺是实打实的损失。两个方向的代价不对称，
-        // 所以宁可少接管。
-        if (capture || confirmDel || ctx || settingsOpen || trashOpen || todosOpen) return
-        if (!currentId) return
-
-        e.preventDefault()
-        const t = state.notes.find((n) => n.id === currentId)
-        setConfirmDel({ id: currentId, title: t?.title || '未命名' })
-        return
       }
     }
     window.addEventListener('keydown', onKey)
@@ -582,8 +494,8 @@ export default function App() {
     currentId,
     ctx,
     select,
-    settingsOpen,
     selection,
+    settingsOpen,
     state.notes,
     state.undo,
     todosOpen,

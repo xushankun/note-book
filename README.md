@@ -187,6 +187,7 @@ src/                      前端
   lib/appearance.ts       主题换算（system 偏好 → light/dark），主窗与贴纸窗共用
   lib/stickerLabel.ts     贴纸窗 label 编解码（与 Rust window_policy 一一对应）
   lib/listWindow.ts       变高列表的几何纯函数（前缀和 / 滚动窗口 / 拖放落点），侧栏窗口化与拖动排序共用
+  lib/hotkeys.ts          键盘快捷键的决策（按键 + 上下文 → 意图），与执行分离，可穷举测试
   lib/perf.ts             启动与切换的耗时打点（只打印，不做断言）
   index.css               设计令牌 + 全部样式，深浅主题只换 CSS 变量
   main.tsx / sticker.tsx  两个入口：主窗、贴纸窗（各自只做挂载）
@@ -223,9 +224,13 @@ scripts/                  图标生成、产物校验、e2e 配置生成、回�
 
 `%LOCALAPPDATA%\NotesBook\notes.db`
 
-WAL 模式。**不要直接复制 `notes.db`** —— 最近写入可能还在 `notes.db-wal` 里，单拷主文件会丢最后几条。
+WAL 模式。**v0.6.1 起 `notes.db-wal` 会在「关窗到托盘」和「退出」时自动归零**（`wal_checkpoint(TRUNCATE)`），
+所以正常用完关窗后，`notes.db-wal` 是空的、主库即完整数据 —— 此时直接复制是安全的。
 
-正确做法：用设置页的「整库备份」（`VACUUM INTO` 一致快照，不依赖 WAL 合并）。
+但**应用还开着的时候不要复制**：那时的写入还在 WAL 里（实测常见 4 MB / 1000 帧），
+单拷主文件会漏掉最近上千笔改动。
+
+任何时候都正确的做法：用设置页的「整库备份」（`VACUUM INTO` 一致快照，不依赖 WAL 是否已合并）。
 
 ## 关键设计决定
 
@@ -261,7 +266,7 @@ npm run regress -- --no-multi # 跳过两层探针（少等一分钟）
 ════════════════════════════════════════
  回归结果  通过   5/5 层
 ════════════════════════════════════════
- ✓ 单元     881 条通过      覆盖 97.03%
+ ✓ 单元     922 条通过      覆盖 97.05%
  ✓ e2e    69/69 通过
  ✓ 多窗口    31/31 通过
  ✓ 视觉     47/47 通过
@@ -362,7 +367,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 前端测试
 
-881 条（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写；下面各文件的条数会随改动漂移）：
+922 条（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写；下面各文件的条数会随改动漂移）：
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
@@ -371,6 +376,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `src/App.test.tsx` | 88 | 快捷键分发、**Ctrl+Z 在正文框里不抢编辑器撤销**、**Ctrl+N 传 allowEmpty=true**、删除→撤销、搜索后编辑区跟随、托盘事件、关窗前落盘、右键改色、抽屉回滚后刷新、**切走时丢弃空白草稿（恒定行为，无开关）** |
 | `src/components/SettingsDrawer.test.tsx` | 60 | 恢复必二次确认且提示自动备份、快捷键保存失败回填、备份校验失败额外警告、**「关于与更新」只有一个标题且版本号不重复**、字体导入与删除、下拉分组 |
 | `src/lib/api.test.ts` | 69 | 59 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
+| `src/lib/hotkeys.test.ts` | 42 | 快捷键决策的穷举：**批量整理优先于 Del**（整理时按 Del 是删勾选的、不是删当前条）、正文/搜索框里按 Del 绝不删整条、待办抽屉开时 Del 挡住但方向键放行、导航以**焦点行**为基准（搜索框里 ↓ 从第一条开始）、窗口化下不按 DOM 停在边界、contenteditable 里一律不接管 |
 | `src/lib/recall.test.ts` | 10 | M-06 判定器的三条规则：**30 秒窗口（含闭区间边界）**、**必须属于当次结果集**、**一次搜索只算一次**；外加"打开非结果项不使标记失效" |
 | `src/lib/usageText.test.ts` | 9 | 统计文案的六个分支：没搜过不给「0%」、搜了但没打开过要明说、找回收敛取整、周留存三态（true/false/**null 不当作 false**）、最近 7 天没用过要明说 |
 | `src/hooks/useSelection.test.ts` | 14 | 批量整理状态机：进入可带初始选中、范围选择（正反向、锚点失效退化）、全选、**prune 剔除失效 id 且无变化时返回同一引用** |
@@ -408,18 +414,18 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 覆盖率怎么说才诚实
 
-`npm run test:coverage` 统计 `src` 下 **39 个运行时源码文件**（App + 12 个组件 + 12 个 hook
-+ 14 个 lib 文件），下面是 2026-12-12 的实测（v8 provider）。不在分母里的有四个：
+`npm run test:coverage` 统计 `src` 下 **40 个运行时源码文件**（App + 12 个组件 + 12 个 hook
++ 15 个 lib 文件），下面是 2026-12-12 的实测（v8 provider）。不在分母里的有四个：
 `types.ts`（纯类型声明）、`main.tsx`（三行挂载）、`sticker.tsx`（贴纸入口，逻辑全在
 `useStickerWindow` 里，有测试）、`perf.ts`（只有打点与 `console`）。前两个写在
 `vitest.config.ts` 的 `exclude` 里，后两个本来就不在 `include` 的匹配范围内：
 
 | 指标 | 数字 |
 |---|---|
-| 语句 / 行 | 97.03% |
-| 分支 | 91.67% |
-| 函数 | 91.89% |
-| `src/lib/*`（13 个文件） | **语句 / 行 / 函数 100%，分支 98.98%**（硬门槛） |
+| 语句 / 行 | 97.05% |
+| 分支 | 92.29% |
+| 函数 | 91.91% |
+| `src/lib/*`（14 个文件） | **语句 / 行 / 函数 100%，分支 99.20%**（硬门槛） |
 | `lib` 分支最低的 | `text.ts` 97.32%（门槛 95%，踩线达标；其余 13 个文件均 ≥ 98%） |
 | 行 100% 的组件 | `CaptureOverlay` / `TitleBar` / `TodoDrawer` / `StickerBody` / `Overlays` / `TrashDrawer` / `FirstRunTip` |
 | `Sidebar` | 98.40%，分支 87.06%，函数 96.42%（窗口化之后不再是 100%：测量/聚焦那几条只在真实布局里走到的分支） |
@@ -431,7 +437,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `useStickerWindow` | 98.21%，分支 77.08%，函数 50% |
 | `App.tsx` | 93.81%，分支 84.25%，函数 **62.5%**（最弱一环；拖放、托盘、删除与改色都已搬出，剩内联箭头） |
 
-**门槛只卡 `src/lib/` 十三个文件**（语句 / 行 / 函数 100%，分支 95%），从 `vitest.config.ts` 的 glob 阈值生效。其余只统计、不设门槛，理由：
+**门槛只卡 `src/lib/` 十四个文件**（语句 / 行 / 函数 100%，分支 95%），从 `vitest.config.ts` 的 glob 阈值生效。其余只统计、不设门槛，理由：
 
 - 剩下那一点是**单元测试做不到**的东西：真实布局（jsdom 里 `getBoundingClientRect` 恒为 0）、
   pointer capture、以及只有在 WebView2 里才会走到的分支。
@@ -568,7 +574,7 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 
 | 层面 | 结果 | 是否在 CI |
 |---|---|---|
-| 前端单元测试 | 881 / 881 | ✅ |
+| 前端单元测试 | 922 / 922 | ✅ |
 | lib 层覆盖率 | 语句/行/函数 100%，分支 98.6%（门槛 ≥95%） | ✅ 硬门槛 |
 | 全 src 覆盖率 | 97.2% | ✅ 仅统计 |
 | Rust 测试 | 195 / 195（含 2 条联网空跑） | ✅ |

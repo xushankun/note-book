@@ -62,6 +62,10 @@ export default defineConfig({
          * 纯函数，拖动命中与虚拟滚动共用一份，算错会让落点越拖越偏，
          * 所以按 lib 层口径卡满。 */
         'src/lib/listWindow.ts',
+        /* 快捷键决策。8 类分支、彼此有优先级，错一处的代价是数据丢失
+         * （正文里按 Delete 删掉整条、批量整理时删掉没勾的那条）。
+         * 纯函数才能穷举「按键 × 上下文」，所以按 lib 层口径卡满。 */
+        'src/lib/hotkeys.ts',
         /* M-06「找回成功」的判定器（30 秒窗口 / 结果集归属 / 一次只算一次）。
          * 三条规则写错任何一条，指标会失真但**不会报错** —— 只能靠单测钉。
          * 特别注意：不列进来就等于它在「lib 层 100%」的分母之外，
@@ -99,6 +103,7 @@ export default defineConfig({
         'src/lib/stickerLabel.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
         'src/lib/appearance.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
         'src/lib/listWindow.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
+        'src/lib/hotkeys.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
         /* 这两条是 v0.5.0 新增的统计逻辑，同样按 lib 层口径卡满 ——
          * 它们算的是「产品有没有用」的指标，错了不会崩，只会给出一份假结论。 */
         'src/lib/recall.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },

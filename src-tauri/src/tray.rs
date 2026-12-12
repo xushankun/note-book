@@ -74,6 +74,8 @@ pub fn hide_main_window(app: &AppHandle) {
     let _ = w.hide();
     let _ = app.emit(EVENT_MAIN_HIDDEN, ());
 
+    checkpoint_quietly(app);
+
     let handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(2));
@@ -82,6 +84,28 @@ pub fn hide_main_window(app: &AppHandle) {
             crate::commands::set_active_note_inner(&handle, &state, None);
         }
     });
+}
+
+/// 做一次 WAL checkpoint（TRUNCATE），把 `notes.db-wal` 归零。
+///
+/// **为什么挑「主窗藏起来」这个时刻**：
+///
+/// 1. 这是唯一**确定没有写入**的时点 —— 用户关了窗，前端 autosave 已 flush，
+///    贴纸窗是只读态。`wal_checkpoint(TRUNCATE)` 需要排他锁，此时不会去等
+///    任何写事务，代价接近零。反过来一边编辑一边做，等于让每次按键都排队。
+/// 2. 不做的话 WAL 会停在 `wal_autocheckpoint` 的阈值上（1000 页 ≈ 4 MB）：
+///    实测 `notes.db` 108 KB 时 `notes.db-wal` 有 4 MB、1009 帧。这**不丢数据**
+///    （SQLite 读 WAL 是正确行为），但**用户手动复制 `notes.db` 会漏掉最后
+///    上千笔改动**。README 里「不要直接复制 notes.db」警告的就是这件事 ——
+///    与其只警告，不如让它在最常见的节奏（用完关窗）里自动归零。
+/// 3. **失败一律忽略**。checkpoint 是优化、不是功能：拿不到锁、文件只读、
+///    磁盘满，都不该让「关窗」这个动作失败。
+fn checkpoint_quietly(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut db) = state.db.lock() {
+            let _ = db.checkpoint();
+        }
+    }
 }
 
 /// 全局快捷键专用：窗口可见且在前台时隐藏，否则显示并提到前面。

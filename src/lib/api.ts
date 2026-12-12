@@ -134,8 +134,10 @@ export const api = {
 
   restoreBackup: (path: string) => invoke<RestoreResult>('restore_backup', { path }),
 
-  checkpointWal: () => invoke<void>('checkpoint_wal'),
 
+  /* `checkpoint_wal` 没有前端封装：v0.6.1 起 WAL 归零改成自动的 ——
+   * 关窗到托盘与退出前各做一次 TRUNCATE（见 tray::hide_main_window 的注释）。
+   * 命令本身保留，纯为排障时手工调用。 */
   revealDataDir: () => invoke<void>('reveal_data_dir'),
 
   appInfo: () => invoke<AppInfo>('app_info'),

@@ -89,7 +89,6 @@ const cases: Case[] = [
   { name: 'backupDatabase', args: ['D:/out/x.nbbackup'], cmd: 'backup_database', params: { path: 'D:/out/x.nbbackup' } },
   { name: 'backupStatus', args: [], cmd: 'backup_status', params: null },
   { name: 'restoreBackup', args: ['D:/out/x.nbbackup'], cmd: 'restore_backup', params: { path: 'D:/out/x.nbbackup' } },
-  { name: 'checkpointWal', args: [], cmd: 'checkpoint_wal', params: null },
   { name: 'revealDataDir', args: [], cmd: 'reveal_data_dir', params: null },
   { name: 'appInfo', args: [], cmd: 'app_info', params: null },
   { name: 'frontendReady', args: [], cmd: 'frontend_ready', params: null },
