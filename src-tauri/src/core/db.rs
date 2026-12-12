@@ -2320,6 +2320,107 @@ mod tests {
         let _ = fs::remove_file(&p);
     }
 
+    /// v1 老库的「全量数据」升级：不止便笺，回收站、提醒、历史版本、设置都要活下来。
+    ///
+    /// 上面那条 v1 测试只放了两条正常便笺，验的是「顺序不变」。而真实老用户的
+    /// 库里还有：进过回收站的、设过提醒的、有历史版本的、改过主题的。迁移里
+    /// 写错一句 DDL 就可能把它们一起清掉，而**丢数据不会报错** —— 用户下次
+    /// 打开只会看到「列表少了一半」，没有任何提示。
+    ///
+    /// 这也是升级路径唯一的真实保险：测试里的库都是新建的，只有从这里开始
+    /// 才是「一份别人的库」。
+    #[test]
+    fn migrate_v1_full_library_survives() {
+        let p = std::env::temp_dir().join(format!("nb-mig-full-{}.db", new_id()));
+        let now = Utc::now().timestamp_millis();
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(&format!(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE notes (
+                     id TEXT PRIMARY KEY, content TEXT NOT NULL DEFAULT '', color TEXT,
+                     pinned INTEGER NOT NULL DEFAULT 0, remind_at INTEGER,
+                     remind_state TEXT NOT NULL DEFAULT 'none',
+                     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER
+                 );
+                 CREATE TABLE versions (id INTEGER PRIMARY KEY AUTOINCREMENT, note_id TEXT NOT NULL,
+                     content TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES('schema_version', '1');
+
+                 INSERT INTO notes(id, content, color, pinned, remind_at, remind_state,
+                                   created_at, updated_at, deleted_at) VALUES
+                     ('n-normal', '普通便笺的正文', 'yellow', 0, NULL, 'none', 100, {now}, NULL),
+                     ('n-pinned', '被置顶的那条', NULL, 1, NULL, 'none', 200, {now}, NULL),
+                     ('n-trash',  '已经删掉的那条', NULL, 0, NULL, 'none', 300, {now}, {trash}),
+                     ('n-remind', '要提醒的一条', NULL, 0, {due}, 'pending', 400, {now}, NULL);
+
+                 INSERT INTO versions(note_id, content, created_at) VALUES
+                     ('n-normal', '普通便笺的第一版', 100),
+                     ('n-normal', '普通便笺的第二版', 200);
+
+                 INSERT INTO settings(key, value) VALUES
+                     ('app', '{{\"theme\":\"light\",\"fontSize\":\"large\",\"sidebarWidth\":300}}');",
+                now = now,
+                due = now - 1_000,
+                trash = now,
+            ))
+            .unwrap();
+        }
+
+        let db = Db::open(&p).unwrap();
+
+        // 1) 版本号升到当前 —— 否则下次启动还会重跑一遍迁移
+        let v: String = db
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION.to_string(), "schema_version 没跟着升上去");
+
+        // 2) 正常列表：3 条（回收站那条不算），置顶排最前
+        let live = db.list("", None, false).unwrap();
+        let ids: Vec<&str> = live.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(live.len(), 3, "正常便笺数量变了：{:?}", ids);
+        assert_eq!(ids[0], "n-pinned", "置顶的那条没有排最前：{:?}", ids);
+        assert!(!ids.contains(&"n-trash"), "回收站里的便笺混进了正常列表");
+        let normal = live.iter().find(|n| n.id == "n-normal").expect("普通便笺丢了");
+        assert_eq!(normal.title, "普通便笺的正文");
+        assert_eq!(normal.color.as_deref(), Some("yellow"), "颜色标签丢了");
+
+        // 3) 回收站还在，且能恢复
+        let trash = db.list("", None, true).unwrap();
+        assert_eq!(trash.len(), 1, "回收站内容丢了");
+        assert_eq!(trash[0].id, "n-trash");
+        assert!(trash[0].deleted_at.is_some(), "回收站里的 deleted_at 被清掉了");
+
+        // 4) 提醒没被清：到点能被取出来（提醒的"错过补偿"全靠这个查询）
+        let due = db.due_reminders(now).unwrap();
+        assert_eq!(due.len(), 1, "老库里的提醒丢了");
+        assert_eq!(due[0].id, "n-remind");
+
+        // 5) 历史版本还在，条数不变
+        assert_eq!(db.versions("n-normal").unwrap().len(), 2, "历史版本被清掉了");
+
+        // 6) 设置在：老 JSON 缺字段（fontFamily / globalShortcut / 首启引导标记），
+        //    必须靠 serde default 兜住，而不是整份回落到默认值。
+        let s = db.settings();
+        assert_eq!(s.theme, "light", "主题被重置成默认值了");
+        assert_eq!(s.font_size, "large");
+        assert_eq!(s.sidebar_width, 300);
+        assert!(!s.font_family.is_empty(), "老配置缺 fontFamily，应回落到默认字体而不是空串");
+
+        // 7) 迁移完还能正常写：新增 + 保存 + 贴纸表可用
+        let mut db = db;
+        let fresh = db.create("迁移之后新写的一条", None, false).unwrap();
+        db.save(&fresh.id, "迁移之后改过的正文").unwrap();
+        assert_eq!(db.list("", None, false).unwrap().len(), 4);
+        db.add_sticker(&fresh.id, Some(10), Some(20), 260, 300).unwrap();
+        assert_eq!(db.count_stickers().unwrap(), 1, "v1 库升级后贴纸表不可用");
+
+        drop(db);
+        let _ = fs::remove_file(&p);
+    }
+
     #[test]
     fn vacuum_backup_is_consistent_and_integrity_ok() {
         let mut db = tmp_db();
