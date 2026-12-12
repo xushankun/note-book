@@ -284,11 +284,6 @@ pub fn run() {
             commands::restore_backup,
             commands::checkpoint_wal,
             commands::reveal_data_dir,
-            // 自导入字体
-            commands::list_fonts,
-            commands::import_font,
-            commands::read_font,
-            commands::remove_font,
             commands::app_info,
             commands::frontend_ready,
             // 桌面贴纸窗

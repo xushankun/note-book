@@ -64,10 +64,6 @@ const cases: Case[] = [
   { name: 'markReminderMissed', args: ['n1'], cmd: 'mark_reminder_missed', params: { id: 'n1' } },
   { name: 'blinkTray', args: [], cmd: 'blink_tray', params: null },
 
-  // ---------- 历史 ----------
-  { name: 'listVersions', args: ['n1'], cmd: 'list_versions', params: { id: 'n1' } },
-  { name: 'restoreVersion', args: ['n1', '旧正文'], cmd: 'restore_version', params: { id: 'n1', content: '旧正文' } },
-
   // ---------- 设置 ----------
   { name: 'getSettings', args: [], cmd: 'get_settings', params: null },
   { name: 'updateSettings', args: [settings], cmd: 'update_settings', params: { settings } },
@@ -97,17 +93,6 @@ const cases: Case[] = [
   { name: 'revealDataDir', args: [], cmd: 'reveal_data_dir', params: null },
   { name: 'appInfo', args: [], cmd: 'app_info', params: null },
   { name: 'frontendReady', args: [], cmd: 'frontend_ready', params: null },
-
-  // ---------- 自导入字体 ----------
-  { name: 'listFonts', args: [], cmd: 'list_fonts', params: null },
-  {
-    name: 'importFont',
-    args: ['D:/dl/思源黑体.otf'],
-    cmd: 'import_font',
-    params: { path: 'D:/dl/思源黑体.otf' },
-  },
-  { name: 'readFont', args: ['f1700000000000'], cmd: 'read_font', params: { id: 'f1700000000000' } },
-  { name: 'removeFont', args: ['f1700000000000'], cmd: 'remove_font', params: { id: 'f1700000000000' } },
 
   // ---------- 应用更新 ----------
   { name: 'checkUpdate', args: [], cmd: 'check_update', params: null },

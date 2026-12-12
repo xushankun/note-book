@@ -2,10 +2,9 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
-import { getCurrentWindow } from '@tauri-apps/api/window'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { api } from './lib/api'
-import { extractTitle } from './lib/text'
 import { createRecallMark } from './lib/recall'
 import { perfMark } from './lib/perf'
 import {
@@ -22,6 +21,7 @@ import { useNoteDeletion } from './hooks/useNoteDeletion'
 import { useNoteColor } from './hooks/useNoteColor'
 import { useReminders } from './hooks/useReminders'
 import { useSelection } from './hooks/useSelection'
+import { useCtxMenu } from './hooks/useCtxMenu'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar, type SidebarControl } from './components/Sidebar'
 import { FirstRunTip } from './components/FirstRunTip'
@@ -29,7 +29,6 @@ import { Editor } from './components/Editor'
 import { CaptureOverlay } from './components/CaptureOverlay'
 import { SettingsDrawer } from './components/SettingsDrawer'
 import { TrashDrawer } from './components/TrashDrawer'
-import { HistoryDrawer } from './components/HistoryDrawer'
 import { TodoDrawer } from './components/TodoDrawer'
 import { IconImport } from './components/icons'
 import {
@@ -38,7 +37,6 @@ import {
   RemindPop,
   ToastWrap,
   UndoBar,
-  type CtxItem,
 } from './components/Overlays'
 
 export default function App() {
@@ -51,7 +49,6 @@ export default function App() {
   const [capture, setCapture] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [trashOpen, setTrashOpen] = useState(false)
-  const [historyOpen, setHistoryOpen] = useState(false)
   const [todosOpen, setTodosOpen] = useState(false)
   const [ctx, setCtx] = useState<{ id: string; x: number; y: number } | null>(null)
   const [remindAnchor, setRemindAnchor] = useState<{ x: number; y: number; w: number } | null>(null)
@@ -109,7 +106,7 @@ export default function App() {
    * 不会因此把用户点选强行拉回：下面 `stillThere` 一旦命中就 return，
    * 只要当前便笺还在列表里，重跑多少次都不动它。
    */
-  const filterKey = `${state.query}\u0000${state.filterColor ?? ''}\u0000${state.onlyRemind ? '1' : '0'}`
+  const filterKey = `${state.query}\u0000${state.filterColor ?? ''}`
   const listIdKey = state.notes.map((n) => n.id).join('\u0000')
   useEffect(() => {
     if (state.loading || state.fatal) return
@@ -500,7 +497,7 @@ export default function App() {
         if (tag === 'TEXTAREA') return
         if (tag === 'INPUT' && !inSearch) return
         // 注意这里没有 todosOpen：待办抽屉是侧栏不是模态层，见上面的说明
-        if (capture || confirmDel || ctx || settingsOpen || trashOpen || historyOpen) return
+        if (capture || confirmDel || ctx || settingsOpen || trashOpen) return
 
         /* 顺序以 state.notes 为准，不再从 DOM 里刮出来。
          *
@@ -565,7 +562,7 @@ export default function App() {
         // 便笺；退一步说，就算用户真想删，按了没反应也只是多按一次，
         // 而误删一条正在写的便笺是实打实的损失。两个方向的代价不对称，
         // 所以宁可少接管。
-        if (capture || confirmDel || ctx || settingsOpen || trashOpen || historyOpen || todosOpen) return
+        if (capture || confirmDel || ctx || settingsOpen || trashOpen || todosOpen) return
         if (!currentId) return
 
         e.preventDefault()
@@ -585,7 +582,6 @@ export default function App() {
     currentId,
     ctx,
     select,
-    historyOpen,
     settingsOpen,
     selection,
     state.notes,
@@ -649,103 +645,18 @@ export default function App() {
     )
   }
 
-  const ctxItems: CtxItem[] = ctx
-    ? [
-        {
-          key: 'multi',
-          label: '多选',
-          hint: '',
-          onClick: () => {
-            /* 进入选择模式并先选中这一条。
-             * 从右键进来而不是在界面上再摆一个常驻按钮：整理是低频动作，
-             * 常驻入口会白占版面；而右键是"我要对这条做点什么"的自然起点。 */
-            selection.enter(ctx.id)
-            setCtx(null)
-          },
-        },
-        {
-          key: 'pin',
-          label: state.notes.find((n) => n.id === ctx.id)?.pinned ? '取消置顶' : '置顶',
-          onClick: () => {
-            void (async () => {
-              try {
-                await api.togglePin(ctx.id)
-                await actions.reload()
-                if (ctx.id === currentId) {
-                  const full = await api.getNote(ctx.id)
-                  actions.setCurrent(full)
-                }
-              } catch (e) {
-                actions.toast('操作失败', String(e))
-              }
-            })()
-          },
-        },
-        {
-          key: 'copy',
-          label: '复制正文',
-          onClick: () => {
-            void (async () => {
-              const n = await api.getNote(ctx.id)
-              if (n) {
-                await navigator.clipboard.writeText(n.content)
-                actions.toast('已复制')
-              }
-            })()
-          },
-        },
-        {
-          key: 'txt',
-          label: '另存为 TXT',
-          onClick: () => {
-            void (async () => {
-              try {
-                // 先取内容再弹框：文件名要用标题，取不到就没法给出
-                // 一个像样的默认名。顺带在取消保存时也白拿了一次数据。
-                const n = await api.getNote(ctx.id)
-                if (!n) return
-                const base = (n.title.trim() || '未命名')
-                  // 文件名里不能出现 \ / : * ? " < > |
-                  .replace(/[\\/:*?"<>|]/g, '_')
-                  .slice(0, 60)
-                const path = await saveDialog({
-                  title: '另存为 TXT',
-                  defaultPath: `${base}.txt`,
-                  filters: [{ name: '纯文本', extensions: ['txt'] }],
-                })
-                if (!path || typeof path !== 'string') return
-                await api.exportNoteTxt(ctx.id, path)
-                actions.toast('已保存', path)
-              } catch (e) {
-                actions.toast('保存失败', String(e))
-              }
-            })()
-          },
-        },
-        {
-          key: 'sticker',
-          label: '贴到桌面',
-          onClick: () => {
-            void (async () => {
-              try {
-                await api.openSticker(ctx.id)
-              } catch (e) {
-                // 上限已满、便笺在回收站等都在这里返回可读的原因，
-                // 原样展示比换一句「操作失败」有用
-                actions.toast('贴到桌面失败', String(e))
-              }
-            })()
-          },
-        },
-        {
-          key: 'del',
-          label: '删除',
-          danger: true,
-          hint: 'Del',
-          onClick: () => setConfirmDel({ id: ctx.id, title: extractTitle(state.notes.find((n) => n.id === ctx.id)?.title ?? '') || '未命名' }),
-        },
-      ]
-    : []
+  /* 右键菜单的动作都在 useCtxMenu 里（有独立依赖、可单独断言）。
+   * saveAs 用注入而不是让 hook 自己 import 对话框：那样单测就得 mock 整个模块。 */
+  const buildCtxItems = useCtxMenu({
+    store,
+    currentId,
+    onEnterSelection: (id) => selection.enter(id),
+    onRequestDelete: (id, title) => setConfirmDel({ id, title }),
+    close: () => setCtx(null),
+    saveAs: saveDialog,
+  })
+
+  const ctxItems = ctx ? buildCtxItems(ctx) : []
 
   return (
     <div className="app">
@@ -791,7 +702,6 @@ export default function App() {
         onTogglePin={() => void togglePin()}
         onPickColor={(c) => void pickColor(c)}
         onRemind={(r) => setRemindAnchor({ x: r.x, y: r.bottom, w: r.width })}
-        onHistory={() => setHistoryOpen(true)}
         onToggleTodos={() => setTodosOpen((v) => !v)}
         todosOpen={todosOpen}
         onDelete={() => {
@@ -842,20 +752,12 @@ export default function App() {
         />
       )}
 
-      {historyOpen && currentId && (
-        <HistoryDrawer
-          noteId={currentId}
-          store={store}
-          onClose={() => setHistoryOpen(false)}
-          onRestored={() => {
-            void (async () => {
-              const n = await api.getNote(currentId)
-              actions.setCurrent(n)
-              await actions.reload()
-            })()
-          }}
-        />
-      )}
+      {/* v0.6.0：历史版本的**界面**已移除（见 PRD 16.2 与 docs/release-notes）。
+          后端仍会在每次覆盖前留旧版（最近 5 版），数据不丢 —— 需要时可直接查库
+          或用 `list_versions` / `restore_version` 命令捞回来。
+          删 UI 的理由：它是「大段内容被改坏」的第三道防线，前两道（撤销条 6 秒、
+          回收站 30 天）已经覆盖了绝大多数场景，而这道从未被真正用过
+          （真实库 18 个版本、单条最多 4 版，从未触及 5 版上限）。 */}
 
       {ctx && (
         <ContextMenu
@@ -912,7 +814,7 @@ export default function App() {
 
       <ToastWrap
         toast={state.toast}
-        shiftLeft={settingsOpen || trashOpen || historyOpen || todosOpen}
+        shiftLeft={settingsOpen || trashOpen || todosOpen}
       />
 
       {state.undo && !state.toast && (

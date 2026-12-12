@@ -34,14 +34,13 @@ Tauri v2 + React 19 + SQLite，全部数据留在本机 —— 不联网、不�
 | **自动保存** | 停止输入 600 ms 落盘，不需要按 Ctrl+S（按了也不会弹保存框） |
 | **全文搜索** | 标题 + 正文实时过滤，`Ctrl+F` 聚焦；从结果打开长便笺会**自动滚到命中处并选中** |
 | **待办行** | 行首输入 `- [ ]` 自动识别，可勾选；已完成项自动划线。`Ctrl+Enter` 加一条、行尾 `Enter` 续写、`Ctrl+D` 勾选 |
-| **待办抽屉** | 编辑器工具栏的清单按钮打开，整行可点即勾选；顶部进度条与剩余项数（吸顶，长列表滚动时仍可见）。顺序恒等于正文，勾选前后都不重排。文字超过两行截断，鼠标停在该行时浮出全文 |
+| **待办抽屉** | 编辑器工具栏的清单按钮打开，整行可点即勾选；顶部进度条与剩余项数（吸顶，长列表滚动时仍可见）。顺序恒等于正文，勾选前后都不重排。文字单行省略，悬停看全文（原生 title） |
 | **桌面贴纸窗** | 列表右键「贴到桌面」，把一条便笺钉在桌面上：只读镜像 + 可勾待办，顶栏可置顶 / 回主窗 / 撕掉。最多同时贴 8 个，重启后原样贴回 |
-| **自导入字体** | 设置里导入 `.ttf` / `.otf` / `.woff` / `.woff2` / `.ttc`（单个 ≤ 50 MB），与 5 种内置预设共用同一个字体下拉 |
 | **拖放导入** | 把 `.txt` / `.md` 拖进窗口即导入，一个文件一条便笺；自动识别 UTF-8 / GBK / UTF-16（带 BOM） |
 | **置顶** | 右键置顶，排序时永远在最前；右键还可复制正文、删除 |
 | **手动排序** | 按住列表项上下拖动调整顺序，顺序持久化（筛选中拖动只调整可见项） |
 | **定时提醒** | 单次提醒，系统通知 + 错过补偿（休眠唤醒后补发）；到点时托盘图标闪烁约 5 秒 —— 通知被安全软件拦掉时还有第二个可见信号 |
-| **历史版本** | 每次覆盖前留旧版，最近 5 版可回滚 |
+| **历史版本** | v0.6.0 移除界面。后端仍在每次覆盖前留旧版（最近 5 版），数据不丢；需要时可用 `list_versions` / `restore_version` 命令或直接查库捞回 |
 | **回收站** | 删除进回收站，可恢复；30 天自动彻底删除，也可手动清理 |
 | **批量整理** | 右键「多选」进入整理模式：行内出现复选框，点击即勾选，`Shift+点击` 连选，底部「全选 / 取消」；可**批量删除**（先二次确认，进回收站）或**批量改色**。删除/改色都是一次事务，不会删一半 |
 | **首启引导** | 第一次打开时在侧栏顶部说明「`Ctrl+Alt+N` 随手记一句」以及它与「+」的区别（后者会开新的一条）。关掉后永久不再出现 |
@@ -50,7 +49,7 @@ Tauri v2 + React 19 + SQLite，全部数据留在本机 —— 不联网、不�
 | **有提醒筛选** | 侧栏右上「有提醒」开关，只看设过提醒的便笺（已触发 / 已错过也算）；可与颜色筛选叠加，纯前端过滤不改查询 |
 | **托盘常驻** | 关闭窗口收进托盘，`Ctrl+K` 唤起快速记录浮层 |
 | **全局快捷键** | 默认 `Ctrl+Alt+N`，窗口在后台/托盘也能唤出到前台，设置里可改 |
-| **深浅主题** | 跟随系统或手动切换，字号三档，字体 5 种内置预设或自导入（界面与正文共用，中文界面跟着变） |
+| **深浅主题** | 跟随系统或手动切换，字号三档，字体 5 种内置预设（界面与正文共用，中文界面跟着变） |
 | **整库备份** | 一键 `VACUUM INTO` 快照（`.nbbackup`），或导出全部为 Markdown 文件夹 |
 | **自动备份** | 启动后若距上次超过 24 小时，自动备份一份，保留最近 7 份；设置页显示最近一份的时间与大小，可一键恢复 |
 | **导出单条** | 右键「另存为 TXT」，UTF-8 with BOM + CRLF，记事本直接打开不乱码 |
@@ -73,7 +72,7 @@ Tauri v2 + React 19 + SQLite，全部数据留在本机 —— 不联网、不�
 | 键盘焦点 | 统一 `outline: 2px solid var(--accent)`，只对 `:focus-visible` 生效 | 清单在 `index.css` 的「键盘焦点」段 |
 | 图标尺寸 | **与文字并排时用 `1.15em` 跟随字号**；独立图标按钮用固定档（11/15/17/24） | 反例：11.5px 文字配 15px 图标是 1.30，会读成「没对齐」 |
 | 交互反馈 | 按压下沉 `0.5px`（不缩放）；hover 只对图标放大 6%，不动按钮本体 | 动按钮会推开相邻元素 |
-| 空状态 | 统一用 `.list-empty`，文案说清"为什么空"而不是只写"暂无数据" | Sidebar / TrashDrawer / HistoryDrawer |
+| 空状态 | 统一用 `.list-empty`，文案说清"为什么空"而不是只写"暂无数据" | Sidebar / TrashDrawer |
 
 间距**没有**完全令牌化 —— 这是已知的欠账：现存 `padding` 有 6~10 的多种组合，
 不影响观感，但会让后续加组件时继续靠手感。等真有明显不齐时再收，
@@ -177,7 +176,7 @@ src/                      前端
   components/             TitleBar / Sidebar / Editor / 浮层 / 抽屉 / StickerBody
   hooks/                  useStore（全局状态）、useAutosave、useReminders、useActiveNoteSync、
                           useStickerWindow、useStickerAppearance、useImportDrop、useTrayEvents、useNoteDeletion、useNoteColor
-  lib/api.ts              所有 invoke 调用集中处（63 个命令封装）
+  lib/api.ts              所有 invoke 调用集中处（59 个命令封装）
   lib/text.ts             纯函数（标题提取、待办解析与编辑、时间格式、高亮切分）
   lib/remind.ts           提醒到点判定与正文拼装
   lib/remindQuick.ts      快捷时间（今晚 20 点 / 明早 9 点 / 下周同一时间）
@@ -185,8 +184,6 @@ src/                      前端
   lib/sublabel.ts         列表副行文案（更新时间 + 提醒 + 置顶标记）
   lib/version.ts          版本号比较（与后端 is_newer 同语义）
   lib/fonts.ts            字体预设的 CSS 字体栈（界面与正文共用）
-  lib/fontDetect.ts       本机字体探测（判断某个预设到底装没装）
-  lib/fontLoader.ts       自导入字体的解码与 FontFace 注册
   lib/appearance.ts       主题换算（system 偏好 → light/dark），主窗与贴纸窗共用
   lib/stickerLabel.ts     贴纸窗 label 编解码（与 Rust window_policy 一一对应）
   lib/listWindow.ts       变高列表的几何纯函数（前缀和 / 滚动窗口 / 拖放落点），侧栏窗口化与拖动排序共用
@@ -204,10 +201,9 @@ src-tauri/                Rust 后端
   src/core/update.rs      检查 GitHub Release、下载校验、调用安装器
   src/core/autobackup.rs  24 小时自动备份与保留最近 7 份
   src/core/usage.rs       本地使用统计（M-06 找回成功率 / M-07 周留存），只存聚合计数
-  src/core/fonts.rs       自导入字体的落盘与读取
   src/core/window_policy.rs 窗口策略纯函数（关窗该隐藏还是销毁、label 编解码）
   windows/hooks.nsh       NSIS 钩子：装完自己把应用拉起来（见 PRD 16.3.5）
-  src/commands.rs         命令层（薄，只做参数转换与加锁），63 个命令
+  src/commands.rs         命令层（薄，只做参数转换与加锁），59 个命令
   src/tray.rs             托盘、窗口显隐切换、窗口状态持久化
   src/sticker_window.rs   贴纸窗的创建、恢复、几何节流
 
@@ -265,7 +261,7 @@ npm run regress -- --no-multi # 跳过两层探针（少等一分钟）
 ════════════════════════════════════════
  回归结果  通过   5/5 层
 ════════════════════════════════════════
- ✓ 单元     961 条通过      覆盖 96.93%
+ ✓ 单元     881 条通过      覆盖 97.03%
  ✓ e2e    73/73 通过
  ✓ 多窗口    31/31 通过
  ✓ 视觉     52/52 通过
@@ -366,7 +362,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 前端测试
 
-961 条（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写；下面各文件的条数会随改动漂移）：
+881 条（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写；下面各文件的条数会随改动漂移）：
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
@@ -374,31 +370,29 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `src/lib/text.test.ts` | 94 | 标题提取、待办解析与时间格式化、搜索高亮、导出文件名、**待办增删改（Ctrl+Enter 插入 / 行尾续写 / 空待办删除 / 行首自动补全）的四类边界** |
 | `src/App.test.tsx` | 88 | 快捷键分发、**Ctrl+Z 在正文框里不抢编辑器撤销**、**Ctrl+N 传 allowEmpty=true**、删除→撤销、搜索后编辑区跟随、托盘事件、关窗前落盘、右键改色、抽屉回滚后刷新、**切走时丢弃空白草稿（恒定行为，无开关）** |
 | `src/components/SettingsDrawer.test.tsx` | 60 | 恢复必二次确认且提示自动备份、快捷键保存失败回填、备份校验失败额外警告、**「关于与更新」只有一个标题且版本号不重复**、字体导入与删除、下拉分组 |
-| `src/lib/api.test.ts` | 71 | 63 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
+| `src/lib/api.test.ts` | 69 | 59 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
 | `src/lib/recall.test.ts` | 10 | M-06 判定器的三条规则：**30 秒窗口（含闭区间边界）**、**必须属于当次结果集**、**一次搜索只算一次**；外加"打开非结果项不使标记失效" |
 | `src/lib/usageText.test.ts` | 9 | 统计文案的六个分支：没搜过不给「0%」、搜了但没打开过要明说、找回收敛取整、周留存三态（true/false/**null 不当作 false**）、最近 7 天没用过要明说 |
 | `src/hooks/useSelection.test.ts` | 14 | 批量整理状态机：进入可带初始选中、范围选择（正反向、锚点失效退化）、全选、**prune 剔除失效 id 且无变化时返回同一引用** |
 | `src/components/FirstRunTip.test.tsx` | 5 | 引导条显示**用户真实快捷键**（不是写死）、说清「+」与快捷键的区别、快捷键被关闭时如实提示、点关闭回调 |
+| `src/hooks/useCtxMenu.test.ts` | 19 | 右键菜单六个动作**第一次可以单独断言**：置顶后当前便笺要重拉、复制/另存/贴纸的失败原因不许吞成「操作失败」、标题里非法字符替换、空标题给「未命名」、取消对话框不导出 |
 | `src/components/Sidebar.test.tsx` | 65 | 三种空状态文案、搜索高亮、颜色筛选、统计与徽标、拖拽调宽的 200/420 夹紧、**拖动排序（合成分组的落点夹紧、阈值、失败回读）**、**窗口化（只挂一屏、占位总高、滚动后换段、选中行钉住、reveal 滚动与聚焦）** |
 | `src/components/Overlays.test.tsx` | 54 | **Confirm 的 Esc/遮罩/Enter**、Drawer、右键菜单贴边与外部关闭、**提醒浮层的日期/时刻分离与确定按钮**、Toast、撤销条、**Row 的 row-main 结构与 info 圆感叹号**、**气泡方向与滚动收起的捕获监听** |
 | `src/lib/remindQuick.test.ts` | 39 | 快捷时间（今晚 20 点 / 明早 9 点 / 下周同一时间）跨天、月末、年末、闰年 |
 | `src/components/Editor.test.tsx` | 35 | 输入三处同步、**待办勾选回写正文**、保存状态指示、**待办快捷键接线（含输入法组词不误触）** |
 | `src/components/UpdateSection.test.tsx` | 32 | **「暂不更新」绝不删缓存**、重启后仍能装已下载的包、最新时清理旧包、下载失败可重试、安装失败不假装成功、**被安全软件拦下时不退出应用且可重试**、下载进度与不确定进度 |
 | `src/hooks/useStore.hook.test.tsx` | 29 | **重载丢弃过期响应**、首启失败进 fatal、卸载后不写入、主题/字号/侧栏宽副作用、toast 与撤销条自动关闭 |
-| `src/components/TodoDrawer.test.tsx` | 25 | 整行可点即勾选、**顺序不随勾选重排**、进度与剩余项数、空状态文案、**复制 / 定位按钮已移除（v0.4.1 把宽度还给文字）**、**文字两行截断（全文留 DOM，悬停浮出气泡；装得下不弹）**、**气泡随滚动收起**、**进度条在列表内部且吸顶（不挂抽屉底沿）** |
+| `src/components/TodoDrawer.test.tsx` | 24 | 整行可点即勾选、**顺序不随勾选重排**、进度与剩余项数、空状态文案、**复制 / 定位按钮已移除（v0.4.1 把宽度还给文字）**、**长文字单行省略但全文留在 DOM 与 title 里**、**进度条在列表内部且吸顶（不挂抽屉底沿）** |
 | `src/hooks/useStore.test.ts` | 23 | reducer 状态迁移（全部 action） |
 | `src/lib/autosave.test.ts` | 21 | 自动保存队列、重试退避、**串稿防护**（id 与内容绑定） |
 | `src/lib/fonts.test.ts` | 21 | 预设字体栈拼装、自定义字体名映射与回退栈 |
-| `src/lib/fontDetect.test.ts` | 20 | 字体栈解析、通用族剔除、拿不到 canvas 时返回 null 而不是 false |
 | `src/lib/remind.test.ts` | 19 | 提醒到点判定、迟到 30 分钟边界、提醒正文拼装 |
-| `src/components/HistoryDrawer.test.tsx` | 17 | 回滚必确认且写明「当前内容会保留」、回滚的是选中那版而非第一条、失败不关闭 |
 | `src/components/TrashDrawer.test.tsx` | 17 | 加载态不显示「空」、**彻底删除与清空都要二次确认**、取消不执行、失败可重试 |
 | `src/lib/sublabel.test.ts` | 16 | 列表副行文案与拼接顺序，置顶/已错过不重复 |
 | `src/components/StickerBody.test.tsx` | 16 | 只读态点不动、整行勾选、颜色带与顶栏三个动作、空行保留高度 |
 | `src/hooks/useStickerWindow.test.tsx` | 15 | 只读/可写切换、跨窗口事件忽略自身回显、乐观置顶回滚、彻底删除后自关 |
 | `src/components/CaptureOverlay.test.tsx` | 14 | **中文输入法选词时 Enter 不提交**、Shift+Enter 换行、**空内容不产生空便笺**、长内容截到 40 字 |
 | `src/hooks/useReminders.test.tsx` | 14 | 3s 首启延迟、同条提醒去重、30 分钟分档、**通知模块抛异常时仍降级** |
-| `src/lib/fontLoader.test.tsx` | 14 | 空数据、解码失败、重入、已注册四个分支 |
 | `src/hooks/useActiveNoteSync.test.tsx` | 13 | 声明与撤销声明、**主窗藏起来先 flush 再解锁**、重新获得焦点后补读正文 |
 | `src/lib/appearance.test.ts` | 13 | system 偏好折算、显式 light/dark 优先、两个窗口共用同一份规则 |
 | `src/hooks/useAutosave.test.tsx` | 10 | 防抖时序、**切便笺不串稿**、失败重试与内容保全、迟到响应不回填 |
@@ -414,20 +408,20 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 覆盖率怎么说才诚实
 
-`npm run test:coverage` 统计 `src` 下 **40 个运行时源码文件**（App + 13 个组件 + 11 个 hook
-+ 15 个 lib 文件），下面是 2026-12-12 的实测（v8 provider）。不在分母里的有四个：
+`npm run test:coverage` 统计 `src` 下 **39 个运行时源码文件**（App + 12 个组件 + 12 个 hook
++ 14 个 lib 文件），下面是 2026-12-12 的实测（v8 provider）。不在分母里的有四个：
 `types.ts`（纯类型声明）、`main.tsx`（三行挂载）、`sticker.tsx`（贴纸入口，逻辑全在
 `useStickerWindow` 里，有测试）、`perf.ts`（只有打点与 `console`）。前两个写在
 `vitest.config.ts` 的 `exclude` 里，后两个本来就不在 `include` 的匹配范围内：
 
 | 指标 | 数字 |
 |---|---|
-| 语句 / 行 | 96.93% |
-| 分支 | 91.91% |
-| 函数 | 92.23% |
-| `src/lib/*`（15 个文件） | **语句 / 行 / 函数 100%，分支 98.73%**（硬门槛） |
-| `lib` 分支最低的两个 | `text.ts` 97.32%、`fontLoader.ts` 95.34%（门槛 95%，都踩线达标） |
-| 行 100% 的组件 | `CaptureOverlay` / `HistoryDrawer` / `TitleBar` / `TodoDrawer` / `StickerBody` / `Overlays` / `TrashDrawer` / `FirstRunTip` |
+| 语句 / 行 | 97.03% |
+| 分支 | 91.67% |
+| 函数 | 91.89% |
+| `src/lib/*`（13 个文件） | **语句 / 行 / 函数 100%，分支 98.98%**（硬门槛） |
+| `lib` 分支最低的 | `text.ts` 97.32%（门槛 95%，踩线达标；其余 13 个文件均 ≥ 98%） |
+| 行 100% 的组件 | `CaptureOverlay` / `TitleBar` / `TodoDrawer` / `StickerBody` / `Overlays` / `TrashDrawer` / `FirstRunTip` |
 | `Sidebar` | 98.40%，分支 87.06%，函数 96.42%（窗口化之后不再是 100%：测量/聚焦那几条只在真实布局里走到的分支） |
 | `SettingsDrawer` / `UpdateSection` | 91.75% / 95.20% |
 | `Editor` | 95.93%，分支 94.11%，函数 86.66% |
@@ -435,9 +429,9 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `useStore` / `useReminders` / `useActiveNoteSync` / `useStickerAppearance` | 93.53%（函数 86.36%）/ 100% / 100% / 100% |
 | `useAutosave` | 94.91%，函数 75% |
 | `useStickerWindow` | 98.21%，分支 77.08%，函数 50% |
-| `App.tsx` | 93.19%，分支 83.46%，函数 **67.39%**（最弱一环；拖放、托盘、删除与改色都已搬出，剩内联箭头） |
+| `App.tsx` | 93.81%，分支 84.25%，函数 **62.5%**（最弱一环；拖放、托盘、删除与改色都已搬出，剩内联箭头） |
 
-**门槛只卡 `src/lib/` 十五个文件**（语句 / 行 / 函数 100%，分支 95%），从 `vitest.config.ts` 的 glob 阈值生效。其余只统计、不设门槛，理由：
+**门槛只卡 `src/lib/` 十三个文件**（语句 / 行 / 函数 100%，分支 95%），从 `vitest.config.ts` 的 glob 阈值生效。其余只统计、不设门槛，理由：
 
 - 剩下那一点是**单元测试做不到**的东西：真实布局（jsdom 里 `getBoundingClientRect` 恒为 0）、
   pointer capture、以及只有在 WebView2 里才会走到的分支。
@@ -483,7 +477,6 @@ npm run verify:bundle        # 打包产物校验（6 项）
 | `core/text.rs` | 19 | 标题提取（去 Markdown 前缀、跳过空行、截断）、待办计数、摘要多字节处理 |
 | `core/import.rs` | 17 | **编码嗅探三段式（BOM → 严格 UTF-8 → GB18030）**、真实 GBK / UTF-16 文件往返、CRLF 归一、**行首缩进必须保留（缩进是嵌套待办的语义）**、扩展名与大小上限、**批量导入中坏文件不拖累好文件** |
 | `commands_test.rs` | 16 | 命令层的**参数默认值语义**、**`allow_empty` 漏传时维持严格校验**、`list` 空串/纯空格等价于不筛选、错误文案可读性、提醒状态迁移、整库导出的文件名清洗、备份恢复异常路径 |
-| `core/fonts.rs` | 11 | 自导入字体的落盘、扩展名与大小校验、删除、索引读取 |
 | `core/window_policy.rs` | 10 | 关窗分流（主窗隐藏 / 贴纸销毁）、label 编解码往返、只有主窗写窗口状态 |
 | `core/autobackup.rs` | 7 | 到期判定（无备份必须备份、24 小时内不重复）、**按文件名保留最近 7 份**、`latest()` 取 mtime 最新、目录缺失不报错、文件名定长可排序 |
 | `commands.rs` 内联 `txt_tests` | 6 | `render_txt` 的三个易错判断：**标题是否重复**、**换行归一（CRLF 输入不能变成 `\r\r\n`）**、**BOM 必带**；外加空标题、尾随空白折叠、中文 + emoji 往返 |
@@ -575,7 +568,7 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 
 | 层面 | 结果 | 是否在 CI |
 |---|---|---|
-| 前端单元测试 | 961 / 961 | ✅ |
+| 前端单元测试 | 881 / 881 | ✅ |
 | lib 层覆盖率 | 语句/行/函数 100%，分支 98.6%（门槛 ≥95%） | ✅ 硬门槛 |
 | 全 src 覆盖率 | 97.2% | ✅ 仅统计 |
 | Rust 测试 | 195 / 195（含 2 条联网空跑） | ✅ |

@@ -40,7 +40,7 @@
 
 import { useMemo } from 'react'
 import { parseTodos, toggleTodo } from '../lib/text'
-import { Drawer, TipBubble, useTip } from './Overlays'
+import { Drawer } from './Overlays'
 import { IconCheck } from './icons'
 
 interface Props {
@@ -54,7 +54,6 @@ export function TodoDrawer({ draft, onChange, onClose }: Props) {
   // 只解析、不排序：顺序恒等于正文顺序，见文件头「位置：勾选前后都不动」
   const todos = useMemo(() => parseTodos(draft), [draft])
   const done = todos.filter((t) => t.done).length
-  const { tip, show, hide } = useTip()
 
   /** 整行点击 = 切换勾选。
    *
@@ -62,21 +61,6 @@ export function TodoDrawer({ draft, onChange, onClose }: Props) {
    *  否则「点到缝里没反应」又变回需要瞄准的老问题。
    */
   const rowToggle = (line: number, next: boolean) => onChange(toggleTodo(draft, line, next))
-
-  /** 只给「真被截断」的行出提示。
-   *
-   *  两行以内的待办整条都看得见，再盖一个同样的气泡只是噪声；
-   *  而出省略号恰恰意味着用户看不到全文，这里是唯一能确认的办法。
-   *
-   *  判据用 scrollHeight/clientHeight 而不是字数：宽度、字号、中英文混排
-   *  都会影响换行，只有量一次才准。气泡挂在该行上，跟着行走 ——
-   *  抽屉里可能同时有好几条被截断，固定角落的提示说不清是哪一条。
-   */
-  const maybeTip = (row: HTMLElement, text: string) => {
-    const label = row.querySelector<HTMLElement>('.todo-label')
-    if (!label) return
-    if (label.scrollHeight > label.clientHeight + 1) show(row, text)
-  }
 
   return (
     /* 进度条**不放在 Drawer 的 footer 里**。
@@ -129,8 +113,6 @@ export function TodoDrawer({ draft, onChange, onClose }: Props) {
                 // 文本拼进来，不加这条这一行会被读成「买牛奶 点击标记为完成」。
                 aria-label={label}
                 tabIndex={0}
-                onMouseEnter={(e) => maybeTip(e.currentTarget, label)}
-                onMouseLeave={hide}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
@@ -141,13 +123,17 @@ export function TodoDrawer({ draft, onChange, onClose }: Props) {
                 <span className={`todo-box${t.done ? ' done' : ''}`} aria-hidden="true">
                   <IconCheck />
                 </span>
-                <span className="todo-label">{label}</span>
+                {/* 单行省略 + 原生 title。原来这里是两行截断 + 自绘浮动气泡 +
+                    滚动监听，为 33 条待办里仅 1 条（2.7%）的超长文字服务。
+                    原生 title 的行为完全等价（悬停看全文），代价是 0 行 JS。 */}
+                <span className="todo-label" title={label}>
+                  {label}
+                </span>
               </div>
             )
           })}
         </div>
       )}
-      <TipBubble tip={tip} />
     </Drawer>
   )
 }

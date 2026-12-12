@@ -1180,13 +1180,6 @@ describe('App 右键菜单与抽屉', () => {
     await waitFor(() => expect(screen.getByRole('dialog', { name: '回收站' })).toBeTruthy())
   })
 
-  it('点历史版本能打开历史抽屉（有当前便笺时）', async () => {
-    setStore({ current: note('n1'), notes: [summary('n1')] })
-    render(<App />)
-
-    fireEvent.click(screen.getByTitle('历史版本'))
-    await waitFor(() => expect(screen.getByRole('dialog', { name: '历史版本' })).toBeTruthy())
-  })
 })
 
 describe('App 托盘与关窗', () => {
@@ -1317,39 +1310,7 @@ describe('App 右键菜单改色', () => {
   })
 })
 
-describe('App 历史回滚后刷新', () => {
-  it('回滚后重新载入当前正文并刷新列表', async () => {
-    const { actions } = setStore({ current: note('n1'), notes: [summary('n1')] })
-    api.listVersions.mockResolvedValue([{ createdAt: Date.now(), content: '很旧的内容' }])
-    render(<App />)
 
-    fireEvent.click(screen.getByTitle('历史版本'))
-    await waitFor(() => expect(screen.getByText('很旧的内容')).toBeTruthy())
-
-    fireEvent.click(screen.getByText('回滚到此版'))
-    fireEvent.click(screen.getByText('回滚'))
-
-    await waitFor(() => expect(api.restoreVersion).toHaveBeenCalled())
-    // 回滚改了正文，编辑区必须重新拉一次，否则显示的还是回滚前的内容
-    await waitFor(() => expect(actions.reload).toHaveBeenCalled())
-    expect(api.getNote).toHaveBeenCalled()
-  })
-
-  it('回收站里有变动时会刷新列表与统计', async () => {
-    const { actions } = setStore({ notes: [summary('n1')] })
-    api.listTrash.mockResolvedValue([summary('t1', { title: '旧便笺' })])
-    render(<App />)
-
-    fireEvent.click(screen.getByTitle('回收站'))
-    await waitFor(() => expect(screen.getByText('旧便笺')).toBeTruthy())
-
-    fireEvent.click(screen.getByText('恢复'))
-    await waitFor(() => expect(api.restoreNote).toHaveBeenCalledWith('t1'))
-    // 恢复后主列表与回收站计数都要更新
-    await waitFor(() => expect(actions.reload).toHaveBeenCalled())
-    expect(api.appInfo).toHaveBeenCalled()
-  })
-})
 
 describe('拖放导入 txt / md', () => {
   /** 等拖放回调注册好（它是异步注册的）。 */

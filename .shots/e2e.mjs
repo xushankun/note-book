@@ -302,26 +302,38 @@ async function main() {
   )
   log(rowBtns === 0, '待办行右侧没有常驻操作按钮', `实际 ${rowBtns} 个`)
 
-  /* 长待办必须压在两行以内。
+  /* 长待办必须是单行省略。
    *
-   * 一条待办写三四十字很常见，整行铺开会把抽屉撑成一列长短不一的瀑布，
-   * 后面的条目全被推下去。这里造一条确定超长的文本、确认它被判为截断，
-   * 顺带确认 .todo-label 真的挂了 -webkit-line-clamp（clamp 落到别的元素上
-   * 时 scrollHeight 判定仍会通过，但视觉上根本不截 —— 所以两个都查）。 */
+   * v0.6.0 从「两行 + 自绘气泡」降级成「单行 + 原生 title」：真实库里
+   * 33 条待办只有 1 条超两行（2.7%），为它维持一整套浮动定位不划算。
+   *
+   * 这里查两件事：
+   *  1. 视觉上真的只有一行（text-overflow 生效）；
+   *  2. 全文没有丢 —— DOM 里的 textContent 与 title 都等于原文。
+   * 只查"高 1 行"是不够的：把字符串截断也能做到单行，那才是真正的信息丢失。 */
   const clampInfo = await cdp.eval(`(() => {
     const l = document.querySelector('.todo-label');
     if (!l) return null;
     const cs = getComputedStyle(l);
     return {
-      clamp: cs.webkitLineClamp,
       overflow: cs.overflow,
+      ellipsis: cs.textOverflow,
+      nowrap: cs.whiteSpace,
       lines: Math.round(l.clientHeight / parseFloat(cs.lineHeight || '20')),
+      titleLen: (l.getAttribute('title') || '').length,
+      textLen: (l.textContent || '').length,
     };
   })()`)
   log(
-    !!clampInfo && clampInfo.clamp === '2' && clampInfo.lines <= 2,
-    '待办文本最多两行',
-    clampInfo ? `clamp=${clampInfo.clamp} 高=${clampInfo.lines}行` : '没有 .todo-label',
+    !!clampInfo &&
+      clampInfo.ellipsis === 'ellipsis' &&
+      clampInfo.nowrap === 'nowrap' &&
+      clampInfo.lines === 1 &&
+      clampInfo.titleLen === clampInfo.textLen,
+    '待办文本单行省略且全文可见（title）',
+    clampInfo
+      ? `行数=${clampInfo.lines} ellipsis=${clampInfo.ellipsis} title=${clampInfo.titleLen}字/正文${clampInfo.textLen}字`
+      : '没有 .todo-label',
   )
 
   // 勾选后的状态变化读 .todo-item.done（外层容器）。勾选框仍是 .todo-box，
@@ -644,80 +656,32 @@ async function main() {
     log(putBack === 0, '量完手动把便笺从回收站还原', `回收站剩 ${putBack} 条`)
   }
 
-  /* ---------- 11.5 历史版本（FR-15）----------
+  /* ---------- 11.5 历史版本：v0.6.0 移除了界面 ----------
    *
-   * 这一段之前完全没测。FR-15 的关键行为是：同一便笺改三次，
-   * 历史里应该有前两版（当前版不算历史），点某一版能回滚到那一版。
-   *
-   * 不通过 UI 点按钮而改走 IPC + 直接断言命令层，原因：
-   * 历史抽屉的入口按钮在编辑器工具栏深处，滚动位置不稳，
-   * 用坐标点很容易点歪，变成「测试自己不稳」而不是「功能有问题」。
-   * 回滚的确认框行为已经由 HistoryDrawer.test.tsx 的 14 条覆盖。
-   * 这里验证的是「历史真的存下来了、回滚真的生效」这条端到端链路。
-   */
-  const histList = await listNotes(cdp)
-  const target = (histList || []).find((n) => n.title && n.title.includes('会议纪要'))
-  if (target) {
+   * 抽屉已经删掉（理由见 PRD 16.2 与 release notes），但**数据仍在**：
+   * 每次覆盖前留旧版、保留最近 5 版。所以这里不再点界面，
+   * 改为直接验「底层还在工作」—— 命令仍可用、旧版仍能捞回。
+   * 如果哪天连"存旧版"也被删了，这条会红。 */
+  {
     const v1 = '历史版本验证 A 版'
-    const v2 = '历史版本验证 B 版'
-    const v3 = '历史版本验证 C 版（当前）'
-    await ipc(cdp, 'save_note', { id: target.id, content: v1 })
-    await sleep(300)
-    await ipc(cdp, 'save_note', { id: target.id, content: v2 })
-    await sleep(300)
-    await ipc(cdp, 'save_note', { id: target.id, content: v3 })
-    await sleep(300)
+    const v2 = '历史版本验证 B 版（当前）'
+    const seed = await ipc(cdp, 'create_note', { content: v1, color: null, allowEmpty: true })
+    if (seed?.ok) {
+      const id = seed.v.id
+      await ipc(cdp, 'save_note', { id, content: v2 })
+      const vers = await ipc(cdp, 'list_versions', { id })
+      const hasOld = (vers?.v || []).some((x) => (x.content || '').includes(v1))
+      log(hasOld, '覆盖前的内容被留成历史版本（界面已删，数据仍在）', hasOld ? '' : '旧版丢失')
 
-    const vers = await ipc(cdp, 'list_versions', { id: target.id })
-    const vlist = Array.isArray(vers?.v) ? vers.v : []
-    // 三次保存都落在合并窗口内，按设计**合并**，不会各留一版。
-    // 原来断言「至少 2 版」，那是窗口合并之前的行为 —— 那时每存一次留一版，
-    // 打一分钟能留几十版、翻五页全是同一句子的中间态。
-    // 见 db.rs 的 VERSION_MIN_GAP_MS 与 push_version。
-    //
-    // v0.3.3 起保留策略改成分层（近期密、远期疏），但**这个窗口的行为没变**：
-    // 3 分钟内的连续保存仍合并成一版。分层管的是"更早的版本留多少"，
-    // 不是"刚敲的几下要不要各留一条"。
-    //
-    // 只断言「没有各留一版」（<= 2）而不是「恰好 1 版」：这条便笺在前面
-    // 的编辑步骤里可能已经留下过窗口外的旧版，硬写 1 会因为无关的
-    // 上下文变化而假失败。
-    log(vlist.length <= 2, '窗口内连续保存被合并', `${vlist.length} 版（三次保存，不是三版）`)
-    // 合并时用最新内容覆盖同一行，所以留的是「这段时间最后的样子」——
-    // save() 推的是旧内容，v3 落盘时推的是 v2，故最后一版应是 B 版。
-    const mergedContent = vlist[0]?.content || ''
-    log(
-      mergedContent.includes('B 版'),
-      '合并后保留的是窗口内最后的样子',
-      JSON.stringify(mergedContent.slice(0, 40)),
-    )
-
-    // 历史里必须能找到 B 版，且不能是当前版
-    const hasB = vlist.some((v) => (v.content || '').includes(v2))
-    log(hasB, '历史中保留了上一版内容')
-
-    // 回滚到 B 版
-    const bVer = vlist.find((v) => (v.content || '').includes(v2))
-    if (bVer) {
-      const r = await ipc(cdp, 'restore_version', {
-        id: target.id,
-        content: bVer.content,
-      })
-      log(r?.ok === true, '回滚命令执行成功', r?.ok ? '' : String(r?.e).slice(0, 60))
-
-      const after = await ipc(cdp, 'get_note', { id: target.id })
-      const got = after?.v?.content || ''
-      log(got.includes(v2), '回滚后正文是 B 版内容', JSON.stringify(got.slice(0, 16)))
-
-      // 回滚不能把当前版弄丢 —— 它应该变成一条新的历史
-      const vers2 = await ipc(cdp, 'list_versions', { id: target.id })
-      const stillHasC = (vers2?.v || []).some((v) => (v.content || '').includes(v3))
-      log(stillHasC, '回滚前的当前版被保留为新历史', stillHasC ? '' : 'C 版丢失')
+      // 界面上不该再有入口了 —— 这条防止有人"好心"把它加回来却没过功能预算
+      const noBtn = await cdp.eval(
+        "![...document.querySelectorAll('button')].some(b => b.title === '历史版本')",
+      )
+      log(noBtn, '编辑区已无「历史版本」入口')
+    } else {
+      log(false, '历史版本数据校验：建便笺失败', '跳过')
     }
-  } else {
-    log(false, '历史版本：找不到目标便笺', '跳过')
   }
-
   /* ---------- 11.6 导出（FR-12）----------
    *
    * 导出走文件路径参数，不弹系统对话框（e2e 点不了原生对话框）。

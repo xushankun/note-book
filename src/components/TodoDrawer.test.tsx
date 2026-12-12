@@ -25,13 +25,6 @@ function labelsInOrder(container: HTMLElement): string[] {
   return Array.from(container.querySelectorAll('.todo-label')).map((el) => el.textContent ?? '')
 }
 
-/** jsdom 没有布局引擎，scrollHeight / clientHeight 恒为 0。
- *  「这一行有没有被截断」只能靠把这两个值设成想要的样子来验证。 */
-function clampAs(el: Element, scroll: number, client: number) {
-  Object.defineProperty(el, 'scrollHeight', { value: scroll, configurable: true })
-  Object.defineProperty(el, 'clientHeight', { value: client, configurable: true })
-}
-
 const LONG = '把会议室的白板擦干净并拍照发到群里，顺便确认下周三的评审会时间有没有改'
 
 describe('TodoDrawer 列表', () => {
@@ -140,55 +133,32 @@ describe('TodoDrawer 行内动作已撤掉', () => {
   })
 })
 
-describe('TodoDrawer 悬停看全文', () => {
-  it('被截断的行：悬停浮出全文气泡', () => {
+describe('TodoDrawer 长文字', () => {
+  /* v0.6.0 把「两行截断 + 自绘浮动气泡 + 滚动收起」换成了
+   * 「单行省略 + 原生 title」。这是量出来的决定：真实库 33 条待办里
+   * 只有 1 条超两行（2.7%），而为它挂了一整套定位/滚动/方向逻辑。
+   *
+   * 行为等价性靠两件事保证：全文始终在 DOM 里（只是视觉省略），
+   * 以及 title 等于全文（悬停能看到完整内容）。
+   */
+  it('全文留在 DOM 里，只是视觉上省略（不切字符串）', () => {
     const { container } = renderDrawer(`- [ ] ${LONG}`)
-    const row = container.querySelector('.todo-item')!
-    // 两行 13.5px/1.6 ≈ 43px，内容溢出了
-    clampAs(container.querySelector('.todo-label')!, 64, 43)
-
-    fireEvent.mouseOver(row)
-    const tip = screen.getByRole('tooltip')
-    expect(tip.textContent).toBe(LONG)
-    // 气泡位置按行算（fixed），不是固定在某个角落
-    expect(tip.getAttribute('style')).toContain('left')
+    expect(container.querySelector('.todo-label')?.textContent).toBe(LONG)
   })
 
-  it('装得下的行：悬停不弹（否则每个短待办都被同样的字盖一遍）', () => {
+  it('原生 title 就是全文 —— 悬停能看到完整内容', () => {
+    const { container } = renderDrawer(`- [ ] ${LONG}`)
+    expect(container.querySelector('.todo-label')?.getAttribute('title')).toBe(LONG)
+  })
+
+  it('短待办也有 title，但不影响布局（没有额外气泡元素）', () => {
     const { container } = renderDrawer('- [ ] 买菜')
-    const row = container.querySelector('.todo-item')!
-    clampAs(container.querySelector('.todo-label')!, 21, 21)
-
-    fireEvent.mouseOver(row)
-    expect(screen.queryByRole('tooltip')).toBeNull()
-  })
-
-  it('移开就收起', () => {
-    const { container } = renderDrawer(`- [ ] ${LONG}`)
-    const row = container.querySelector('.todo-item')!
-    clampAs(container.querySelector('.todo-label')!, 64, 43)
-
-    fireEvent.mouseOver(row)
-    expect(screen.getByRole('tooltip')).toBeTruthy()
-    fireEvent.mouseOut(row)
-    expect(screen.queryByRole('tooltip')).toBeNull()
-  })
-
-  it('列表滚动时收起（fixed 气泡不会跟着行走）', () => {
-    const { container } = renderDrawer(`- [ ] ${LONG}`)
-    const row = container.querySelector('.todo-item')!
-    clampAs(container.querySelector('.todo-label')!, 64, 43)
-
-    fireEvent.mouseOver(row)
-    expect(screen.getByRole('tooltip')).toBeTruthy()
-
-    /* v0.4.1：收起改由 useTip 统一监听 scroll（document 捕获阶段）承担，
-       不再在 .todo-list 上挂 onWheel —— wheel 只盖住鼠标滚轮，键盘翻页、
-       拖滚动条都收不起来。这里派发 scroll 才对应真实行为。 */
-    fireEvent.scroll(container.querySelector('.todo-list')!)
+    expect(container.querySelector('.todo-label')?.getAttribute('title')).toBe('买菜')
+    // 不该再有自绘气泡：那一层已经删了
     expect(screen.queryByRole('tooltip')).toBeNull()
   })
 })
+
 
 describe('TodoDrawer 进度条', () => {
   it('显示还剩几项', () => {

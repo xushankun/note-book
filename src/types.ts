@@ -13,7 +13,7 @@ export type ThemeMode = 'system' | 'light' | 'dark'
  *  写成模板字面量类型而不是裸 `string`：让 `'system'` 这类常量仍有
  *  字面量补全，同时允许任意 `custom:` 开头的值。
  */
-export type FontFamily = 'system' | 'yahei' | 'source' | 'kaiti' | 'dengxian' | (string & {})
+export type FontFamily = 'system' | 'yahei' | 'source' | 'kaiti' | 'dengxian'
 
 export interface Note {
   id: string
@@ -112,17 +112,6 @@ export interface BackupResult {
   noteCount: number
   sizeBytes: number
   integrityOk: boolean
-}
-
-/** 自导入字体。与 Rust 的 `FontEntry` 一一对应。 */
-export interface FontEntry {
-  id: string
-  /** 展示名，默认取文件名 */
-  name: string
-  /** 小写扩展名，不带点。决定 FontFace 的 format 参数 */
-  ext: string
-  size: number
-  addedAt: number
 }
 
 /** 自动备份现状。与 Rust 的 `BackupStatus` 一一对应。 */

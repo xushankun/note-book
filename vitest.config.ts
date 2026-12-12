@@ -49,13 +49,6 @@ export default defineConfig({
         'src/lib/sublabel.ts',
         'src/lib/version.ts',
         'src/lib/fonts.ts',
-        /* 字体安装探测。逻辑短但判定条件刁（栈解析 / 通用族剔除 /
-         * 拿不到 canvas 时返回 null 而不是 false），判错会直接给用户
-         * 一条假警告，所以按 lib 层的口径卡 100%。
-         * 真实的像素测量路径 jsdom 测不了，由 .shots/verify-v032.mjs
-         * 在 WebView2 里验。 */
-        'src/lib/fontDetect.ts',
-        'src/lib/fontLoader.ts',
         'src/lib/api.ts',
         /* 贴纸窗 label 的编解码。与 Rust 侧 window_policy 一一对应，
          * 编错会让贴纸去查一条不存在的便笺（表现为整窗空白），
@@ -99,11 +92,9 @@ export default defineConfig({
         /* 字体探测。判错会直接给用户一条假警告（"你装的字体没装"），
          * 所以按 lib 层的口径卡满 —— 包括那条"拿不到 canvas 上下文
          * 就返回 null"的兜底分支，它已经用 mock 测过。 */
-        'src/lib/fontDetect.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
         /* 字体加载器。分支多（空数据 / 解码失败 / 重入 / 已注册），
          * 正是那种"看起来都跑过了、其实关键分支没测"的地方。
          * 尤其重入那条：没有它测着，重复读文件的问题会一直潜伏。 */
-        'src/lib/fontLoader.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/api.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/stickerLabel.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
         'src/lib/appearance.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },

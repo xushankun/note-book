@@ -526,14 +526,20 @@ const main = async () => {
     const cs = label ? getComputedStyle(label) : null;
     return {
       acts: document.querySelectorAll('.todo-act').length,
-      clamp: cs ? cs.webkitLineClamp : null,
+      nowrap: cs ? cs.whiteSpace : null,
+      ellipsis: cs ? cs.textOverflow : null,
       labelW: label ? label.getBoundingClientRect().width : 0,
       rowW: rows[0] ? rows[0].getBoundingClientRect().width : 0,
       hasTitle: !!(rows[0] && rows[0].getAttribute('title')),
     };
   })()`)
   check('行内没有次要动作按钮', inline.acts === 0, `${inline.acts} 个`)
-  check('待办文字最多两行', inline.clamp === '2', String(inline.clamp))
+  // v0.6.0：两行截断改成单行省略（理由见 release notes）
+  check(
+    '待办文字单行省略',
+    inline.nowrap === 'nowrap' && inline.ellipsis === 'ellipsis',
+    `nowrap=${inline.nowrap} ellipsis=${inline.ellipsis}`,
+  )
   // 抽屉 400px 宽，扣掉 6px 内缩、15px 勾选框与 10px 间距，文字区应当接近整行；
   // 若还给动作按钮留了位，这个比例会明显偏小。
   check(
@@ -647,7 +653,16 @@ const main = async () => {
   }
   await cdp.shot('v032-5b-multiline')
 
-  /* ---------- 6. 字体区 ---------- */
+  /* ---------- 6. 字体设置（v0.6.0：只剩 5 个预设）----------
+   *
+   * 自导入整条路径已删（872 行源码 + 68 条测试，理由见 release notes 与 AGENTS.md）。
+   * 这里验的不再是「导入能不能用」，而是**删干净了没有**：
+   *  - 下拉只有 5 个预设，没有「已导入」分组；
+   *  - 没有导入按钮、没有字体列表容器；
+   *  - 没有「本机没装」警告块（探测代码已删，那个块不该再出现）。
+   *
+   * 「删了功能但留下空壳」是最容易漏的一种残留：用户看不出，
+   * 维护的人也看不出，直到某天有人以为它还在工作。 */
   console.log('\n--- 6. 字体设置 ---')
   await cdp.eval(`(() => {
     const b = [...document.querySelectorAll('button')].find(x => (x.title||'') === '设置' || x.title === '设置');
@@ -662,111 +677,29 @@ const main = async () => {
   const fontUI = await cdp.eval(`(() => {
     const sel = document.querySelector('.sel');
     if (!sel) return { err: 'no select' };
-    const groups = [...sel.querySelectorAll('optgroup')].map(g => g.label);
-    const btn = [...document.querySelectorAll('button')].find(b => b.textContent === '选择文件');
     return {
-      groups,
-      hasImportBtn: !!btn,
+      opts: [...sel.options].map(o => o.value),
+      groups: [...sel.querySelectorAll('optgroup')].map(g => g.label),
+      hasImportBtn: [...document.querySelectorAll('button')].some(b => b.textContent === '选择文件'),
       fontList: !!document.querySelector('.font-list'),
-      opts: [...sel.options].map(o => o.textContent),
+      warn: !!document.querySelector('.font-warn'),
     };
   })()`)
   if (fontUI.err) {
     check('字体设置区', false, fontUI.err)
   } else {
-    check('字体下拉有「内置」分组', fontUI.groups.includes('内置'), fontUI.groups.join(' / '))
-    check('导入按钮存在', fontUI.hasImportBtn)
-    // 没导入过字体时不该有空的列表容器
-    check('无字体时不显示空列表', fontUI.fontList === false)
-    check('预设选项齐全', fontUI.opts.length >= 5, `${fontUI.opts.length} 个选项`)
+    check(
+      '字体下拉正好 5 个预设',
+      fontUI.opts.length === 5 &&
+        ['system', 'yahei', 'dengxian', 'source', 'kaiti'].every((v) => fontUI.opts.includes(v)),
+      fontUI.opts.join(' / '),
+    )
+    check('没有「已导入」分组（自导入已移除）', !fontUI.groups.includes('已导入'), fontUI.groups.join(' / '))
+    check('没有导入按钮', !fontUI.hasImportBtn)
+    check('没有字体列表容器', fontUI.fontList === false)
+    check('没有「本机未装」警告块', fontUI.warn === false)
   }
   await cdp.shot('v032-6-fonts')
-
-  /* ---------- 6b. 字体探测：真的能测出本机有没有某个字体 ----------
-   *
-   * 这段只能在真 WebView2 里跑 —— jsdom 没有 canvas 布局引擎，
-   * 单测那边是靠假 canvas 验逻辑，这里验的是「浏览器真的按宽度区分出来了」。
-   */
-  console.log('\n--- 6b. 字体探测 ---')
-  const detect = await cdp.eval(`(async () => {
-    // 直接调用应用里那份探测代码，不再在这里抄一遍。
-    // 抄一份的后果是踩过的：源码里族名加引号的修复没有同步到脚本，
-    // 脚本继续把哨兵名当裸标识符写进 font 简写，被浏览器静默丢弃，
-    // 两次测量都落在默认字体上 —— 于是「微软雅黑未安装」这种假故障
-    // 在修好产品代码之后仍然报红。验的必须是被测对象本身。
-    if (typeof __nbHasLocalFont !== 'function') return { err: '探测器未暴露' };
-    const r = (f) => __nbHasLocalFont(f);
-    return {
-      ghost: r('绝对不存在的字体名-zzz-999'),
-      yahei: r('Microsoft YaHei'),
-      kaiti: r('LXGW WenKai'),
-      source: r('Source Han Sans SC'),
-      sys: r('Segoe UI'),
-    };
-  })()`)
-
-  if (detect.err) {
-    check('字体探测可用', false, detect.err)
-  } else {
-    // 这四种返回值的含义要分开看：
-    //   false —— 确定没装；true —— 确定装了；null —— 测不了，不表态。
-    // 全部返回 null 是最危险的一种「绿」：提示不会出现、下拉也不加字，
-    // 看着一切正常，其实探测链路整个是断的。所以要显式断言「至少能表态」。
-    check(
-      '探测器能对本机字体给出结论',
-      detect.ghost === false && detect.yahei === true,
-      `幽灵=${detect.ghost} 微软雅黑=${detect.yahei}`,
-    )
-
-    // 两档预设：只记录实测结论，不做真假断言 —— 跑测试的机器装没装都有可能
-    const verdict = (v) => (v === true ? '已装' : v === false ? '未装' : '测不了')
-    console.log(
-      `  实测：霞鹜文楷 ${verdict(detect.kaiti)}` +
-        ` / 思源黑体 ${verdict(detect.source)}` +
-        ` / Segoe UI ${verdict(detect.sys)}`,
-    )
-
-    // 页面上的提示必须与实测一致：这是「探测 → 界面」这条链路是否接对了的验证
-    const ui = await cdp.eval(`(async () => {
-      const sel = document.querySelector('.sel');
-      if (!sel) return { err: 'no select' };
-      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
-      // 切到霞鹜文楷，看提示出不出来
-      setter.call(sel, 'kaiti');
-      sel.dispatchEvent(new Event('change', { bubbles: true }));
-      await new Promise(r => setTimeout(r, 600));
-      const warn = document.querySelector('.font-warn');
-      const opt = [...sel.options].find(o => o.value === 'kaiti');
-      return {
-        warnShown: !!warn,
-        warnText: warn ? warn.textContent : null,
-        optText: opt ? opt.textContent : null,
-      };
-    })()`)
-
-    if (ui.err) {
-      check('字体提示联动', false, ui.err)
-    } else {
-      const installed = detect.kaiti === true
-      check(
-        '提示是否出现与实测一致',
-        ui.warnShown === !installed,
-        `实测${installed ? '已装' : '未装'}，提示${ui.warnShown ? '出现' : '未出现'}`,
-      )
-      if (ui.warnShown) {
-        check('提示里写明了字体名', (ui.warnText || '').includes('霞鹜文楷'))
-        check('提示里给了下载地址', (ui.warnText || '').includes('github.com'))
-        check('提示里有导入入口', (ui.warnText || '').includes('导入'))
-      }
-      // 下拉文案也要跟着实测走，不能永远挂着「需自行安装」
-      check(
-        '下拉文案与实测一致',
-        installed ? !(ui.optText || '').includes('需自行安装') : (ui.optText || '').includes('需自行安装'),
-        JSON.stringify(ui.optText),
-      )
-    }
-    await cdp.shot('v032-6b-font-detect')
-  }
 
   /* ---------- 汇总 ---------- */
   console.log('\n========== 汇总 ==========')

@@ -22,7 +22,7 @@ import {
   prefersDarkNow,
 } from '../lib/appearance'
 import type { Appearance } from '../lib/appearance'
-import type { FontSize, ThemeMode } from '../types'
+import type { FontFamily, FontSize, ThemeMode } from '../types'
 
 /** 后端给的是裸字符串，这里是唯一把它收窄成前端联合类型的地方。
  *
@@ -35,6 +35,21 @@ function asTheme(v: string | undefined): ThemeMode {
 
 function asFontSize(v: string | undefined): FontSize {
   return v === 'sm' || v === 'lg' ? v : 'md'
+}
+
+/**
+ * 字体标识收敛。
+ *
+ * v0.6.0 移除了自导入字体，`FontFamily` 从"任意字符串"收窄成 5 个字面量。
+ * 但**旧数据库里可能还留着 `custom:xxx`**（用户之前导入过字体，后来功能删了）：
+ * 直接断言会得到一个已经不存在的字体名，浏览器静默回退 —— 表现为"设置里
+ * 选的那个字体不见了"，而设置页的下拉根本显示不出这个值。
+ * 所以这里把认不出的一律收敛成 `system`，让界面与行为一致。
+ */
+function asFontFamily(v: string | undefined): FontFamily {
+  return v === 'yahei' || v === 'source' || v === 'kaiti' || v === 'dengxian'
+    ? v
+    : 'system'
 }
 
 /** 从命令返回的宽松 JSON 里取出外观。
@@ -52,7 +67,7 @@ export function appearanceFrom(raw: {
     {
       theme: asTheme(raw?.theme),
       fontSize: asFontSize(raw?.fontSize),
-      fontFamily: raw?.fontFamily || 'system',
+      fontFamily: asFontFamily(raw?.fontFamily),
     },
     prefersDarkNow(),
   )

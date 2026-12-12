@@ -1,19 +1,21 @@
-/** 字体栈。设置里存的是标识，这里映射成完整 CSS font-family。
+/**
+ * 字体栈：设置里存的是标识，这里映射成完整的 CSS font-family。
  *
- *  **预设为什么只是字体栈**：
- *  它们引用的是用户机器上**可能已经装着**的字体。没装时浏览器静默回退
- *  到系统字体 ——不报错、不提示，看起来就是"设置没生效"。所以从 v0.3.2
- *  起补了「自导入」这条路径（见下方 `custom:` 前缀与 lib/fontLoader.ts）：
- *  用户把自己的字体文件交进来，注册成真正的 `FontFace`，
- *  这时"选的字体确实在用"才有保证。
+ * **v0.6.0 起移除了「自导入字体」整条路径**（原 872 行：`fontDetect` 探测、
+ * `fontLoader` 注册 FontFace、`fonts.rs` 落盘、设置页的导入/删除/未安装提示）。
  *
- *  从 v0.3.3 起再加一层：预设里那些 Windows 不预装的（思源黑体、霞鹜文楷），
- *  设置页会真的探测本机有没有，没有就当场说「已回退到系统字体」并给出装法，
- *  而不是只在下拉里写一句「需自行安装」等用户自己去发现没生效。
+ * 理由记在这里，免得下次又有人觉得"加个字体导入不费事"：
  *
- *  **每个栈都留了兜底**：
- *  用户没装前面那个，浏览器往后找，最终落到系统 UI 字体。
- *  兜底本身照旧保留 —— 提提示是为了让用户知情，不是为了让他没法记事。
+ *  1. **它让产品往错误的方向长**。红线 5 是「不改设置也能用完」，而字体的整套
+ *     设计（探测本机缺哪个 → 提示去下载 → 导入文件 → 50MB 校验 → 未加载标记）
+ *     都在要求用户先配置。一个记事本为什么要求用户装字体？
+ *  2. **成本与差异化功能相当，但价值不对等**。那 872 行源码 + 68 条测试，
+ *     和贴纸窗（961 行，产品的真正卖点）是一个量级。
+ *  3. **唯一真实用户从未用过**：`fontFamily = system`，字体目录都不存在。
+ *
+ * 保留的部分成本几乎为零：预设就是几个 CSS 值，浏览器找不到时静默回退到
+ * 系统字体。**不探测、不提示、不要求安装** —— 选错了也只是"看起来没变化"，
+ * 不会报错，也不会挡住记事。
  */
 
 export const FONT_STACKS: Record<string, string> = {
@@ -38,146 +40,31 @@ export const FONT_STACKS: Record<string, string> = {
     "'DengXian', 'Microsoft YaHei', system-ui, sans-serif",
 }
 
-/** 设置面板里展示的名字与说明。顺序即展示顺序。
+/**
+ * 设置面板里展示的名字与说明。顺序即展示顺序。
  *
- *  `optional` 标记「不保证本机有」的那几档：Windows 不预装思源黑体与霞鹜文楷，
- *  选中它们时浏览器会静默回退。有这个标记，设置页才能去探测安装状态、
- *  并在真的回退时把话说清楚（见 lib/fontDetect.ts）。
- *  雅黑/等线/系统默认是 Windows 自带的，不需要探测 —— 探了也只是白花时间，
- *  而且万一探错（画布测量在极老环境下拿不到上下文）会误报一个不存在的问题。
- *
- *  `hint` 只写**字体本身的特征**，不写安装状态。状态由探测结果追加
- *  （见 SettingsDrawer 里的 tail 计算）：写死成「需自行安装」的话，
- *  用户装完之后这句话就成了假消息。
- *  这也顺带避免了一个显示问题：hint 为空时内置的「思源黑体」与
- *  已导入同名字体在下拉里完全无法区分。
+ * `hint` 只写**字体本身的特征**，不写安装状态：写死成「需自行安装」的话，
+ * 用户装完之后这句话就成了假消息。而既然不再探测，就不该在界面上对
+ * "本机有没有装"下任何结论 —— 说了也验不了。
  */
-export const FONT_OPTIONS: Array<{
-  v: string
-  label: string
-  hint: string
-  optional?: boolean
-}> = [
+export const FONT_OPTIONS: Array<{ v: string; label: string; hint: string }> = [
   { v: 'system', label: '系统默认', hint: '与 Windows 界面一致' },
   { v: 'yahei', label: '微软雅黑', hint: '自带 · 字形饱满' },
   { v: 'dengxian', label: '等线', hint: '自带 · 笔画偏细' },
-  { v: 'source', label: '思源黑体', hint: '开源 · 字形均匀', optional: true },
-  { v: 'kaiti', label: '霞鹜文楷', hint: '开源 · 手写感', optional: true },
+  { v: 'source', label: '思源黑体', hint: '开源 · 字形均匀' },
+  { v: 'kaiti', label: '霞鹜文楷', hint: '开源 · 手写感' },
 ]
-
-/** CSS 的通用族名。它们永远「可用」，不算某一款具体字体。 */
-const GENERIC_FAMILIES = new Set([
-  'sans-serif',
-  'serif',
-  'monospace',
-  'cursive',
-  'fantasy',
-  'system-ui',
-  'ui-monospace',
-  // -apple-system 是 macOS 的别名，在 Windows 上不解析成任何具体字体。
-  // 当成通用族处理，免得探测时把它报成"本机已装"。
-  '-apple-system',
-])
-
-/** 把 CSS font-family 栈拆成族名列表：去引号、去空项、**丢掉通用族**。
- *
- *  为什么必须丢通用族：判断「本机实际用哪一款渲染」是从头找第一个能用的。
- *  栈尾的 `sans-serif` 永远能用，留着它只会让查找永远在最后一项命中，
- *  测不出前面几款是否真的回退了。
- */
-export function familiesOf(stack: string): string[] {
-  const out: string[] = []
-  let buf = ''
-  let quote = ''
-
-  const flush = () => {
-    const name = buf.trim()
-    buf = ''
-    if (!name) return
-    if (GENERIC_FAMILIES.has(name.toLowerCase())) return
-    out.push(name)
-  }
-
-  for (const ch of stack) {
-    if (quote) {
-      if (ch === quote) quote = ''
-      else buf += ch
-    } else if (ch === '"' || ch === "'") {
-      quote = ch
-    } else if (ch === ',') {
-      flush()
-    } else {
-      buf += ch
-    }
-  }
-  flush()
-  return out
-}
 
 /** 等宽字体栈。快捷键标签、路径、代码用，不跟用户设置走。 */
 export const FONT_MONO =
   "ui-monospace, 'Cascadia Code', 'Cascadia Mono', Consolas, 'Courier New', monospace"
 
-/* ---------- 自导入字体 ---------- */
-
-/** 自导入字体在 `FontFamily` 里的前缀。
+/**
+ * 把字体标识翻译成可直接写进 CSS 的 font-family 值。
  *
- *  用一个可辨识的前缀而不是裸 id：`system` 之类预设名和字体 id 混在
- *  同一个字段里，光靠"不在 FONT_STACKS 里"来判断是否自定义太脆 ——
- *  预设增删一次就可能把某个 id 误判成预设。
- */
-export const CUSTOM_PREFIX = 'custom:'
-
-export function isCustomFont(f: string | undefined | null): boolean {
-  return !!f && f.startsWith(CUSTOM_PREFIX)
-}
-
-export function customFontId(f: string): string {
-  return f.slice(CUSTOM_PREFIX.length)
-}
-
-export function customFontValue(id: string): string {
-  return `${CUSTOM_PREFIX}${id}`
-}
-
-/** 注册到 document.fonts 时用的 family 名。
- *
- *  加前缀是为了不和用户已装的同名系统字体打架：`FontFace` 注册的名字
- *  若与系统字体同名，浏览器行为是"两者都能匹配"，最终用哪个不确定 ——
- *  表现为"同一个设置，有时生效有时不生效"。
- */
-export function customFamilyName(id: string): string {
-  return `nb-custom-${id}`
-}
-
-/** 把字体标识翻译成可直接写进 CSS 的 font-family 值。
- *
- *  这是**唯一**应该用来取字体栈的出口：`FONT_STACKS[family]` 只认预设，
- *  自导入的字体会拿到 undefined 然后静默回退系统字体 —— 那正是
- *  「导入成功但看起来没变」的成因。
+ * 这是**唯一**该用来取字体栈的出口：未知标识一律回退系统栈，
+ * 不抛错、不空串 —— 一个认不出的字体名不该让界面变成默认 serif。
  */
 export function fontStackFor(family: string | undefined): string {
-  if (isCustomFont(family)) {
-    // 自导入字体后面仍挂系统栈兜底：字体文件只覆盖它包含的字形，
-    // 缺字时浏览器按栈往后找，不会出现豆腐块。
-    return `'${customFamilyName(customFontId(family!))}', ${FONT_STACKS['system']}`
-  }
   return FONT_STACKS[family ?? 'system'] ?? FONT_STACKS['system']!
-}
-
-/** 后端扩展名 → FontFace 的 format 提示。
- *
- *  format 只是给浏览器的**优化提示**，写错不会导致失败（浏览器会自己嗅探），
- *  但写对能让它在解码前就跳过不支持的源。
- */
-export function formatHint(ext: string): string {
-  const m: Record<string, string> = {
-    woff2: 'woff2',
-    woff: 'woff',
-    ttf: 'truetype',
-    otf: 'opentype',
-    // .ttc 是字体集合，CSS 层面仍按 truetype 处理（字体名决定取哪一款）
-    ttc: 'truetype',
-  }
-  return m[ext.toLowerCase()] ?? 'truetype'
 }

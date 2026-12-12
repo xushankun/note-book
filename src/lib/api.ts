@@ -6,7 +6,6 @@ import type {
   BackupResult,
   BackupStatus,
   ColorKey,
-  FontEntry,
   ImportReport,
   Note,
   NoteSummary,
@@ -17,7 +16,6 @@ import type {
   StickerToggle,
   UpdateCheck,
   UsageSummary,
-  VersionItem,
 } from '../types'
 
 export const api = {
@@ -90,11 +88,9 @@ export const api = {
   /** 提醒到点：让托盘图标闪几下（约 5 秒）。只负责闪，去重与通知在前端。 */
   blinkTray: () => invoke<void>('blink_tray'),
 
-  // 历史
-  listVersions: (id: string) => invoke<VersionItem[]>('list_versions', { id }),
-
-  restoreVersion: (id: string, content: string) =>
-    invoke<void>('restore_version', { id, content }),
+  /* 历史版本：v0.6.0 移除了界面（见 App.tsx 里的说明），前端不再封装
+   * `list_versions` / `restore_version`。**后端命令保留**，旧版数据也仍在库里，
+   * 需要时可以直接调用命令或查 sqlite 捞回来 —— 删的只是那个从未被用过的抽屉。 */
 
   // 设置
   getSettings: () => invoke<Settings>('get_settings'),
@@ -141,22 +137,6 @@ export const api = {
   checkpointWal: () => invoke<void>('checkpoint_wal'),
 
   revealDataDir: () => invoke<void>('reveal_data_dir'),
-
-  // ---------- 自导入字体 ----------
-
-  listFonts: () => invoke<FontEntry[]>('list_fonts'),
-
-  importFont: (path: string) => invoke<FontEntry>('import_font', { path }),
-
-  /**
-   * 读字体字节，供 `new FontFace()` 注册。
-   *
-   * Tauri 的二进制通道会把 `Vec<u8>` 还原成 `ArrayBuffer`（不是 number[]），
-   * 所以这里直接标成 ArrayBuffer —— 交给 FontFace 正好不用转换。
-   */
-  readFont: (id: string) => invoke<ArrayBuffer>('read_font', { id }),
-
-  removeFont: (id: string) => invoke<void>('remove_font', { id }),
 
   appInfo: () => invoke<AppInfo>('app_info'),
 

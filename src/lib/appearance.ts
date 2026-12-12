@@ -25,7 +25,8 @@ export interface Appearance {
   theme: 'light' | 'dark'
   fontSize: string
   /** 已解析成可直接写进 CSS 的字体栈，而不是设置里的标识。
-   *  解析放在这里做，是为了让两个窗口都对「custom:xxx 该怎么翻译」有同一答案。 */
+   *  解析放在这里做，是为了让两个窗口都对「同一个字体标识」给出同一答案 ——
+   *  否则主窗与贴纸窗可能各自翻译出不同的栈。 */
   fontFamily: string
 }
 

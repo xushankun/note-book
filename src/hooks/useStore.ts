@@ -4,7 +4,6 @@ import { useCallback, useEffect, useMemo, useReducer, useRef } from 'react'
 import type {
   AppInfo,
   ColorKey,
-  FontEntry,
   FontSize,
   Note,
   NoteSummary,
@@ -14,7 +13,6 @@ import type {
 import { api } from '../lib/api'
 import { prefersDarkNow, resolveTheme } from '../lib/appearance'
 import { fontStackFor } from '../lib/fonts'
-import { useFontLoader } from '../lib/fontLoader'
 
 export type FilterColor = ColorKey | 'none' | null
 
@@ -26,13 +24,11 @@ export interface State {
   info: AppInfo | null
   trash: NoteSummary[]
   /** 用户自导入的字体（不含内置预设）。首启装载，导入/删除后同步。 */
-  fonts: FontEntry[]
 
   /* 查询与筛选 */
   query: string
   filterColor: FilterColor
   /** 只看设了提醒的便笺。PRD FR-09.7；纯展示过滤，不改查询。 */
-  onlyRemind: boolean
 
   /* UI */
   loading: boolean // 首次加载
@@ -55,11 +51,9 @@ type Action =
   | { type: 'saveState'; state: State['saveState']; error?: string | null; at?: number }
   | { type: 'query'; query: string }
   | { type: 'filterColor'; color: FilterColor }
-  | { type: 'onlyRemind'; on: boolean }
   | { type: 'settings'; settings: Settings }
   | { type: 'info'; info: AppInfo }
   | { type: 'trash'; items: NoteSummary[] }
-  | { type: 'fonts'; items: FontEntry[] }
   | { type: 'toast'; title: string; body?: string }
   | { type: 'closeToast' }
   | { type: 'undo'; note: { id: string; title: string } | null }
@@ -82,10 +76,8 @@ export const INITIAL: State = {
   },
   info: null,
   trash: [],
-  fonts: [],
   query: '',
   filterColor: null,
-  onlyRemind: false,
   loading: true,
   switching: false,
   saveState: 'idle',
@@ -124,16 +116,12 @@ export function storeReducer(s: State, a: Action): State {
       return { ...s, query: a.query }
     case 'filterColor':
       return { ...s, filterColor: a.color }
-    case 'onlyRemind':
-      return { ...s, onlyRemind: a.on }
     case 'settings':
       return { ...s, settings: a.settings }
     case 'info':
       return { ...s, info: a.info }
     case 'trash':
       return { ...s, trash: a.items }
-    case 'fonts':
-      return { ...s, fonts: a.items }
     case 'toast':
       return { ...s, toast: { id: ++toastSeq, title: a.title, body: a.body } }
     case 'closeToast':
@@ -148,40 +136,14 @@ export function storeReducer(s: State, a: Action): State {
 export function useStore() {
   const [state, dispatch] = useReducer(storeReducer, INITIAL)
 
-  /* ---------- 自导入字体 ----------
-   *
-   * 这里是「注册字体」的唯一入口：列表从后端拉来，交给加载器注册成
-   * FontFace。返回的 ready 是 Set，它的**引用**变化才代表"有新字体就绪"，
-   * 下面的字体 effect 靠这个引用变化重新应用一次栈。
-   */
-  const fontLoader = useFontLoader(state.fonts)
-  const { ready: fontsReady, register: registerFont, forget: forgetFont } = fontLoader
-
-  /** 拉一次字体列表。首启、导入、删除后都走这里，避免三处各写一份。 */
-  const reloadFonts = useCallback(async () => {
-    try {
-      dispatch({ type: 'fonts', items: await api.listFonts() })
-    } catch {
-      // 字体列表读不到不该阻塞主流程：退化成"只有内置预设"仍可正常记事。
-      // 这里刻意不 toast —— 用户打开应用是为了记事，不是来排查字体目录。
-    }
-  }, [])
-
   /* ---------- 首启 ---------- */
   useEffect(() => {
     let alive = true
     ;(async () => {
       try {
-        // 字体列表和便笺数据并行拉：字体注册是异步的（要等文件解码），
-        // 串行会让首屏多等一个来回。
-        const [settings, info, fonts] = await Promise.all([
-          api.getSettings(),
-          api.appInfo(),
-          api.listFonts().catch(() => [] as FontEntry[]),
-        ])
+        const [settings, info] = await Promise.all([api.getSettings(), api.appInfo()])
         const notes = await api.listNotes('', null, false)
         if (!alive) return
-        dispatch({ type: 'fonts', items: fonts })
         dispatch({ type: 'boot', notes, settings, info })
         // 首屏选中第一条，避免右侧空白
         if (notes.length > 0 && notes[0]) {
@@ -202,17 +164,13 @@ export function useStore() {
   const reload = useCallback(async () => {
     const my = ++reqSeq.current
     try {
-      const all = await api.listNotes(state.query, state.filterColor, false)
-      // 「只看有提醒」在客户端过滤：后端查询不变，不为一次点击加一个命令参数。
-      // 已触发与已错过的也算「有提醒」—— 用户找的是「我给它设过提醒的那几条」，
-      // 而不是「还没响的」。
-      const notes = state.onlyRemind ? all.filter((n) => n.remindAt !== null) : all
+      const notes = await api.listNotes(state.query, state.filterColor, false)
       // 丢弃过期响应，避免快速输入时列表闪回旧结果
       if (my === reqSeq.current) dispatch({ type: 'notes', notes })
     } catch (e) {
       dispatch({ type: 'toast', title: '列表加载失败', body: String(e) })
     }
-  }, [state.query, state.filterColor, state.onlyRemind])
+  }, [state.query, state.filterColor])
 
   useEffect(() => {
     if (state.loading || state.fatal) return
@@ -277,7 +235,7 @@ export function useStore() {
     document.documentElement.style.setProperty('--font-body', stack)
     // ready 进依赖：字体异步加载完的那一刻要重新应用一次，
     // 否则用户选中的自定义字体永远停在「还没就绪」时的回退栈上。
-  }, [state.settings.fontFamily, fontsReady])
+  }, [state.settings.fontFamily])
 
   /* ---------- 侧栏宽 ---------- */
   useEffect(() => {
@@ -302,7 +260,6 @@ export function useStore() {
     () => ({
       setQuery: (query: string) => dispatch({ type: 'query', query }),
       setFilterColor: (color: FilterColor) => dispatch({ type: 'filterColor', color }),
-      setOnlyRemind: (on: boolean) => dispatch({ type: 'onlyRemind', on }),
       toast: (title: string, body?: string) => dispatch({ type: 'toast', title, body }),
       closeToast: () => dispatch({ type: 'closeToast' }),
       setUndo: (note: { id: string; title: string } | null) => dispatch({ type: 'undo', note }),
@@ -316,35 +273,12 @@ export function useStore() {
       setSettings: (settings: Settings) => dispatch({ type: 'settings', settings }),
       setInfo: (info: AppInfo) => dispatch({ type: 'info', info }),
       setTrash: (items: NoteSummary[]) => dispatch({ type: 'trash', items }),
-      setFonts: (items: FontEntry[]) => dispatch({ type: 'fonts', items }),
-      /**
-       * 导入字体：后端落盘 → 刷新列表 → **立刻注册**。
-       *
-       * 注册必须在这里做而不是等列表 effect：用户点完「导入」就要看到
-       * 这个字体出现在下拉框里并且能选中生效，等下一轮 effect 才注册
-       * 会让「选中了但没变化」这件事出现一个可感知的窗口。
-       */
-      importFont: async (path: string) => {
-        const entry = await api.importFont(path)
-        await reloadFonts()
-        await registerFont(entry.id, entry.ext)
-        return entry
-      },
-      removeFont: async (id: string) => {
-        await api.removeFont(id)
-        forgetFont(id)
-        await reloadFonts()
-      },
-      /** 首启之外的补拉（比如备份恢复后字体目录被换掉）。 */
-      reloadFonts,
       setFatal: (error: string) => dispatch({ type: 'fatal', error }),
     }),
-    // registerFont/forgetFont/reloadFonts 都是稳定引用（useCallback 或纯闭包），
-    // 放进来是为了满足 lint 的完整性检查，不会造成额外重渲染。
-    [reload, reloadFonts, registerFont, forgetFont],
+    [reload],
   )
 
-  return { state, actions, dispatch, fontsReady }
+  return { state, actions, dispatch }
 }
 
 export type Store = ReturnType<typeof useStore>

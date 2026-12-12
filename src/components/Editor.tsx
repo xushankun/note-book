@@ -1,7 +1,7 @@
 /** 右侧编辑区。PRD FR-02/FR-03/FR-07/FR-08：
  *  - 无保存按钮，正文变化即触发自动保存
  *  - 待办面板与正文双向联动（面板走右侧抽屉，见 TodoDrawer）
- *  - 颜色、置顶、提醒、历史、删除都在顶部工具条
+ *  - 颜色、置顶、提醒、删除都在顶部工具条
  */
 
 import { useEffect, useMemo, useRef } from 'react'
@@ -20,7 +20,6 @@ import {
 import {
   IconBell,
   IconClock,
-  IconHistory,
   IconPin,
   IconPinOff,
   IconTodoList,
@@ -36,7 +35,6 @@ interface Props {
   onTogglePin: () => void
   onPickColor: (c: ColorKey | null) => void
   onRemind: (anchor: DOMRect) => void
-  onHistory: () => void
   onDelete: () => void
   onToggleTodos: () => void
   /** 待办抽屉是否展开。用来给按钮上「on」态。 */
@@ -117,7 +115,6 @@ export function Editor({
   onTogglePin,
   onPickColor,
   onRemind,
-  onHistory,
   onDelete,
   onToggleTodos,
   todosOpen,
@@ -430,9 +427,6 @@ export function Editor({
                 {todos.filter((t) => !t.done).length || '✓'}
               </span>
             )}
-          </button>
-          <button className="icon-btn" title="历史版本" onClick={onHistory}>
-            <IconHistory />
           </button>
           <button className="icon-btn" title="删除（可撤销）" onClick={onDelete}>
             <IconTrash />

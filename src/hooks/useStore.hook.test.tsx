@@ -180,26 +180,6 @@ describe('useStore 首启', () => {
 })
 
 describe('useStore 列表重载与过期响应', () => {
-  it('「只看有提醒」在客户端过滤，已触发与已错过也算', async () => {
-    api.listNotes.mockResolvedValue([
-      summary('n1', { remindAt: 111, remindState: 'pending' }),
-      summary('n2'),
-      summary('n3', { remindAt: 222, remindState: 'fired' }),
-      summary('n4', { remindAt: 333, remindState: 'missed' }),
-    ])
-    const { result } = await boot()
-    await waitFor(() => expect(result.current.state.notes.length).toBe(4))
-
-    act(() => result.current.actions.setOnlyRemind(true))
-    await waitFor(() =>
-      expect(result.current.state.notes.map((n) => n.id)).toEqual(['n1', 'n3', 'n4']),
-    )
-    // 过滤在前端做：后端查询参数不能因为这次点击而变化
-    expect(api.listNotes).toHaveBeenLastCalledWith('', null, false)
-
-    act(() => result.current.actions.setOnlyRemind(false))
-    await waitFor(() => expect(result.current.state.notes.length).toBe(4))
-  })
 
 
   it('快速连续改搜索词时，慢的旧响应不能覆盖新结果', async () => {

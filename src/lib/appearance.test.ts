@@ -75,18 +75,11 @@ describe('resolveAppearance', () => {
   })
 
   it('system 主题按传入的偏好折算', () => {
-    const base = { theme: 'system' as const, fontSize: 'md' as const, fontFamily: 'system' }
+    const base = { theme: 'system' as const, fontSize: 'md' as const, fontFamily: 'system' as const }
     expect(resolveAppearance(base, true).theme).toBe('dark')
     expect(resolveAppearance(base, false).theme).toBe('light')
   })
 
-  it('自定义字体翻成带前缀的 family 名', () => {
-    const a = resolveAppearance(
-      { theme: 'light', fontSize: 'md', fontFamily: 'custom:abc123' },
-      false,
-    )
-    expect(a.fontFamily).toContain('nb-custom-abc123')
-  })
 })
 describe('prefersDarkNow', () => {
   it('系统深色时返回 true', () => {

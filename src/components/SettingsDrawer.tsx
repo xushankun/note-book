@@ -3,14 +3,13 @@
  *  - 明确写出「与网页原型的差异」，不隐藏降级
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { save as saveDialog, open as openDialog } from '@tauri-apps/plugin-dialog'
 import { api } from '../lib/api'
 import { fmtAge, stampName } from '../lib/text'
 import type { BackupStatus, FontFamily, FontSize, ThemeMode, UsageSummary } from '../types'
-import { FONT_OPTIONS, customFamilyName, customFontValue } from '../lib/fonts'
+import { FONT_OPTIONS } from '../lib/fonts'
 import { usageLine } from '../lib/usageText'
-import { PRESET_HELP, detectablePresets, presetAvailable } from '../lib/fontDetect'
 import type { Store } from '../hooks/useStore'
 import { Drawer, InfoTip, Row, Seg } from './Overlays'
 import { IconDownload, IconFolder, ICON } from './icons'
@@ -35,12 +34,8 @@ interface Props {
 }
 
 export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Props) {
-  const { state, actions, fontsReady } = store
+  const { state, actions } = store
   const { settings, info } = state
-  // 兜底：字体相关字段都是后加的，测试里的假 store 老快照没有它们。
-  // 缺了就退化成「只有内置预设」，不该整页白屏。
-  const fonts = state.fonts ?? []
-  const readyFonts = fontsReady ?? new Set<string>()
   const [busy, setBusy] = useState<string | null>(null)
   /** 自动备份现状。挂载时读一次，备份/恢复后再刷新。 */
   const [bk, setBk] = useState<BackupStatus | null>(null)
@@ -60,19 +55,6 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
   useEffect(() => {
     reloadUsage()
   }, [reloadUsage])
-
-  /* 预设字体的本机可用性。
-   *
-   * 只在挂载时探一次：字体安装状态在一次会话里不会变（用户装完字体
-   * 得重开应用才可能被 WebView 看见），每次渲染都测纯属浪费。
-   * 用 useMemo 而不是 useState + effect：探测是同步的，没有"过程中的空值"
-   * 这一说，放 state 只会多一轮渲染、多一次闪烁。
-   */
-  const presetOk = useMemo(() => {
-    const out: Record<string, boolean | null> = {}
-    for (const k of detectablePresets()) out[k] = presetAvailable(k)
-    return out
-  }, [])
 
   // 设置从后端回填后（比如打开抽屉时刷新），把输入框同步成真实值。
   // 只跟 settings 走，不跟 draft 走，否则用户输入会被自己覆盖。
@@ -124,47 +106,6 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
       setShortcutDraft(settings.globalShortcut)
     } finally {
       setBusy(null)
-    }
-  }
-
-  /* ---------- 自导入字体 ---------- */
-
-  /** 选文件 → 导入 → 切换过去。
-   *
-   *  导入完直接切到它：用户费劲导一个字体进来，目的就是用它。
-   *  让他再回下拉框里找一次是多余的步骤。
-   */
-  const importFont = async () => {
-    setBusy('font')
-    try {
-      const path = await openDialog({
-        title: '选择字体文件',
-        multiple: false,
-        filters: [{ name: '字体文件', extensions: ['ttf', 'otf', 'woff', 'woff2', 'ttc'] }],
-      })
-      if (!path || typeof path !== 'string') return
-
-      const entry = await actions.importFont(path)
-      await patch({ fontFamily: customFontValue(entry.id) })
-      actions.toast(`已导入「${entry.name}」`, '已切换到这个字体')
-    } catch (e) {
-      actions.toast('字体导入失败', String(e))
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  const removeFont = async (f: { id: string; name: string }) => {
-    try {
-      await actions.removeFont(f.id)
-      // 删掉的正是当前在用的那一档 → 退回系统默认，
-      // 否则设置里会留一个指向已删除字体的值（界面静默回退，看起来像坏了）
-      if (settings.fontFamily === customFontValue(f.id)) {
-        await patch({ fontFamily: 'system' })
-      }
-      actions.toast(`已删除「${f.name}」`)
-    } catch (e) {
-      actions.toast('删除失败', String(e))
     }
   }
 
@@ -312,103 +253,27 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
             onChange={(v) => void patch({ fontSize: v })}
           />
         </Row>
-        {/* 「字体」这一行右侧是 max-width:230px 的下拉框，留给标签的只有
-            一百来像素 —— "同时作用于界面与正文" 刚好卡在折两行的临界值上，
-            折了之后左边的文字块比右边的控件高，两者在一条基线上就别扭。
-            这句说明本身也属于"看一次就够了"，收进圆感叹号。 */}
+        {/* v0.6.0：字体只剩 5 个预设，不再有自导入、探测与「未安装」提示。
+            理由见 lib/fonts.ts 顶部：那 872 行把产品往「可配置的编辑器」推，
+            与红线 5（不改设置也能用完）冲突，而唯一的真实用户从未用过。
+            下拉里只写字体特征，不写安装状态 —— 既然不探测，就不该对
+            「本机有没有装」下任何结论。 */}
         <Row
           label="字体"
-          info="同时作用于界面与正文。选项里标「需自行安装」的那几种，本机没装时会静默回退到系统字体。"
+          info="同时作用于界面与正文。这些字体多数是系统自带的；若本机没有，浏览器会静默回退到系统字体，不影响记事。"
         >
-          {/* 用下拉而不是 Seg：选项横排放不下，且字体名长度差异大。
-              选项里带「需自行安装」的标注 —— 那几种没装时会静默回退到
-              系统字体，不提前说一句用户会当成设置失效。
-              自导入的字体用 optgroup 单独分组：和预设混在一起的话，
-              用户分不清哪个要自己装、哪个是已经能用的。
-              v0.3.3 起「未安装」是根据实测结果写的，不再是固定文案：
-              用户装了思源黑体之后这里就不该还挂着「需自行安装」。 */}
           <select
             className="sel"
             value={settings.fontFamily}
             onChange={(e) => void patch({ fontFamily: e.target.value as FontFamily })}
           >
-            <optgroup label="内置">
-              {FONT_OPTIONS.map((o) => {
-                const ok = presetOk[o.v]
-                // 只在「测过、确实没装」时追加这句。
-                // ok === true（装了）或 null（不用探/探不了）都只显示字体特征，
-                // 于是文案自带状态，不用维护一份会过期的固定说法。
-                const tail = ok === false ? `${o.hint} · 需自行安装` : o.hint
-                return (
-                  <option key={o.v} value={o.v}>
-                    {o.label}
-                    {tail ? ` · ${tail}` : ''}
-                  </option>
-                )
-              })}
-            </optgroup>
-            {fonts.length > 0 && (
-              <optgroup label="已导入">
-                {fonts.map((f) => (
-                  <option key={f.id} value={customFontValue(f.id)}>
-                    {f.name}
-                  </option>
-                ))}
-              </optgroup>
-            )}
+            {FONT_OPTIONS.map((o) => (
+              <option key={o.v} value={o.v}>
+                {o.label} · {o.hint}
+              </option>
+            ))}
           </select>
         </Row>
-
-        {/* 选中的预设本机没有 → 当场说明「你看到的不是这个字体」。
-            只在下拉里标「需自行安装」不够：用户选了之后界面没变化，
-            他不知道是没装、还是应用坏了。这条提示是给「已经选了」的人看的。 */}
-        <FontFallbackNotice
-          family={settings.fontFamily}
-          presetOk={presetOk}
-          onImport={() => void importFont()}
-        />
-
-        {/* 字体文件导入。放在字体行下面单独一行：
-            它是一个"动作"，不是"设置项"，混在同一行会让 Row 的
-            「标签 + 控件」结构变得别扭。 */}
-        <Row label="导入字体" desc="支持 .ttf / .otf / .woff / .woff2，单个不超过 50 MB">
-          <button className="btn ghost" disabled={busy === 'font'} onClick={() => void importFont()}>
-            {busy === 'font' ? '导入中…' : '选择文件'}
-          </button>
-        </Row>
-
-        {fonts.length > 0 && (
-          <div className="font-list">
-            {fonts.map((f) => {
-              const active = settings.fontFamily === customFontValue(f.id)
-              const ok = readyFonts.has(f.id)
-              return (
-                <div className={`font-row${active ? ' on' : ''}`} key={f.id}>
-                  <button
-                    className="font-name"
-                    onClick={() => void patch({ fontFamily: customFontValue(f.id) })}
-                    title="切换到这个字体"
-                  >
-                    {/* 名字用它自己的字形渲染 —— 选字体时最想知道的就是
-                        「它长什么样」，比另开一个预览面板直接得多。
-                        未就绪时这个内联样式自然落到回退字体上，
-                        看得出来"还没好"。 */}
-                    <span style={{ fontFamily: customFamilyName(f.id) }}>{f.name}</span>
-                    {!ok && <span className="font-tag">未加载</span>}
-                  </button>
-                  <span className="font-meta">{fmtSize(f.size)}</span>
-                  <button
-                    className="a danger"
-                    onClick={() => void removeFont(f)}
-                    title="删除这个字体"
-                  >
-                    删除
-                  </button>
-                </div>
-              )
-            })}
-          </div>
-        )}
       </div>
 
       <div className="sec">
@@ -575,53 +440,5 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
         <UpdateSection store={store} currentVersion={info?.version ?? null} flushPending={flushPending} />
       </div>
     </Drawer>
-  )
-}
-
-/** 字体体积。字体动不动十几 MB，只写 KB 会得到一个五位数字，不好读。
- *
- *  1024 进制（不是 1000）：文件管理器显示的就是这个口径，
- *  用户对照着看不会觉得"这里比资源管理器小一点"。
- */
-function fmtSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`
-}
-
-/** 选中的预设本机没装 → 说清楚「现在看到的是回退字体」。 */
-function FontFallbackNotice({
-  family,
-  presetOk,
-  onImport,
-}: {
-  family: string
-  presetOk: Record<string, boolean | null>
-  onImport: () => void
-}) {
-  // 只在「测过、确实没装」时出现。null（探测不可用）不报警 ——
-  // 宁可不说，也不要把一个正常可用的字体污蔑成没装。
-  if (presetOk[family] !== false) return null
-
-  const help = PRESET_HELP[family]
-  if (!help) return null
-
-  return (
-    <div className="font-warn">
-      <div className="font-warn-t">
-        <span className="font-warn-dot" aria-hidden="true" />
-        本机没有「{help.font}」，正文现在用的是系统字体
-      </div>
-      <div className="font-warn-d">
-        {help.tip}；也可以装到系统里，重启应用后生效。
-      </div>
-      <div className="font-warn-a">
-        <button className="btn ghost" onClick={onImport}>
-          导入字体文件
-        </button>
-        <span className="font-warn-url" title={help.url}>
-          {help.url}
-        </span>
-      </div>
-    </div>
   )
 }
