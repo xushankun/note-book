@@ -72,7 +72,16 @@ export function useReminders(store: Store, onOpenNote: (id: string) => void) {
             // 失败不影响提醒本身：图标闪不了，通知与列表状态仍然是对的。
             void api.blinkTray().catch(() => {})
           }
-          actions.setUndo({ id: note.id, title: note.title || '未命名' })
+          /* 这里**不能**碰 `actions.setUndo`。
+           *
+           * 提醒触发后曾经调过一次 `setUndo({ id, title })`，看着像"给用户一个
+           * 回到该便笺的入口"，实际后果是：`undo` 状态唯一的渲染点是底部那条
+           * 撤销条，而它的文案硬编码为「已删除「xxx」」（App.tsx）。于是提醒
+           * 一响，用户看到「已删除「便笺标题」」—— 提示自己的数据被删了，
+           * 点「撤销」还会去执行 restoreNote。
+           *
+           * toast 3.4s 关闭、undo 6s 清空，中间约 2.6 秒会露出这个假消息。
+           * 提醒是"该看这条了"，不是"这条没了"，两件事不能共用同一个状态。 */
         }
         if (due.length > 0) {
           await actions.reload()

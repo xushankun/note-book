@@ -132,6 +132,26 @@ describe('useReminders', () => {
     expect(blinkTray).toHaveBeenCalled()
   })
 
+  /* 提醒 ≠ 删除。这条盯的是一个真实缺陷：
+   *
+   * 这里曾经调 `setUndo({ id, title })`，看着像"给用户一个回到该便笺的入口"。
+   * 但 `undo` 状态唯一的渲染点是底部那条撤销条，文案硬编码为「已删除「xxx」」，
+   * 按钮执行 restoreNote。于是提醒一响，用户看到「已删除「便笺标题」」——
+   * toast 关闭后、undo 清空前有约 2.6 秒会露出这条假消息。
+   *
+   * 断言"从未被调用"而不是"调用了什么"：这条路径的正确行为是彻底不碰它。 */
+  it('提醒触发不碰 undo（否则底部会误显示「已删除」）', async () => {
+    const { store, undos } = fakeStore()
+    dueReminders.mockResolvedValue([note({ remindAt: Date.now() - 1000 })])
+
+    renderHook(() => useReminders(store, () => {}))
+    await tick(3100)
+    await tick(20_000)
+
+    expect(markReminderFired).toHaveBeenCalled()
+    expect(undos).toHaveLength(0)
+  })
+
   it('超时超过 30 分钟的提醒只标错过，不弹窗打扰', async () => {
     const { store, toasts } = fakeStore()
     const n = note({ remindAt: Date.now() - LATE_OK_MS - 60_000 })

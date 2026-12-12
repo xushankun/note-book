@@ -901,7 +901,29 @@ body.reordering .item { cursor: grabbing; }
 
 .todo-empty-hint { margin-top: 8px; font-size: 11.5px; color: var(--text-3); }
 
-/* 抽屉底部进度条 */
+/* 待办进度条。
+ *
+ * 位置：列表内部第一行，**不在 .drawer-foot 槽位**。放底部槽位时它被固定到
+ * 窗口最下沿，而这个抽屉通常只有三五条待办 —— 列表下面空一大片，进度条
+ * 孤零零挂着。理由详见 TodoDrawer.tsx 里那段说明。
+ *
+ * sticky 是必须的：条目多到要滚动时它得留在视野里。写成静态流会跟着内容
+ * 滚走，等于没有。
+ *
+ * 这里**不写负 margin-top**。sticky 的 `top: 0` 贴的是滚动容器的 padding box
+ * 顶边（.drawer-body 的 border 内侧），已经盖住了它自己那 4px 的上内边距，
+ * 没有缝要补。而 .todo-list 是没有 padding/border 的普通块，给它第一个子元素
+ * 加负 margin 会**穿透折叠**到父元素外，把整个列表往上拽 4px —— 那才是 bug。
+ */
+.todo-foot.is-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 0 0 4px;
+  padding: 8px 0 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
 .todo-foot { display: flex; align-items: center; gap: 10px; }
 .todo-bar {
   flex: 1 1 auto;

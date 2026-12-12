@@ -487,7 +487,15 @@ export default function App() {
               {state.fatal}
             </div>
             <div className="desc" style={{ marginTop: 12, fontSize: 12, color: 'var(--text-3)' }}>
-              数据文件通常位于 %LOCALAPPDATA%\com.shankun.notesbook\ 下。若反复出现，请先备份该目录再重装。
+              {/* 路径必须写对。这里一度写的是 %LOCALAPPDATA%\com.shankun.notesbook\，
+                  那是 WebView2 的缓存目录（EBWebView），里面没有 notes.db。
+                  用户按提示去备份，备份的是缓存，真正的便笺一条没捞出来 ——
+                  崩溃时给出的指引错了，比不给指引更坏。
+                  真实路径见 core/db.rs 的 data_dir()：%LOCALAPPDATA%\NotesBook\。
+                  能拿到 AppInfo 就显示实际路径，拿不到（boot 中途失败）才用默认文案。 */}
+              {state.info?.dbPath
+                ? `数据文件位于 ${state.info.dbPath}。若反复出现，请先备份该目录再重装。`
+                : '数据文件位于 %LOCALAPPDATA%\\NotesBook\\notes.db。若反复出现，请先备份该目录再重装。'}
             </div>
           </div>
         </div>

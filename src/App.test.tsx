@@ -223,6 +223,8 @@ interface StoreOpts {
   toast?: { id: number; title: string; body?: string } | null
   undo?: { id: string; title: string } | null
   switching?: boolean
+  /** 传 null 表示 boot 中途失败、还没拿到 AppInfo（fatal 页的兜底文案要靠它验证）。 */
+  info?: AppInfo | null
 }
 
 function setStore(o: StoreOpts = {}) {
@@ -248,7 +250,7 @@ function setStore(o: StoreOpts = {}) {
       notes: o.notes ?? [],
       current: o.current ?? null,
       settings: settings(),
-      info: info(),
+      info: o.info === undefined ? info() : o.info,
       trash: [],
       query: o.query ?? '',
       filterColor: o.filterColor ?? null,
@@ -329,10 +331,25 @@ describe('App 启动态', () => {
 
     expect(screen.getByText('应用没能启动')).toBeTruthy()
     expect(screen.getByText('数据库打不开')).toBeTruthy()
-    // 用户最需要知道的是数据在哪，别急着重装
-    expect(screen.getByText(/LOCALAPPDATA/)).toBeTruthy()
+    /* 用户最需要知道的是数据在哪，别急着重装。
+     * 有 AppInfo 时必须用它给的**真实路径** —— 这里曾经硬编码
+     * %LOCALAPPDATA%\com.shankun.notesbook\，那是 WebView2 的缓存目录
+     * （EBWebView），里面根本没有 notes.db。用户照着备份等于什么都没备份到。 */
+    expect(screen.getByText(/D:\/data\/notes\.db/)).toBeTruthy()
+    expect(screen.queryByText(/com\.shankun\.notesbook/)).toBeNull()
     // 主界面不该出现
     expect(screen.queryByPlaceholderText('搜索标题和正文')).toBeNull()
+  })
+
+  it('拿不到 AppInfo 时兜底文案指向 NotesBook，而不是 WebView2 缓存目录', () => {
+    // boot 在 appInfo 返回之前就炸了：state.info 仍是 null，只能给静态文案
+    setStore({ fatal: '数据库打不开', info: null })
+    render(<App />)
+
+    expect(screen.getByText(/LOCALAPPDATA/)).toBeTruthy()
+    expect(screen.getByText(/NotesBook/)).toBeTruthy()
+    // 这条是这个缺陷的回归锁：缓存目录名不能被写进指引
+    expect(screen.queryByText(/com\.shankun\.notesbook/)).toBeNull()
   })
 
   it('首屏就绪后上报 frontendReady（Rust 侧据此显示窗口）', async () => {

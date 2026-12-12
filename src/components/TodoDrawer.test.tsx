@@ -190,7 +190,7 @@ describe('TodoDrawer 悬停看全文', () => {
   })
 })
 
-describe('TodoDrawer 底部进度', () => {
+describe('TodoDrawer 进度条', () => {
   it('显示还剩几项', () => {
     renderDrawer('- [ ] a\n- [ ] b\n- [x] c')
     expect(screen.getByText('还剩 2 项')).toBeTruthy()
@@ -202,9 +202,24 @@ describe('TodoDrawer 底部进度', () => {
     expect(screen.queryByText(/还剩 0 项/)).toBeNull()
   })
 
-  it('没有待办时不显示底部条（避免空壳）', () => {
+  it('没有待办时不显示进度条（避免空壳）', () => {
     const { container } = renderDrawer('没有待办')
     expect(container.querySelector('.todo-foot')).toBeNull()
+  })
+
+  /* 位置回归：这条锁的是「进度条跟着列表走，而不是钉在抽屉底沿」。
+   *
+   * 曾经它放在 Drawer 的 footer 槽位里（.drawer-foot），于是三五条待办时
+   * 列表下面空一大片、进度条孤零零贴在窗口最下沿。挪回槽位就说明改动被
+   * 回滚了 —— 光断言"有 .todo-foot"是抓不住的，它在两个位置都存在。 */
+  it('进度条在列表内部且吸顶，不挂在抽屉底部槽位', () => {
+    const { container } = renderDrawer('- [ ] a\n- [x] b')
+    const foot = container.querySelector('.todo-foot')
+    expect(foot).toBeTruthy()
+    // 挂在 Drawer 的 footer 槽位时，它的祖先里会出现 .drawer-foot
+    expect(foot!.closest('.drawer-foot')).toBeNull()
+    expect(foot!.parentElement?.classList.contains('todo-list')).toBe(true)
+    expect(foot!.classList.contains('is-sticky')).toBe(true)
   })
 })
 

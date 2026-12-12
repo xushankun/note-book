@@ -79,12 +79,26 @@ export function TodoDrawer({ draft, onChange, onClose }: Props) {
   }
 
   return (
-    <Drawer
-      title={`待办 ${done}/${todos.length}`}
-      onClose={onClose}
-      footer={
-        todos.length > 0 ? (
-          <div className="todo-foot">
+    /* 进度条**不放在 Drawer 的 footer 里**。
+     *
+     * 放在 footer 时它贴在窗口最底部，而这个抽屉绝大多数时候只有三五条待办 ——
+     * 于是列表下面空出一大片，进度条孤零零挂在最下沿，看着像"和列表没关系的东西"。
+     * footer 贴底本身是有理由的（设置页的「完成」按钮必须常驻可见，见 index.css
+     * 的 .drawer-foot 注释），但那条理由只对长内容成立，不该套到只有几行的列表上。
+     *
+     * 移到列表上方并 sticky 吸顶：条目少时它紧贴标题、不再孤立；条目多到要滚动时
+     * 它仍然留在视野里，不重蹈"跟着内容滚走就等于没有"的覆辙。 */
+    <Drawer title={`待办 ${done}/${todos.length}`} onClose={onClose}>
+      {todos.length === 0 ? (
+        <div className="list-empty" style={{ paddingTop: 40 }}>
+          <div>这条便笺还没有待办</div>
+          <div className="todo-empty-hint">
+            在正文里按 <kbd>Ctrl</kbd> <kbd>Enter</kbd> 把当前行变成待办
+          </div>
+        </div>
+      ) : (
+        <div className="todo-list">
+          <div className="todo-foot is-sticky">
             <span className="todo-bar">
               <span
                 className="todo-bar-fill"
@@ -95,20 +109,9 @@ export function TodoDrawer({ draft, onChange, onClose }: Props) {
               {done === todos.length ? '全部完成' : `还剩 ${todos.length - done} 项`}
             </span>
           </div>
-        ) : null
-      }
-    >
-      {todos.length === 0 ? (
-        <div className="list-empty" style={{ paddingTop: 40 }}>
-          <div>这条便笺还没有待办</div>
-          <div className="todo-empty-hint">
-            在正文里按 <kbd>Ctrl</kbd> <kbd>Enter</kbd> 把当前行变成待办
-          </div>
-        </div>
-      ) : (
-        // 滚动时收起气泡由 useTip 自己监听（document 捕获阶段 + resize），
-        // 这里不再重复挂 onWheel —— 那只盖住鼠标滚轮，键盘滚动仍会留下飘浮的块。
-        <div className="todo-list">
+
+          {/* 滚动时收起气泡由 useTip 自己监听（document 捕获阶段 + resize），
+              这里不再重复挂 onWheel —— 那只盖住鼠标滚轮，键盘滚动仍会留下飘浮的块。 */}
           {todos.map((t) => {
             const label = t.text || '（空）'
             return (
