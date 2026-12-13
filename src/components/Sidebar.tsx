@@ -527,13 +527,23 @@ export function Sidebar({
     if (current?.id) revealRef.current(current.id, false)
   }, [current?.id])
 
+  /* 空状态文案。列表真的空着时，这是唯一「教人怎么记」的位置 ——
+   * 首启引导条在 v0.7.0 移除了，这里就把那句话接过来，不新增任何状态位。
+   *
+   * 快捷键必须取用户**实际设置的**那一个：写死 Ctrl+Alt+N 会在用户改过
+   * 或关掉之后给出错误指引（照着按没反应，比不提示更糟）。这也是当初
+   * 引导条坚持读 settings 的同一个理由。关掉时退回 Ctrl+K（应用内浮层），
+   * 那条永远可用。 */
+  const globalShortcut = settings.globalShortcut.trim()
   const emptyText =
     notes.length === 0
       ? query
         ? `没有找到包含「${query}」的便笺`
         : filterColor
           ? '这个颜色下还没有便笺'
-          : '还没有便笺。按 Ctrl K 记第一条。'
+          : globalShortcut
+            ? `还没有便笺。按 ${globalShortcut} 在任何地方都能记一条。`
+            : '还没有便笺。按 Ctrl K 记第一条。'
       : ''
 
   /* 选择模式下拖拽必须停用：整理时按住行想勾选，稍微一移就会变成拖动排序，

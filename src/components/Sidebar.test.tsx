@@ -106,10 +106,18 @@ function renderSidebar(
 }
 
 describe('Sidebar 空状态', () => {
-  it('真的一条没有时提示按 Ctrl K 记第一条', () => {
+  it('真的一条没有时提示按用户实际设置的全局快捷键记第一条', () => {
     renderSidebar(fakeStore())
     expect(screen.getByText(/还没有便笺/)).toBeTruthy()
+    // 取的是 settings 里的值（Ctrl+Alt+N），不是写死的字符串 ——
+    // 用户改过快捷键后，这里必须跟着变，否则指引是错的
+    expect(screen.getByText(/Ctrl\+Alt\+N/)).toBeTruthy()
+  })
+
+  it('全局快捷键被关掉时退回应用内 Ctrl K，不给一条按了没反应的指引', () => {
+    renderSidebar(fakeStore({ settings: { ...settings, globalShortcut: '' } }))
     expect(screen.getByText(/Ctrl K/)).toBeTruthy()
+    expect(screen.queryByText(/Ctrl\+Alt\+N/)).toBeNull()
   })
 
   it('搜索无结果时把搜索词回显出来，用户能确认自己输的是啥', () => {
