@@ -27,8 +27,6 @@ const summary = (id: string, over: Partial<NoteSummary> = {}): NoteSummary => ({
   title: '旧便笺',
   color: null,
   pinned: false,
-  remindAt: null,
-  remindState: 'none',
   updatedAt: Date.now(),
   deletedAt: Date.now(),
   snippet: null,

@@ -74,20 +74,6 @@ export const api = {
   dropEmptyDrafts: (keep: string | null) =>
     invoke<number>('drop_empty_drafts', { keep }),
 
-  // 提醒
-  setReminder: (id: string, at: number) => invoke<void>('set_reminder', { id, at }),
-
-  clearReminder: (id: string) => invoke<void>('clear_reminder', { id }),
-
-  dueReminders: (now: number) => invoke<Note[]>('due_reminders', { now }),
-
-  markReminderFired: (id: string) => invoke<void>('mark_reminder_fired', { id }),
-
-  markReminderMissed: (id: string) => invoke<void>('mark_reminder_missed', { id }),
-
-  /** 提醒到点：让托盘图标闪几下（约 5 秒）。只负责闪，去重与通知在前端。 */
-  blinkTray: () => invoke<void>('blink_tray'),
-
   /* 历史版本：v0.6.0 移除了界面（见 App.tsx 里的说明），前端不再封装
    * `list_versions` / `restore_version`。**后端命令保留**，旧版数据也仍在库里，
    * 需要时可以直接调用命令或查 sqlite 捞回来 —— 删的只是那个从未被用过的抽屉。 */

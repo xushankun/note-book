@@ -105,7 +105,7 @@ export function Sidebar({
   const searchRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
 
-  /* 列表就是「后端已经筛好的结果」：搜索、颜色、有提醒都在查询里做掉了，
+  /* 列表就是「后端已经筛好的结果」：搜索、颜色都在查询里做掉了，
    * 这里不再过滤 —— 所以它同时也是拖动排序和键盘导航的顺序依据。 */
   const filtered = notes
 
@@ -529,7 +529,7 @@ export function Sidebar({
     if (--req.tries <= 0) pendingFocus.current = null
   }, [focusTick, win.start, win.end])
 
-  /* 选中项可能在窗口之外：提醒弹窗、全局快捷键、撤销删除都会「在列表外」
+  /* 选中项可能在窗口之外：全局快捷键、撤销删除都会「在列表外」
    * 选中一条。不把它滚过来，用户看到的是一份没有任何一行高亮的列表。 */
   useEffect(() => {
     if (current?.id) revealRef.current(current.id, false)
@@ -728,7 +728,6 @@ export function Sidebar({
                     ) : (
                       <>
                         {n.pinned && <span className="flag">置顶 · </span>}
-                        {n.remindState === 'missed' && <span className="flag-danger">已错过 · </span>}
                         {subLine(n)}
                       </>
                     )}

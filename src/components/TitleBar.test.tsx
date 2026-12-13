@@ -90,7 +90,7 @@ describe('TitleBar', () => {
     fireEvent.click(screen.getByTitle('关闭到托盘'))
     // 必须走后端命令：只有它能通知贴纸「主窗不在了」
     expect(api.hideMainWindow).toHaveBeenCalledTimes(1)
-    // 关键：绝不能调 close，否则后台的提醒轮询会一起停掉
+    // 关键：绝不能调 close，否则后台的落盘会一起停掉
     expect(win.close).not.toHaveBeenCalled()
   })
 

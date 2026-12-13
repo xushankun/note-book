@@ -5,7 +5,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::core::db::Db;
 use crate::core::update::{self, DownloadProgress, PendingUpdate, UpdateCheck};
 use crate::model::{
-    AppInfo, BackupResult, Note, NoteSummary, RemindState, RestoreResult, Settings, VersionItem,
+    AppInfo, BackupResult, Note, NoteSummary, RestoreResult, Settings, VersionItem,
 };
 use crate::AppState;
 
@@ -148,44 +148,6 @@ pub fn reorder_notes(state: State<'_, AppState>, ids: Vec<String>) -> Result<(),
 #[tauri::command]
 pub fn drop_empty_drafts(state: State<'_, AppState>, keep: Option<String>) -> Result<i64, String> {
     with_db(&state, |db| db.drop_empty_drafts(keep.as_deref()))
-}
-
-// ---------- 提醒 ----------
-
-#[tauri::command]
-pub fn set_reminder(state: State<'_, AppState>, id: String, at: i64) -> Result<(), String> {
-    with_db(&state, |db| db.set_reminder(&id, at))
-}
-
-#[tauri::command]
-pub fn clear_reminder(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    with_db(&state, |db| db.clear_reminder(&id))
-}
-
-#[tauri::command]
-pub fn due_reminders(state: State<'_, AppState>, now: i64) -> Result<Vec<Note>, String> {
-    with_db(&state, |db| db.due_reminders(now))
-}
-
-#[tauri::command]
-pub fn mark_reminder_fired(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    with_db(&state, |db| db.mark_reminder(&id, RemindState::Fired))
-}
-
-#[tauri::command]
-pub fn mark_reminder_missed(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    with_db(&state, |db| db.mark_reminder(&id, RemindState::Missed))
-}
-
-/// 提醒到点时让托盘图标闪几下（约 5 秒）。
-///
-/// 为什么由前端触发而不是后端自己定时：提醒的「到点」判定在前端
-/// （useReminders 每 20 秒轮询 due_reminders），后端不知道用户这一刻
-/// 是否真的收到了提醒。命令只负责闪，去重与通知都在前端那侧。
-#[tauri::command]
-pub fn blink_tray(app: AppHandle) -> Result<(), String> {
-    crate::tray::blink(&app);
-    Ok(())
 }
 
 // ---------- 历史版本 ----------

@@ -15,7 +15,6 @@ function todayAt(h: number, m: number): number {
 }
 
 const T_1625 = todayAt(16, 25)
-const T_2000 = todayAt(20, 0)
 
 /** 最小可用 fixture，只覆盖 subLine 读到的字段。 */
 function note(patch: Partial<NoteSummary> = {}): NoteSummary {
@@ -25,8 +24,6 @@ function note(patch: Partial<NoteSummary> = {}): NoteSummary {
     snippet: '',
     color: null,
     pinned: false,
-    remindState: 'none',
-    remindAt: null,
     updatedAt: T_1625,
     deletedAt: null,
     openTodos: 0,
@@ -48,19 +45,9 @@ describe('subLine', () => {
     expect((s.match(/置顶/g) ?? []).length).toBe(0)
   })
 
-  it('已错过状态不在副行重复（外层有红色 flag）', () => {
-    const s = subLine(note({ remindState: 'missed' }))
-    expect(s).not.toContain('已错过')
-  })
-
-  it('同时置顶且已错过，副行只剩时间', () => {
-    const s = subLine(note({ pinned: true, remindState: 'missed' }))
-    expect(s).toBe('16:25')
-  })
-
   /* -------- 各字段组合 -------- */
 
-  it('无待办无提醒时只输出更新时间', () => {
+  it('无待办时只输出更新时间', () => {
     expect(subLine(note())).toBe('16:25')
   })
 
@@ -77,54 +64,24 @@ describe('subLine', () => {
     expect(s).not.toContain('待办')
   })
 
-  it('待办与提醒同时存在时按「待办 → 提醒 → 时间」排序', () => {
-    const remindAt = T_2000
-    const s = subLine(note({ openTodos: 4, remindState: 'pending', remindAt }))
-    expect(s).toBe('4 项待办 · 提醒 20:00 · 16:25')
-  })
-
-  it('pending 且 remindAt 有值才输出提醒段', () => {
-    const remindAt = T_2000
-    expect(subLine(note({ remindState: 'pending', remindAt }))).toContain('提醒 20:00')
-  })
-
-  it('remindState=pending 但 remindAt 为 null 时不输出半截文案', () => {
-    const s = subLine(note({ remindState: 'pending', remindAt: null }))
-    expect(s).toBe('16:25')
-    expect(s).not.toContain('提醒')
-  })
-
-  it('remindState=fired 时不输出提醒段', () => {
-    const remindAt = T_2000
-    const s = subLine(note({ remindState: 'fired', remindAt }))
-    expect(s).not.toContain('提醒')
-  })
-
   /* -------- 结构与边界 -------- */
 
   it('永远非空（更新时间兜底）', () => {
-    const cases: Array<Partial<NoteSummary>> = [
-      {},
-      { pinned: true },
-      { openTodos: 0, remindState: 'missed' },
-      { color: 'yellow' },
-    ]
+    const cases: Array<Partial<NoteSummary>> = [{}, { pinned: true }, { color: 'yellow' }]
     for (const p of cases) {
       expect(subLine(note(p)).length).toBeGreaterThan(0)
     }
   })
 
   it('分隔符统一为「 · 」，不出现连续分隔', () => {
-    const remindAt = T_2000
-    const s = subLine(note({ openTodos: 2, remindState: 'pending', remindAt }))
+    const s = subLine(note({ openTodos: 2 }))
     expect(s).not.toMatch(/·\s*·/)
     expect(s.startsWith('·')).toBe(false)
     expect(s.endsWith('· ')).toBe(false)
   })
 
   it('时间永远排在最后一段', () => {
-    const remindAt = T_2000
-    const s = subLine(note({ openTodos: 2, remindState: 'pending', remindAt }))
+    const s = subLine(note({ openTodos: 2 }))
     expect(s.split(' · ').at(-1)).toBe('16:25')
   })
 

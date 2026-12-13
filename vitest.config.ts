@@ -43,9 +43,7 @@ export default defineConfig({
        */
       include: [
         'src/lib/text.ts',
-        'src/lib/remind.ts',
         'src/lib/autosave.ts',
-        'src/lib/remindQuick.ts',
         'src/lib/sublabel.ts',
         'src/lib/version.ts',
         'src/lib/fonts.ts',
@@ -87,9 +85,7 @@ export default defineConfig({
       ],
       thresholds: {
         'src/lib/text.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
-        'src/lib/remind.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/autosave.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
-        'src/lib/remindQuick.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/sublabel.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/version.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/fonts.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },

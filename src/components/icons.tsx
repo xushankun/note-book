@@ -82,20 +82,6 @@ export const IconPinOff = ({ size = ICON.md, sw = 1.8 }: P) => (
   </svg>
 )
 
-export const IconBell = ({ size = ICON.md, sw = 1.8 }: P) => (
-  <svg {...base(size)} strokeWidth={sw}>
-    <path d="M18 8a6 6 0 10-12 0c0 5-2 6-2 6h16s-2-1-2-6" />
-    <path d="M10.3 19a2 2 0 003.4 0" />
-  </svg>
-)
-
-export const IconClock = ({ size = ICON.sm, sw = 1.9 }: P) => (
-  <svg {...base(size)} strokeWidth={sw}>
-    <circle cx="12" cy="12" r="8.5" />
-    <path d="M12 7.5V12l3 1.8" />
-  </svg>
-)
-
 export const IconTrash = ({ size = ICON.md, sw = 1.8 }: P) => (
   <svg {...base(size)} strokeWidth={sw}>
     <path d="M4 7h16M9 7V5.2A1.2 1.2 0 0110.2 4h3.6A1.2 1.2 0 0115 5.2V7" />

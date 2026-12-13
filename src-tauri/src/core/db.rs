@@ -14,7 +14,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::core::text;
 use crate::error::{AppError, AppResult};
 use crate::model::{
-    AppInfo, BackupResult, Note, NoteSummary, RemindState, RestoreResult, Settings, StickerRow,
+    AppInfo, BackupResult, Note, NoteSummary, RestoreResult, Settings, StickerRow,
     VersionItem, WindowState,
 };
 
@@ -240,7 +240,7 @@ impl Db {
 
     pub fn list(&self, query: &str, color: Option<&str>, include_trash: bool) -> AppResult<Vec<NoteSummary>> {
         let mut sql = String::from(
-            "SELECT id, content, color, pinned, remind_at, remind_state, updated_at, deleted_at
+            "SELECT id, content, color, pinned, updated_at, deleted_at
              FROM notes WHERE 1=1",
         );
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -297,10 +297,8 @@ impl Db {
                 title: text::extract_title(&content),
                 color: r.get(2)?,
                 pinned: r.get::<_, i64>(3)? != 0,
-                remind_at: r.get(4)?,
-                remind_state: RemindState::parse(&r.get::<_, String>(5)?),
-                updated_at: r.get(6)?,
-                deleted_at: r.get(7)?,
+                updated_at: r.get(4)?,
+                deleted_at: r.get(5)?,
                 snippet: if q.is_empty() {
                     None
                 } else {
@@ -321,7 +319,7 @@ impl Db {
         let note = self
             .conn
             .query_row(
-                "SELECT id, content, color, pinned, remind_at, remind_state,
+                "SELECT id, content, color, pinned,
                         created_at, updated_at, deleted_at
                  FROM notes WHERE id = ?1",
                 params![id],
@@ -333,11 +331,9 @@ impl Db {
                         content,
                         color: r.get(2)?,
                         pinned: r.get::<_, i64>(3)? != 0,
-                        remind_at: r.get(4)?,
-                        remind_state: RemindState::parse(&r.get::<_, String>(5)?),
-                        created_at: r.get(6)?,
-                        updated_at: r.get(7)?,
-                        deleted_at: r.get(8)?,
+                        created_at: r.get(4)?,
+                        updated_at: r.get(5)?,
+                        deleted_at: r.get(6)?,
                     })
                 },
             )
@@ -414,8 +410,8 @@ impl Db {
         // 由 updated_at DESC 自然顶上去（与旧版本行为一致）。
         let top = self.next_top_order(false)?;
         self.conn.execute(
-            "INSERT INTO notes(id, content, color, pinned, remind_state, created_at, updated_at, sort_order)
-             VALUES(?1, ?2, ?3, 0, 'none', ?4, ?4, ?5)",
+            "INSERT INTO notes(id, content, color, pinned, created_at, updated_at, sort_order)
+             VALUES(?1, ?2, ?3, 0, ?4, ?4, ?5)",
             params![id, content, color, now, top],
         )?;
         self.get(&id)?
@@ -425,8 +421,7 @@ impl Db {
     pub fn trash(&mut self, id: &str) -> AppResult<()> {
         let now = Utc::now().timestamp_millis();
         let n = self.conn.execute(
-            "UPDATE notes SET deleted_at = ?1, remind_at = NULL, remind_state = 'none',
-                              pinned = 0
+            "UPDATE notes SET deleted_at = ?1, pinned = 0
              WHERE id = ?2 AND deleted_at IS NULL",
             params![now, id],
         )?;
@@ -456,7 +451,7 @@ impl Db {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "UPDATE notes SET deleted_at = ?1, remind_at = NULL, remind_state = 'none', pinned = 0
+            "UPDATE notes SET deleted_at = ?1, pinned = 0
              WHERE deleted_at IS NULL AND id IN ({placeholders})"
         );
 
@@ -702,8 +697,7 @@ impl Db {
             let mut stmt = self.conn.prepare(
                 "SELECT id FROM notes
                  WHERE deleted_at IS NULL
-                   AND TRIM(COALESCE(content, ''), ' ' || char(9) || char(10) || char(13)) = ''
-                   AND remind_at IS NULL",
+                   AND TRIM(COALESCE(content, ''), ' ' || char(9) || char(10) || char(13)) = ''",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             let mut v = Vec::new();
@@ -727,64 +721,6 @@ impl Db {
         }
         tx.commit()?;
         Ok(ids.len() as i64)
-    }
-
-    pub fn set_reminder(&mut self, id: &str, at: i64) -> AppResult<()> {
-        if at <= Utc::now().timestamp_millis() + 30_000 {
-            return Err(AppError::Invalid("提醒时间需晚于当前时间 1 分钟".into()));
-        }
-        self.conn.execute(
-            "UPDATE notes SET remind_at = ?1, remind_state = 'pending' WHERE id = ?2",
-            params![at, id],
-        )?;
-        Ok(())
-    }
-
-    pub fn clear_reminder(&mut self, id: &str) -> AppResult<()> {
-        self.conn.execute(
-            "UPDATE notes SET remind_at = NULL, remind_state = 'none' WHERE id = ?1",
-            params![id],
-        )?;
-        Ok(())
-    }
-
-    /// 到点且仍 pending 的提醒。用于启动时与周期轮询。
-    pub fn due_reminders(&self, now: i64) -> AppResult<Vec<Note>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, content, color, pinned, remind_at, remind_state,
-                    created_at, updated_at, deleted_at
-             FROM notes
-             WHERE deleted_at IS NULL AND remind_state = 'pending'
-               AND remind_at IS NOT NULL AND remind_at <= ?1",
-        )?;
-        let rows = stmt.query_map(params![now], |r| {
-            let content: String = r.get(1)?;
-            Ok(Note {
-                id: r.get(0)?,
-                title: text::extract_title(&content),
-                content,
-                color: r.get(2)?,
-                pinned: r.get::<_, i64>(3)? != 0,
-                remind_at: r.get(4)?,
-                remind_state: RemindState::parse(&r.get::<_, String>(5)?),
-                created_at: r.get(6)?,
-                updated_at: r.get(7)?,
-                deleted_at: r.get(8)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    }
-
-    pub fn mark_reminder(&mut self, id: &str, state: RemindState) -> AppResult<()> {
-        self.conn.execute(
-            "UPDATE notes SET remind_state = ?1, remind_at = NULL WHERE id = ?2",
-            params![state.as_str(), id],
-        )?;
-        Ok(())
     }
 
     // ---------- 历史版本 ----------
@@ -1263,8 +1199,8 @@ impl Db {
         for (content, color, pinned, ago) in seeds {
             let ts = now - ago;
             tx.execute(
-                "INSERT INTO notes(id, content, color, pinned, remind_state, created_at, updated_at)
-                 VALUES(?1, ?2, ?3, ?4, 'none', ?5, ?5)",
+                "INSERT INTO notes(id, content, color, pinned, created_at, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?5)",
                 params![new_id(), content, color, pinned, ts],
             )?;
         }
@@ -2259,18 +2195,6 @@ mod tests {
         assert_eq!(titles(&db), vec![""]);
     }
 
-    /// 空白但设了提醒的便笺不清 —— 那可能是"先占位再填"，删了提醒就没了。
-    #[test]
-    fn drop_empty_drafts_keeps_reminder_notes() {
-        let mut db = tmp_db();
-        let n = db.create("", None, true).unwrap();
-        let at = Utc::now().timestamp_millis() + 3_600_000;
-        db.set_reminder(&n.id, at).unwrap();
-
-        assert_eq!(db.drop_empty_drafts(None).unwrap(), 0);
-        assert_eq!(titles(&db).len(), 1);
-    }
-
     /// 空白草稿是彻底删除，不该进回收站（它们从没承载过内容）。
     #[test]
     fn dropped_drafts_do_not_enter_trash() {
@@ -2393,10 +2317,10 @@ mod tests {
         assert_eq!(trash[0].id, "n-trash");
         assert!(trash[0].deleted_at.is_some(), "回收站里的 deleted_at 被清掉了");
 
-        // 4) 提醒没被清：到点能被取出来（提醒的"错过补偿"全靠这个查询）
-        let due = db.due_reminders(now).unwrap();
-        assert_eq!(due.len(), 1, "老库里的提醒丢了");
-        assert_eq!(due[0].id, "n-remind");
+        // 4) 老库里的 remind_at / remind_state 还留着（提醒功能已删，列不迁移）。
+        //    关键在于这条数据不会让读取炸掉 —— 删功能不删列，就是为了这一天。
+        let kept = live.iter().find(|n| n.id == "n-remind").expect("带旧提醒数据的便笺丢了");
+        assert_eq!(kept.title, "要提醒的一条");
 
         // 5) 历史版本还在，条数不变
         assert_eq!(db.versions("n-normal").unwrap().len(), 2, "历史版本被清掉了");

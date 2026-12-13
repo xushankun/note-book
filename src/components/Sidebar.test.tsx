@@ -52,8 +52,6 @@ const summary = (id: string, over: Partial<NoteSummary> = {}): NoteSummary => ({
   title: '标题',
   color: null,
   pinned: false,
-  remindAt: null,
-  remindState: 'none',
   updatedAt: Date.now(),
   deletedAt: null,
   snippet: null,
@@ -70,7 +68,6 @@ function fakeStore(
       notes: [],
       query: '',
       filterColor: null,
-      onlyRemind: false,
       current: null,
       settings,
       info: info(),
@@ -79,7 +76,6 @@ function fakeStore(
     actions: {
       setQuery: vi.fn(),
       setFilterColor: vi.fn(),
-      setOnlyRemind: vi.fn(),
       setSettings: vi.fn(),
       reload: vi.fn().mockResolvedValue(undefined),
       toast: vi.fn(),
@@ -159,8 +155,6 @@ describe('Sidebar 列表', () => {
         content: '',
         color: null,
         pinned: false,
-        remindAt: null,
-        remindState: 'none',
         createdAt: 1,
         updatedAt: 1,
         deletedAt: null,
@@ -203,18 +197,6 @@ describe('Sidebar 列表', () => {
      * UI 上叠成「置顶 · 已置顶 · 16:25」。只断言存在的话这种重复照样通过。 */
     const hits = container.textContent?.match(/置顶/g) ?? []
     expect(hits).toHaveLength(1)
-  })
-
-  it('已错过的提醒用危险色标记，且与置顶可以同时出现', () => {
-    const store = fakeStore({
-      notes: [summary('n1', { pinned: true, remindState: 'missed', remindAt: Date.now() })],
-    })
-    const { container } = renderSidebar(store)
-    expect(screen.getByText(/置顶 ·/)).toBeTruthy()
-    expect(screen.getByText(/已错过 ·/)).toBeTruthy()
-    // 两个标记各出现一次，不能因为拼进副行而重复
-    expect((container.textContent?.match(/置顶/g) ?? [])).toHaveLength(1)
-    expect((container.textContent?.match(/已错过/g) ?? [])).toHaveLength(1)
   })
 })
 
@@ -689,8 +671,6 @@ describe('Sidebar 窗口化渲染', () => {
         content: '',
         color: null,
         pinned: false,
-        remindAt: null,
-        remindState: 'none',
         createdAt: 1,
         updatedAt: 1,
         deletedAt: null,

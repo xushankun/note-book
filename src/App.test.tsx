@@ -32,7 +32,6 @@ vi.mock('./hooks/useStore', () => ({
   storeReducer: () => ({}),
 }))
 vi.mock('./hooks/useAutosave', () => ({ useAutosave: () => h.autosave }))
-vi.mock('./hooks/useReminders', () => ({ useReminders: () => {} }))
 
 /* ---------- mock api ---------- */
 
@@ -43,8 +42,6 @@ const api = vi.hoisted(() => ({
   restoreNote: vi.fn(),
   togglePin: vi.fn(),
   setColor: vi.fn(),
-  setReminder: vi.fn(),
-  clearReminder: vi.fn(),
   appInfo: vi.fn(),
   listNotes: vi.fn(),
   frontendReady: vi.fn(),
@@ -200,8 +197,6 @@ const note = (id: string, over: Partial<Note> = {}): Note => ({
   content: `正文 ${id}`,
   color: null,
   pinned: false,
-  remindAt: null,
-  remindState: 'none',
   createdAt: 1,
   updatedAt: 1,
   deletedAt: null,
@@ -213,8 +208,6 @@ const summary = (id: string, over: Partial<NoteSummary> = {}): NoteSummary => ({
   title: `标题 ${id}`,
   color: null,
   pinned: false,
-  remindAt: null,
-  remindState: 'none',
   updatedAt: 1,
   deletedAt: null,
   snippet: null,
@@ -304,8 +297,6 @@ beforeEach(() => {
   api.restoreNote.mockReset().mockResolvedValue(undefined)
   api.togglePin.mockReset().mockResolvedValue(true)
   api.setColor.mockReset().mockResolvedValue(undefined)
-  api.setReminder.mockReset().mockResolvedValue(undefined)
-  api.clearReminder.mockReset().mockResolvedValue(undefined)
   api.appInfo.mockReset().mockResolvedValue(info())
   api.listNotes.mockReset().mockResolvedValue([])
   api.frontendReady.mockReset().mockResolvedValue(undefined)
@@ -957,50 +948,6 @@ describe('App 工具条动作', () => {
     expect(screen.getByText(/左侧选一条便笺/)).toBeTruthy()
     expect(api.togglePin).not.toHaveBeenCalled()
   })
-
-  it('设置提醒后弹层关闭并标记 pending', async () => {
-    const { actions } = setStore({ current: note('n1'), notes: [summary('n1')] })
-    render(<App />)
-
-    fireEvent.click(screen.getByTitle('设置提醒'))
-    await waitFor(() => expect(screen.getByText('提醒我')).toBeTruthy())
-
-    fireEvent.click(screen.getByText(/今晚/))
-    await waitFor(() => expect(api.setReminder).toHaveBeenCalled())
-    expect(actions.patchCurrent).toHaveBeenCalledWith(expect.objectContaining({ remindState: 'pending' }))
-    // 选完弹层要关掉
-    expect(screen.queryByText('提醒我')).toBeNull()
-  })
-
-  it('清除提醒走 clearReminder 而不是 setReminder(null)', async () => {
-    const { actions } = setStore({
-      current: note('n1', { remindAt: Date.now() + 3600_000, remindState: 'pending' }),
-      notes: [summary('n1')],
-    })
-    render(<App />)
-
-    fireEvent.click(screen.getByTitle(/^提醒 /))
-    await waitFor(() => expect(screen.getByText('清除')).toBeTruthy())
-    fireEvent.click(screen.getByText('清除'))
-
-    await waitFor(() => expect(api.clearReminder).toHaveBeenCalledWith('n1'))
-    expect(actions.patchCurrent).toHaveBeenCalledWith({ remindAt: null, remindState: 'none' })
-  })
-
-  /* 真实的铃铛按钮必须带 data-remind-anchor。
-   *
-   * 这条守的是一个真实存在过的缺口：RemindPop 靠这个属性区分
-   * 「点在触发器上」和「点在别处」，而按钮上一直没有它 ——
-   * 于是浮层开着时再点铃铛会被 mousedown 关掉、click 又打开，
-   * 看起来像点了没反应。原来的单测自己造了一个带属性的假触发元素，
-   * 所以永远抓不到真实的按钮缺属性。 */
-  it('铃铛按钮带 data-remind-anchor（否则再点一次会闪一下）', () => {
-    setStore({ current: note('n1'), notes: [summary('n1')] })
-    render(<App />)
-
-    const bell = screen.getByTitle('设置提醒')
-    expect(bell.hasAttribute('data-remind-anchor')).toBe(true)
-  })
 })
 
 describe('App 右键菜单与抽屉', () => {
@@ -1238,7 +1185,7 @@ describe('App 托盘与关窗', () => {
       await tauri.closeHandler?.({ preventDefault: prevented })
     })
 
-    // 必须拦住默认的「真关窗」，否则后台提醒就停了
+    // 必须拦住默认的「真关窗」，否则后台落盘就断了
     expect(prevented).toHaveBeenCalled()
     expect(h.autosave.flush).toHaveBeenCalled()
     // 走命令而不是 window.hide()：后端才知道主窗不在屏幕上了，

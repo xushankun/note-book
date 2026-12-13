@@ -1,13 +1,10 @@
-/** 通用弹层件：右键菜单、提醒浮层、确认框、Toast、撤销条、抽屉。 */
+/** 通用弹层件：右键菜单、确认框、Toast、撤销条、抽屉。 */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ColorKey } from '../types'
 import { COLORS, COLOR_LABEL } from '../types'
-import { fmtDateTime } from '../lib/text'
-import { quickPicks, toLocalInput } from '../lib/remindQuick'
 import {
   IconCheck,
-  IconClock,
   IconInfo,
   IconPin,
   IconPinOff,
@@ -106,120 +103,6 @@ export function ContextMenu({ x, y, items, color, onColor, onClose }: CtxProps) 
           </button>
         ))}
       </div>
-    </div>
-  )
-}
-
-/* ---------- 提醒浮层 ---------- */
-
-interface RemindProps {
-  anchor: { x: number; y: number; w: number }
-  current: number | null
-  onPick: (ts: number | null) => void
-  onClose: () => void
-}
-
-export function RemindPop({ anchor, current, onPick, onClose }: RemindProps) {
-  const ref = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    const onDown = (e: MouseEvent) => {
-      const t = e.target as HTMLElement
-      if (ref.current?.contains(t)) return
-      if (t.closest('[data-remind-anchor]')) return
-      onClose()
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    document.addEventListener('mousedown', onDown)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('mousedown', onDown)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [onClose])
-
-  const quick = quickPicks(Date.now())
-
-  /* 自定义时间：日期与时刻**分开选**，点「确定」才生效。
-   *
-   * 原来是一个 datetime-local 输入框，change 即当作确认 —— 用户点日历选完
-   * 日期，输入框就带着 00:00 提交，浮层立刻关掉，时刻根本没来得及选。
-   * 拆成两个输入框之后，「只选了日期」是必须能存住的中间态，所以确认动作
-   * 必须显式：确定按钮或回车。 */
-  const seed = toLocalInput(current ?? Date.now() + 3_600_000).split('T')
-  const [date, setDate] = useState(seed[0] ?? '')
-  const [time, setTime] = useState(seed[1] ?? '')
-
-  const ts = useMemo(() => {
-    if (!date || !time) return null
-    const t = new Date(`${date}T${time}`).getTime()
-    return Number.isNaN(t) ? null : t
-  }, [date, time])
-
-  // 已经过去的时刻不接：一确认就会立刻弹通知，用户想要的显然是下一个时间点
-  const past = ts !== null && ts <= Date.now()
-
-  const confirm = () => {
-    if (ts === null || past) return
-    onPick(ts)
-  }
-
-  const enterConfirms = (e: React.KeyboardEvent) => {
-    if (e.key !== 'Enter') return
-    e.preventDefault()
-    confirm()
-  }
-
-  const left = Math.min(anchor.x - 220, window.innerWidth - 276)
-  const top = Math.max(8, anchor.y + 6)
-
-  return (
-    <div ref={ref} className="remind-pop" style={{ left: Math.max(8, left), top }}>
-      <div className="rp-t">提醒我</div>
-      <div className="rp-quick">
-        {quick.map(([label, when]) => (
-          <button key={label} onClick={() => onPick(when)}>
-            {label}
-            <span className="rp-when">{fmtDateTime(when)}</span>
-          </button>
-        ))}
-      </div>
-
-      <div className="rp-custom">
-        <div className="rp-t">指定时间</div>
-        <div className="rp-fields">
-          <input
-            type="date"
-            aria-label="提醒日期"
-            value={date}
-            onChange={(e) => setDate(e.target.value)}
-            onKeyDown={enterConfirms}
-          />
-          <input
-            type="time"
-            aria-label="提醒时刻"
-            value={time}
-            onChange={(e) => setTime(e.target.value)}
-            onKeyDown={enterConfirms}
-          />
-        </div>
-        {past && <div className="rp-warn">这个时间已经过去</div>}
-        <button className="btn primary rp-ok" disabled={ts === null || past} onClick={confirm}>
-          确定
-        </button>
-      </div>
-
-      {current && (
-        <div className="rp-cur">
-          <IconClock size={ICON.sm} />
-          已设 {fmtDateTime(current)}
-          <button className="x" onClick={() => onPick(null)}>
-            清除
-          </button>
-        </div>
-      )}
     </div>
   )
 }

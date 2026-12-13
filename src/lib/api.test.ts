@@ -56,14 +56,6 @@ const cases: Case[] = [
   { name: 'dropEmptyDrafts', args: [null], cmd: 'drop_empty_drafts', params: { keep: null } },
   { name: 'dropEmptyDrafts', args: ['n1'], cmd: 'drop_empty_drafts', params: { keep: 'n1' } },
 
-  // ---------- 提醒 ----------
-  { name: 'setReminder', args: ['n1', 1700000000000], cmd: 'set_reminder', params: { id: 'n1', at: 1700000000000 } },
-  { name: 'clearReminder', args: ['n1'], cmd: 'clear_reminder', params: { id: 'n1' } },
-  { name: 'dueReminders', args: [1700000000000], cmd: 'due_reminders', params: { now: 1700000000000 } },
-  { name: 'markReminderFired', args: ['n1'], cmd: 'mark_reminder_fired', params: { id: 'n1' } },
-  { name: 'markReminderMissed', args: ['n1'], cmd: 'mark_reminder_missed', params: { id: 'n1' } },
-  { name: 'blinkTray', args: [], cmd: 'blink_tray', params: null },
-
   // ---------- 设置 ----------
   { name: 'getSettings', args: [], cmd: 'get_settings', params: null },
   { name: 'updateSettings', args: [settings], cmd: 'update_settings', params: { settings } },

@@ -75,7 +75,6 @@ pub fn run() {
         tray::show_main_window(app);
     }));
 
-    builder = builder.plugin(tauri_plugin_notification::init());
     builder = builder.plugin(tauri_plugin_dialog::init());
 
     // 全局快捷键。handler 在插件 setup 时就装好，具体注册哪个键
@@ -265,12 +264,6 @@ pub fn run() {
             commands::toggle_pin,
             commands::reorder_notes,
             commands::drop_empty_drafts,
-            commands::set_reminder,
-            commands::clear_reminder,
-            commands::due_reminders,
-            commands::mark_reminder_fired,
-            commands::mark_reminder_missed,
-            commands::blink_tray,
             commands::list_versions,
             commands::restore_version,
             commands::list_trash,

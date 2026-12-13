@@ -1,7 +1,7 @@
 /** 右侧编辑区。PRD FR-02/FR-03/FR-07/FR-08：
  *  - 无保存按钮，正文变化即触发自动保存
  *  - 待办面板与正文双向联动（面板走右侧抽屉，见 TodoDrawer）
- *  - 颜色、置顶、提醒、删除都在顶部工具条
+ *  - 颜色、置顶、删除都在顶部工具条
  */
 
 import { useEffect, useMemo, useRef } from 'react'
@@ -18,13 +18,10 @@ import {
   type EditResult,
 } from '../lib/text'
 import {
-  IconBell,
-  IconClock,
   IconPin,
   IconPinOff,
   IconTodoList,
   IconTrash,
-  ICON,
 } from './icons'
 import type { Store } from '../hooks/useStore'
 import type { Autosave } from '../hooks/useAutosave'
@@ -34,7 +31,6 @@ interface Props {
   autosave: Autosave
   onTogglePin: () => void
   onPickColor: (c: ColorKey | null) => void
-  onRemind: (anchor: DOMRect) => void
   onDelete: () => void
   onToggleTodos: () => void
   /** 待办抽屉是否展开。用来给按钮上「on」态。 */
@@ -114,7 +110,6 @@ export function Editor({
   autosave,
   onTogglePin,
   onPickColor,
-  onRemind,
   onDelete,
   onToggleTodos,
   todosOpen,
@@ -125,7 +120,6 @@ export function Editor({
   const { state, actions } = store
   const note = state.current
   const bodyRef = useRef<HTMLTextAreaElement>(null)
-  const remindBtnRef = useRef<HTMLButtonElement>(null)
   /** 输入法是否正在组字。见 onInput 里的说明。 */
   const composingRef = useRef(false)
 
@@ -351,14 +345,6 @@ export function Editor({
     )
   }
 
-  const remindText = note.remindAt
-    ? note.remindState === 'missed'
-      ? '提醒已错过'
-      : note.remindState === 'fired'
-        ? `已提醒 ${relTime(note.remindAt)}`
-        : `提醒 ${relTime(note.remindAt)}`
-    : ''
-
   const leftCount = todos.length - todos.filter((t) => t.done).length
   // 标题与徽标必须说同一件事。
   // 原来标题写「待办 已完成/总数」（1/3），徽标写未完成数（2），
@@ -397,21 +383,6 @@ export function Editor({
             onClick={onTogglePin}
           >
             {note.pinned ? <IconPin /> : <IconPinOff />}
-          </button>
-          <button
-            ref={remindBtnRef}
-            className={`icon-btn${note.remindState === 'pending' ? ' on' : ''}`}
-            // RemindPop 靠这个属性判断「这一下点在触发器上」。
-            //
-            // 少了它，浮层开着时再点铃铛会先被 document 的 mousedown 关掉、
-            // 再由 click 重新打开 —— 看起来像「点了没反应」或闪一下。
-            // 而浮层内部的点击判定（ref.current.contains）只覆盖「点在浮层里」，
-            // 盖不到「点在触发器上」这种情况。
-            data-remind-anchor=""
-            title={remindText || '设置提醒'}
-            onClick={(e) => onRemind(e.currentTarget.getBoundingClientRect())}
-          >
-            <IconBell />
           </button>
           {/* 待办入口。没有任何待办时也显示按钮（带计数 0），
               否则用户不知道这个功能存在 —— 底部条时代它是靠「有内容才出现」的，
@@ -452,11 +423,6 @@ export function Editor({
       <div className="ed-foot">
         <SaveIndicator state={state.saveState} at={state.lastSavedAt} error={state.saveError} />
         <div className="hint">
-          {note.remindAt && (
-            <span style={{ color: note.remindState === 'missed' ? 'var(--danger)' : 'var(--text-3)' }}>
-              <IconClock size={ICON.sm} /> {remindText}
-            </span>
-          )}
           <span>
             <kbd>Ctrl</kbd> <kbd>Enter</kbd> 加待办
           </span>

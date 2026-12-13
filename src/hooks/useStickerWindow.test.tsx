@@ -40,8 +40,6 @@ const NOTE = {
   content: '- [ ] 买牛奶\n- [x] 交周报',
   color: 'yellow',
   pinned: false,
-  remindAt: null,
-  remindState: 'none',
   createdAt: 1,
   updatedAt: 2,
   deletedAt: null,

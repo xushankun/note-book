@@ -28,7 +28,6 @@ export interface State {
   /* 查询与筛选 */
   query: string
   filterColor: FilterColor
-  /** 只看设了提醒的便笺。PRD FR-09.7；纯展示过滤，不改查询。 */
 
   /* UI */
   loading: boolean // 首次加载

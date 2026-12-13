@@ -2,8 +2,8 @@
 """UIA 层验收的运行器。
 
 用法：
-    python uia/run.py                # 跑全部用例
-    python uia/run.py test_reminder  # 只跑匹配名字的用例
+    python uia/run.py                    # 跑全部用例
+    python uia/run.py test_single_instance  # 只跑匹配名字的用例
 
 设计取舍（与仓库其它层保持一致）：
   - **某一层跑不起来必须显式写「未执行」**：找不到 debug exe 时退出码 2，

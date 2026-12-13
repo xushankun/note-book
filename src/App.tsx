@@ -1,4 +1,4 @@
-/** 主装配。键盘、选中、删除撤销、提醒、托盘事件都集中在这里。 */
+/** 主装配。键盘、选中、删除撤销、托盘事件都集中在这里。 */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
@@ -19,7 +19,6 @@ import { useImportDrop } from './hooks/useImportDrop'
 import { useTrayEvents } from './hooks/useTrayEvents'
 import { useNoteDeletion } from './hooks/useNoteDeletion'
 import { useNoteColor } from './hooks/useNoteColor'
-import { useReminders } from './hooks/useReminders'
 import { useSelection } from './hooks/useSelection'
 import { useCtxMenu } from './hooks/useCtxMenu'
 import { resolveHotkey } from './lib/hotkeys'
@@ -35,7 +34,6 @@ import { IconImport } from './components/icons'
 import {
   Confirm,
   ContextMenu,
-  RemindPop,
   ToastWrap,
   UndoBar,
 } from './components/Overlays'
@@ -52,7 +50,6 @@ export default function App() {
   const [trashOpen, setTrashOpen] = useState(false)
   const [todosOpen, setTodosOpen] = useState(false)
   const [ctx, setCtx] = useState<{ id: string; x: number; y: number } | null>(null)
-  const [remindAnchor, setRemindAnchor] = useState<{ x: number; y: number; w: number } | null>(null)
   const [confirmDel, setConfirmDel] = useState<{ id: string; title: string } | null>(null)
 
   const [draft, setDraft] = useState('')
@@ -388,26 +385,6 @@ export default function App() {
     selection.prune(state.notes.map((n) => n.id))
   }, [selection, state.notes])
 
-  const setReminder = useCallback(
-    async (ts: number | null) => {
-      if (!currentId) return
-      setRemindAnchor(null)
-      try {
-        if (ts === null) {
-          await api.clearReminder(currentId)
-          actions.patchCurrent({ remindAt: null, remindState: 'none' })
-        } else {
-          await api.setReminder(currentId, ts)
-          actions.patchCurrent({ remindAt: ts, remindState: 'pending' })
-        }
-        await actions.reload()
-      } catch (e) {
-        actions.toast('提醒设置失败', String(e))
-      }
-    },
-    [actions, currentId],
-  )
-
   /* ---------- 拖放导入 ---------- */
   // 逻辑全在 useImportDrop 里（有单测）：遮罩的亮/灭、扩展名分拣、导入后的提示。
   const dragOver = useImportDrop(store)
@@ -507,9 +484,6 @@ export default function App() {
   // 退出前落盘、失败则取消退出；「记一条」打开浮层。逻辑在 useTrayEvents（有单测）。
   const openCapture = useCallback(() => setCapture(true), [])
   useTrayEvents(store, autosave.flush, openCapture)
-
-  /* ---------- 提醒轮询 ---------- */
-  useReminders(store, (id) => void select(id))
 
   /* ---------- 关窗前落盘 ----------
    * 窗口位置/尺寸的持久化由 Rust 侧 on_window_event 负责（客户区口径），
@@ -613,7 +587,6 @@ export default function App() {
         highlightQuery={state.query}
         onTogglePin={() => void togglePin()}
         onPickColor={(c) => void pickColor(c)}
-        onRemind={(r) => setRemindAnchor({ x: r.x, y: r.bottom, w: r.width })}
         onToggleTodos={() => setTodosOpen((v) => !v)}
         todosOpen={todosOpen}
         onDelete={() => {
@@ -682,15 +655,6 @@ export default function App() {
             if (ctx) void applyColor(ctx.id, c)
           }}
           onClose={() => setCtx(null)}
-        />
-      )}
-
-      {remindAnchor && (
-        <RemindPop
-          anchor={remindAnchor}
-          current={state.current?.remindAt ?? null}
-          onPick={(ts) => void setReminder(ts)}
-          onClose={() => setRemindAnchor(null)}
         />
       )}
 

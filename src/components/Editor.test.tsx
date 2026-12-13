@@ -22,8 +22,6 @@ const note = (over: Partial<Note> = {}): Note => ({
   content: '',
   color: null,
   pinned: false,
-  remindAt: null,
-  remindState: 'none',
   createdAt: 1,
   updatedAt: 1,
   deletedAt: null,
@@ -73,7 +71,7 @@ function renderEditor(opts: Opts = {}) {
       autosave={autosave}
       onTogglePin={noop}
       onPickColor={noop}
-      onRemind={noop}
+
       onDelete={noop}
       onToggleTodos={noop}
       todosOpen={false}
@@ -147,7 +145,7 @@ describe('Editor 待办入口', () => {
         autosave={fakeAutosave()}
         onTogglePin={noop}
         onPickColor={noop}
-        onRemind={noop}
+
         onDelete={noop}
         onToggleTodos={onToggleTodos}
         todosOpen={false}
@@ -167,7 +165,7 @@ describe('Editor 待办入口', () => {
         autosave={fakeAutosave()}
         onTogglePin={noop}
         onPickColor={noop}
-        onRemind={noop}
+
         onDelete={noop}
         onToggleTodos={noop}
         todosOpen
@@ -195,33 +193,6 @@ describe('Editor 顶部工具条', () => {
     expect(screen.getByTitle('置顶')).toBeTruthy()
   })
 
-  it('提醒按钮在无提醒时提示「设置提醒」，有提醒时显示时间', () => {
-    const { unmount } = renderEditor({ current: note() })
-    expect(screen.getByTitle('设置提醒')).toBeTruthy()
-    unmount()
-
-    renderEditor({
-      current: note({ remindAt: Date.now() + 3600_000, remindState: 'pending' }),
-    })
-    expect(screen.queryByTitle('设置提醒')).toBeNull()
-    // 1 小时后会走 fmtTime，形如「提醒 14:30」
-    expect(screen.getByTitle(/^提醒 /)).toBeTruthy()
-  })
-
-  it('提醒已错过时按钮明确写「已错过」，不能只靠颜色区分', () => {
-    renderEditor({
-      current: note({ remindAt: Date.now() - 3600_000, remindState: 'missed' }),
-    })
-    expect(screen.getByTitle('提醒已错过')).toBeTruthy()
-  })
-
-  it('已提醒过的标注「已提醒」并带相对时间', () => {
-    renderEditor({
-      current: note({ remindAt: Date.now() - 60_000, remindState: 'fired' }),
-    })
-    expect(screen.getByTitle(/已提醒/)).toBeTruthy()
-  })
-
   it('点颜色按钮回调对应色值，点当前色则取消', () => {
     const onPickColor = vi.fn()
     const store = fakeStore(note({ color: 'blue' }))
@@ -231,7 +202,7 @@ describe('Editor 顶部工具条', () => {
         autosave={fakeAutosave()}
         onTogglePin={noop}
         onPickColor={onPickColor}
-        onRemind={noop}
+
         onDelete={noop}
         onToggleTodos={noop}
         todosOpen={false}
@@ -258,7 +229,7 @@ describe('Editor 顶部工具条', () => {
         autosave={fakeAutosave()}
         onTogglePin={noop}
         onPickColor={onPickColor}
-        onRemind={noop}
+
         onDelete={noop}
         onToggleTodos={noop}
         todosOpen={false}
@@ -279,7 +250,7 @@ describe('Editor 顶部工具条', () => {
         autosave={fakeAutosave()}
         onTogglePin={noop}
         onPickColor={noop}
-        onRemind={noop}
+
         onDelete={onDelete}
         onToggleTodos={noop}
         todosOpen={false}
@@ -308,7 +279,7 @@ describe('Editor 保存状态指示', () => {
         autosave={fakeAutosave()}
         onTogglePin={noop}
         onPickColor={noop}
-        onRemind={noop}
+
         onDelete={noop}
         onToggleTodos={noop}
         todosOpen={false}
@@ -331,7 +302,7 @@ describe('Editor 保存状态指示', () => {
         autosave={fakeAutosave()}
         onTogglePin={noop}
         onPickColor={noop}
-        onRemind={noop}
+
         onDelete={noop}
         onToggleTodos={noop}
         todosOpen={false}
@@ -369,7 +340,7 @@ describe('Editor 待办键盘增强', () => {
           autosave={autosave}
           onTogglePin={noop}
           onPickColor={noop}
-          onRemind={noop}
+
           onDelete={noop}
           onToggleTodos={noop}
           todosOpen={false}

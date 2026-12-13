@@ -21,7 +21,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::db::Db;
-use crate::model::RemindState;
 
 /// 同一进程内自增的序号，用来拼临时文件名。
 ///
@@ -184,56 +183,7 @@ fn set_color_accepts_null_to_clear() {
 }
 
 #[test]
-fn reminder_fired_and_missed_are_distinct() {
-    let mut db = tmp_db();
-    let a = db.create("提醒 A", None, false).unwrap();
-    let b = db.create("提醒 B", None, false).unwrap();
-    let at = chrono::Utc::now().timestamp_millis() + 60_000;
 
-    db.set_reminder(&a.id, at).unwrap();
-    db.set_reminder(&b.id, at).unwrap();
-    db.mark_reminder(&a.id, RemindState::Fired).unwrap();
-    db.mark_reminder(&b.id, RemindState::Missed).unwrap();
-
-    assert_eq!(
-        db.get(&a.id).unwrap().unwrap().remind_state,
-        RemindState::Fired
-    );
-    assert_eq!(
-        db.get(&b.id).unwrap().unwrap().remind_state,
-        RemindState::Missed
-    );
-}
-
-#[test]
-fn due_reminders_respects_time_boundary() {
-    let mut db = tmp_db();
-    let n = db.create("到点提醒", None, false).unwrap();
-    let now = chrono::Utc::now().timestamp_millis();
-
-    db.set_reminder(&n.id, now + 60_000).unwrap();
-    assert!(
-        db.due_reminders(now).unwrap().is_empty(),
-        "还没到点不该返回"
-    );
-    let due = db.due_reminders(now + 120_000).unwrap();
-    assert_eq!(due.len(), 1, "过点后应返回");
-    assert_eq!(due[0].id, n.id);
-}
-
-#[test]
-fn clear_reminder_resets_state() {
-    let mut db = tmp_db();
-    let n = db.create("取消提醒", None, false).unwrap();
-    db.set_reminder(&n.id, chrono::Utc::now().timestamp_millis() + 60_000)
-        .unwrap();
-    db.clear_reminder(&n.id).unwrap();
-    let got = db.get(&n.id).unwrap().unwrap();
-    assert_eq!(got.remind_at, None);
-    assert_eq!(got.remind_state, RemindState::None);
-}
-
-#[test]
 fn backup_to_unwritable_path_fails_cleanly() {
     let mut db = tmp_db();
     db.create("要备份的", None, false).unwrap();

@@ -1,6 +1,5 @@
 /** 与 Rust 侧 model.rs 一一对应的类型定义。改字段名必须两边同步。 */
 
-export type RemindState = 'none' | 'pending' | 'fired' | 'missed'
 export type ColorKey = 'yellow' | 'blue' | 'green' | 'pink' | 'orange' | 'purple'
 export type FontSize = 'sm' | 'md' | 'lg'
 export type ThemeMode = 'system' | 'light' | 'dark'
@@ -21,8 +20,6 @@ export interface Note {
   content: string
   color: ColorKey | null
   pinned: boolean
-  remindAt: number | null
-  remindState: RemindState
   createdAt: number
   updatedAt: number
   deletedAt: number | null
@@ -33,8 +30,6 @@ export interface NoteSummary {
   title: string
   color: ColorKey | null
   pinned: boolean
-  remindAt: number | null
-  remindState: RemindState
   updatedAt: number
   deletedAt: number | null
   snippet: string | null

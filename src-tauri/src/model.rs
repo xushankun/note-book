@@ -1,35 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-/// 提醒状态。与前端 TS 类型一一对应（serde snake_case）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemindState {
-    None,
-    Pending,
-    Fired,
-    Missed,
-}
-
-impl RemindState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RemindState::None => "none",
-            RemindState::Pending => "pending",
-            RemindState::Fired => "fired",
-            RemindState::Missed => "missed",
-        }
-    }
-
-    pub fn parse(s: &str) -> Self {
-        match s {
-            "pending" => RemindState::Pending,
-            "fired" => RemindState::Fired,
-            "missed" => RemindState::Missed,
-            _ => RemindState::None,
-        }
-    }
-}
-
 /// 一条便笺。时间戳统一为 UTC 毫秒。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,8 +9,6 @@ pub struct Note {
     pub content: String,
     pub color: Option<String>,
     pub pinned: bool,
-    pub remind_at: Option<i64>,
-    pub remind_state: RemindState,
     pub created_at: i64,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
@@ -83,8 +51,6 @@ pub struct NoteSummary {
     pub title: String,
     pub color: Option<String>,
     pub pinned: bool,
-    pub remind_at: Option<i64>,
-    pub remind_state: RemindState,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
     /// 搜索命中时的片段（含关键词前后文），无搜索时为 None。
