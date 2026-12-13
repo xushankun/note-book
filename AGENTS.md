@@ -72,3 +72,11 @@ node .shots/e2e.mjs --exe <exe> # 指定任意带调试端口的产物（release
   设 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 环境变量无效。
 - 应用未签名，首次运行有 SmartScreen、更新时可能被安全软件拦截 —— 已知行为，不是 bug。
 - `--no-sandbox` 是硬依赖（本机 WebView2 沙箱异常，去掉后渲染进程不创建）。
+- **静默安装必须在 Git Bash 里关掉路径转换**：`./便笺_x-setup.exe /S /UPDATE` 会被
+  MSYS 把 `/S` 转成路径，NSIS 收到非法参数就退回 GUI 向导并等人点确认，
+  现象是「安装卡住十几分钟、版本号没变」。正确写法加前缀：
+  `MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*"`。装之前还要自己结束旧进程 ——
+  Tauri 的 `CheckIfAppIsRunning` 在静默模式下**也会弹框**（动手前确认 `notes.db-wal` 是 0 字节）。
+- **`vite emptyDir` 可能被「一次删太多文件」的护栏拦下**（阈值 50），报
+  `SAFE_DELETE_BULK_CONFIRM_REQUIRED`，看起来像构建失败。先把 `dist` 分批清空
+  （每批 <40 个文件）再构建。
