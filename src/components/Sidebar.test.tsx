@@ -34,7 +34,6 @@ const settings: Settings = {
   sidebarWidth: 258,
   closeToTrayHintShown: false,
   globalShortcut: 'Ctrl+Alt+N',
-  firstRunTipShown: false,
 }
 
 const info = (over: Partial<AppInfo> = {}): AppInfo => ({

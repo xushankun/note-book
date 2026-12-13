@@ -28,7 +28,6 @@ const settings: Settings = {
   sidebarWidth: 258,
   closeToTrayHintShown: false,
   globalShortcut: 'Ctrl+Alt+N',
-  firstRunTipShown: true,
 }
 
 const summary = (id: string, over: Partial<NoteSummary> = {}): NoteSummary => ({

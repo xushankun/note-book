@@ -71,7 +71,7 @@ pub struct VersionItem {
 pub struct Settings {
     /// 每个字段都必须能单独缺省。
     ///
-    /// 原来只有 font_family / global_shortcut / first_run_tip_shown 带 default，
+    /// 原来只有 font_family / global_shortcut 带 default，
     /// 而 theme / font_size / sidebar_width /
     /// close_to_tray_hint_shown 没有。而 `settings()` 的兜底是「整份 JSON
     /// 解析失败就回落默认值」—— 只要以后新增一个必填字段，或者某个老版本
@@ -103,17 +103,6 @@ pub struct Settings {
     /// 全部悄悄重置。加 default 才能真正兼容旧配置。
     #[serde(default = "default_global_shortcut")]
     pub global_shortcut: String,
-    /// 首启引导条是否已被用户关掉。
-    ///
-    /// 加 `#[serde(default)]`（bool 默认 false）：老配置里没有这一项，
-    /// 缺字段会让整份 settings 反序列化失败 —— 而 `settings()` 的兜底是
-    /// 「解析失败回落默认值」，等于把主题、字号、侧栏宽一起悄悄重置。
-    ///
-    /// 默认 false 意味着**升级上来的老用户也会看到一次引导条**。这是
-    /// 有意为之：他们同样从没被告知过全局快捷键，而这条提示只出现一次，
-    /// 关掉后永久不再出现。
-    #[serde(default)]
-    pub first_run_tip_shown: bool,
 }
 
 fn default_theme() -> String {
@@ -147,7 +136,6 @@ impl Default for Settings {
             sidebar_width: default_sidebar_width(),
             close_to_tray_hint_shown: false,
             global_shortcut: default_global_shortcut(),
-            first_run_tip_shown: false,
         }
     }
 }

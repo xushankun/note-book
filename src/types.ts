@@ -69,8 +69,6 @@ export interface Settings {
   closeToTrayHintShown: boolean
   /** 唤出窗口的全局快捷键，如 `Ctrl+Alt+N`；空串表示关闭 */
   globalShortcut: string
-  /** 首启引导条是否已被关掉。false 时主窗顶部显示一次快捷键提示 */
-  firstRunTipShown: boolean
 }
 
 export interface AppInfo {

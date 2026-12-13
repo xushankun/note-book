@@ -175,7 +175,6 @@ const settings = (): Settings => ({
   sidebarWidth: 258,
   closeToTrayHintShown: false,
   globalShortcut: 'Ctrl+Alt+N',
-  firstRunTipShown: false,
 })
 
 const info = (): AppInfo => ({
@@ -222,7 +221,7 @@ interface StoreOpts {
   switching?: boolean
   /** 传 null 表示 boot 中途失败、还没拿到 AppInfo（fatal 页的兜底文案要靠它验证）。 */
   info?: AppInfo | null
-  /** 覆盖部分设置项（首启引导条等用例需要） */
+  /** 覆盖部分设置项（主题、字号等用例需要） */
   settings?: Partial<Settings>
 }
 
@@ -1349,40 +1348,11 @@ describe('拖放导入 txt / md', () => {
   })
 })
 
-/* ================= 首启引导与批量整理 =================
+/* ================= 批量整理 =================
  *
- * 这两块都是"补产品缺口"的改动，测的重点不是像素，而是**几个不能错的承诺**：
- *   - 引导条：说用户真实的快捷键、关掉就不再出现；
- *   - 批量整理：选择模式下点击不打开便笺、删除必须二次确认、删除后退出模式。
+ * 测的重点不是像素，而是**几个不能错的承诺**：
+ *   选择模式下点击不打开便笺、删除必须二次确认、删除后退出模式。
  */
-
-describe('App 首启引导', () => {
-  it('没关过引导时显示用户实际的快捷键', () => {
-    setStore({ settings: { firstRunTipShown: false, globalShortcut: 'Ctrl+Shift+J' } })
-    render(<App />)
-    expect(screen.getByText('Ctrl+Shift+J')).toBeTruthy()
-    // 写死 Ctrl+Alt+N 的话，改过快捷键的用户照着按没反应
-    expect(screen.queryByText('Ctrl+Alt+N')).toBeNull()
-  })
-
-  it('关过之后不再出现', () => {
-    setStore({ settings: { firstRunTipShown: true } })
-    render(<App />)
-    expect(screen.queryByTitle('知道了，不再提示')).toBeNull()
-  })
-
-  it('点关闭：立刻隐藏并写进设置（关掉后永久不再出现靠这个落盘）', async () => {
-    const { actions } = setStore({ settings: { firstRunTipShown: false } })
-    api.updateSettings.mockResolvedValue(null)
-    render(<App />)
-
-    fireEvent.click(screen.getByTitle('知道了，不再提示'))
-    expect(actions.setSettings).toHaveBeenCalledWith(
-      expect.objectContaining({ firstRunTipShown: true }),
-    )
-    await waitFor(() => expect(api.updateSettings).toHaveBeenCalled())
-  })
-})
 
 describe('App 批量整理', () => {
   /** 打开右键菜单 → 点「多选」，进入选择模式。 */
@@ -1396,7 +1366,7 @@ describe('App 批量整理', () => {
   }
 
   it('右键「多选」进入选择模式，并先把这一条选上', async () => {
-    setStore({ notes: [summary('n1', { title: '甲' })], settings: { firstRunTipShown: true } })
+    setStore({ notes: [summary('n1', { title: '甲' })] })
     const { container } = render(<App />)
 
     await enterSelection(container, '甲')
@@ -1404,7 +1374,7 @@ describe('App 批量整理', () => {
   })
 
   it('选择模式下点行只勾选，不会切换正文', async () => {
-    setStore({ notes: [summary('n1', { title: '甲' }), summary('n2', { title: '乙' })], settings: { firstRunTipShown: true } })
+    setStore({ notes: [summary('n1', { title: '甲' }), summary('n2', { title: '乙' })] })
     api.getNote.mockResolvedValue(note('n2', { title: '乙', content: '乙正文' }))
     const { container } = render(<App />)
 
@@ -1418,7 +1388,7 @@ describe('App 批量整理', () => {
 
   it('批量删除必须先确认，确认前不发命令', async () => {
     api.deleteNotes.mockResolvedValue(2)
-    setStore({ notes: [summary('n1'), summary('n2')], settings: { firstRunTipShown: true } })
+    setStore({ notes: [summary('n1'), summary('n2')] })
     const { container } = render(<App />)
 
     await enterSelection(container, '标题')
@@ -1431,7 +1401,7 @@ describe('App 批量整理', () => {
 
   it('确认后一次性提交全部 id 并退出选择模式', async () => {
     api.deleteNotes.mockResolvedValue(2)
-    setStore({ notes: [summary('n1'), summary('n2')], settings: { firstRunTipShown: true } })
+    setStore({ notes: [summary('n1'), summary('n2')] })
     const { container } = render(<App />)
 
     await enterSelection(container, '标题')
@@ -1451,7 +1421,7 @@ describe('App 批量整理', () => {
 
   it('批量改色把选中的 id 与颜色一起提交，且留在选择模式里继续调', async () => {
     api.setColorMany.mockResolvedValue(1)
-    setStore({ notes: [summary('n1')], settings: { firstRunTipShown: true } })
+    setStore({ notes: [summary('n1')] })
     const { container } = render(<App />)
 
     await enterSelection(container, '标题')
@@ -1463,7 +1433,7 @@ describe('App 批量整理', () => {
   })
 
   it('Esc 退出选择模式', async () => {
-    setStore({ notes: [summary('n1')], settings: { firstRunTipShown: true } })
+    setStore({ notes: [summary('n1')] })
     const { container } = render(<App />)
 
     await enterSelection(container, '标题')
@@ -1474,7 +1444,7 @@ describe('App 批量整理', () => {
   })
 
   it('选择模式下按 Delete 走批量确认，而不是删掉当前打开的那一条', async () => {
-    setStore({ notes: [summary('n1'), summary('n2')], settings: { firstRunTipShown: true } })
+    setStore({ notes: [summary('n1'), summary('n2')] })
     const { container } = render(<App />)
 
     await enterSelection(container, '标题')

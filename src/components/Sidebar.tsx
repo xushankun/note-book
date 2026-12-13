@@ -57,13 +57,6 @@ interface Props {
   onRowMenu: (id: string, x: number, y: number) => void
   onNew: () => void
   /**
-   * 插在侧栏顶部操作区与搜索框之间的内容（目前用于首启引导条）。
-   *
-   * 用插槽而不是让 Sidebar 自己判断：引导条要不要显示、关掉后写什么，
-   * 属于 App 的状态；Sidebar 只负责「这个位置有一个空档」。
-   */
-  topSlot?: React.ReactNode
-  /**
    * 批量整理状态。不传 = 不具备批量能力（老调用方、单测），
    * 此时列表的一切交互与加这个功能之前**完全一致**。
    */
@@ -94,7 +87,6 @@ export function Sidebar({
   onTrash,
   onRowMenu,
   onNew,
-  topSlot,
   selection,
   onRowSelect,
   onBulkDelete,
@@ -567,8 +559,6 @@ export function Sidebar({
           </button>
         </div>
       </div>
-
-      {topSlot}
 
       <div className="search-wrap">
         <IconSearch />

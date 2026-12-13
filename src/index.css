@@ -2218,61 +2218,6 @@ body.sticker-page {
   color: var(--text-3);
 }
 
-/* ---------- 首启引导条 ----------
- *
- * 位置：侧栏顶部操作区与搜索框之间（与「+」按钮同区，才能解释两者区别）。
- * 一次性：关掉后写进 settings，永不再现。
- *
- * 用 --active 做底色而不是新造一个强调色：它已经是「当前关注」的语义色，
- * 且深浅两套主题里都有对应值，不会出现深色下刺眼的问题。
- */
-.first-run-tip {
-  flex: 0 0 auto;
-  margin: 0 10px 6px;
-  padding: 8px 9px 9px;
-  border-radius: var(--r-2);
-  background: var(--active);
-  border: 1px solid var(--border);
-  display: flex;
-  gap: 6px;
-  align-items: flex-start;
-}
-
-.fr-body { flex: 1 1 auto; min-width: 0; }
-
-.fr-row {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11.5px;
-  color: var(--text);
-  /* 图标与键帽都不该被压扁；文字允许换行而不是溢出 */
-  flex-wrap: wrap;
-}
-
-/* 键帽：等宽 + 细边框，让「Ctrl+Alt+N」一眼看出是按键而不是普通文字 */
-.fr-key {
-  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
-  font-size: 10.5px;
-  padding: 1px 4px;
-  border: 1px solid var(--border-2);
-  border-radius: 4px;
-  background: var(--panel);
-  color: var(--text);
-  white-space: nowrap;
-}
-
-.fr-text { color: var(--text-2); }
-
-.fr-sub {
-  margin-top: 3px;
-  font-size: 10.5px;
-  line-height: 1.5;
-  color: var(--text-3);
-}
-
-.fr-close { flex: 0 0 auto; margin-top: -1px; }
-
 /* ---------- 批量整理 ---------- */
 
 /* 勾选框替掉颜色点。尺寸按 15px 给（与待办抽屉一致），

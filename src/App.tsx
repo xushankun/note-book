@@ -23,7 +23,6 @@ import { useCtxMenu } from './hooks/useCtxMenu'
 import { resolveHotkey } from './lib/hotkeys'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar, type SidebarControl } from './components/Sidebar'
-import { FirstRunTip } from './components/FirstRunTip'
 import { Editor } from './components/Editor'
 import { CaptureOverlay } from './components/CaptureOverlay'
 import { SettingsDrawer } from './components/SettingsDrawer'
@@ -219,18 +218,6 @@ export default function App() {
       void un.then((f) => f())
     }
   }, [actions])
-
-  /* ---------- 首启引导条 ----------
-   * 关掉即写进 settings，之后永不再现。先改本地状态让它立刻消失，
-   * 再落盘 —— 反过来会让用户点了 × 之后还得等一次 IO 才看到它走。
-   */
-  const dismissFirstRunTip = useCallback(() => {
-    const next = { ...state.settings, firstRunTipShown: true }
-    actions.setSettings(next)
-    void api.updateSettings(next).catch(() => {
-      /* 落盘失败不提示：下次启动会再看到一次引导，代价远小于一次报错 */
-    })
-  }, [state.settings, actions])
 
   /* ---------- 新建 ----------
    * Ctrl+N 和底部「新建」按钮走同一条路，所以抽成一个函数：
@@ -508,14 +495,6 @@ export default function App() {
         onTrash={() => setTrashOpen(true)}
         onRowMenu={(id, x, y) => setCtx({ id, x, y })}
         onNew={() => void createNew()}
-        topSlot={
-          state.settings.firstRunTipShown ? null : (
-            <FirstRunTip
-              shortcut={state.settings.globalShortcut}
-              onDismiss={dismissFirstRunTip}
-            />
-          )
-        }
         selection={selection}
         onRowSelect={(id, shift) => {
           // Shift 连选需要知道「上一次点的是哪条」，锚点取集合里的第一条：
