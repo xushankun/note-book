@@ -71,7 +71,6 @@ export const INITIAL: State = {
     closeToTrayHintShown: false,
     globalShortcut: 'Ctrl+Alt+N',
     firstRunTipShown: false,
-    usageStatsEnabled: true,
   },
   info: null,
   trash: [],

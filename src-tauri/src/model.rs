@@ -71,8 +71,8 @@ pub struct VersionItem {
 pub struct Settings {
     /// 每个字段都必须能单独缺省。
     ///
-    /// 原来只有 font_family / global_shortcut / first_run_tip_shown /
-    /// usage_stats_enabled 带 default，theme / font_size / sidebar_width /
+    /// 原来只有 font_family / global_shortcut / first_run_tip_shown 带 default，
+    /// 而 theme / font_size / sidebar_width /
     /// close_to_tray_hint_shown 没有。而 `settings()` 的兜底是「整份 JSON
     /// 解析失败就回落默认值」—— 只要以后新增一个必填字段，或者某个老版本
     /// 恰好没写这一项，用户的主题、字号、侧栏宽会**一起**被悄悄重置。
@@ -114,16 +114,6 @@ pub struct Settings {
     /// 关掉后永久不再出现。
     #[serde(default)]
     pub first_run_tip_shown: bool,
-    /// 本地使用统计开关（PRD NFR-11：仅存本地、不含正文、可关闭）。
-    ///
-    /// 默认**开启**：不开启就拿不到 M-06（找回成功率）与 M-07（周留存）的
-    /// 任何数据，产品无法回答「有没有用」。但它是可关的，且关掉后不再写入。
-    #[serde(default = "default_true")]
-    pub usage_stats_enabled: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_theme() -> String {
@@ -158,7 +148,6 @@ impl Default for Settings {
             close_to_tray_hint_shown: false,
             global_shortcut: default_global_shortcut(),
             first_run_tip_shown: false,
-            usage_stats_enabled: true,
         }
     }
 }

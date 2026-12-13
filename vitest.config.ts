@@ -64,14 +64,6 @@ export default defineConfig({
          * （正文里按 Delete 删掉整条、批量整理时删掉没勾的那条）。
          * 纯函数才能穷举「按键 × 上下文」，所以按 lib 层口径卡满。 */
         'src/lib/hotkeys.ts',
-        /* M-06「找回成功」的判定器（30 秒窗口 / 结果集归属 / 一次只算一次）。
-         * 三条规则写错任何一条，指标会失真但**不会报错** —— 只能靠单测钉。
-         * 特别注意：不列进来就等于它在「lib 层 100%」的分母之外，
-         * 这种"看起来达标"的口径正是这份配置注释里记过好几遍的老毛病。 */
-        'src/lib/recall.ts',
-        /* 统计文案的六个分支（找回率有/无、周留存三态、活跃天数为 0）。
-         * 写错了只显示一句误导的话，不报错。 */
-        'src/lib/usageText.ts',
         'src/hooks/**/*.ts',
         'src/components/**/*.tsx',
         'src/App.tsx',
@@ -100,10 +92,6 @@ export default defineConfig({
         'src/lib/appearance.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
         'src/lib/listWindow.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/hotkeys.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
-        /* 这两条是 v0.5.0 新增的统计逻辑，同样按 lib 层口径卡满 ——
-         * 它们算的是「产品有没有用」的指标，错了不会崩，只会给出一份假结论。 */
-        'src/lib/recall.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
-        'src/lib/usageText.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
       },
     },
   },

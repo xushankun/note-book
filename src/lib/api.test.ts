@@ -67,12 +67,6 @@ const cases: Case[] = [
   { name: 'setColorMany', args: [['n1'], 'blue'], cmd: 'set_color_many', params: { ids: ['n1'], color: 'blue' } },
   { name: 'setColorMany', args: [['n1'], null], cmd: 'set_color_many', params: { ids: ['n1'], color: null } },
 
-  // ---------- 本地使用统计 ----------
-  { name: 'recordUsage', args: ['search'], cmd: 'record_usage', params: { event: 'search' } },
-  { name: 'recordUsage', args: ['searchFollowedOpen'], cmd: 'record_usage', params: { event: 'searchFollowedOpen' } },
-  { name: 'recordUsage', args: ['recordCreated'], cmd: 'record_usage', params: { event: 'recordCreated' } },
-  { name: 'usageStats', args: [], cmd: 'usage_stats', params: null },
-  { name: 'clearUsage', args: [], cmd: 'clear_usage', params: null },
 
   // ---------- 数据 ----------
   { name: 'exportAll', args: ['D:/out'], cmd: 'export_all', params: { path: 'D:/out' } },

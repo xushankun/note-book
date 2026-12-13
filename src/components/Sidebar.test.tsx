@@ -35,7 +35,6 @@ const settings: Settings = {
   closeToTrayHintShown: false,
   globalShortcut: 'Ctrl+Alt+N',
   firstRunTipShown: false,
-  usageStatsEnabled: true,
 }
 
 const info = (over: Partial<AppInfo> = {}): AppInfo => ({

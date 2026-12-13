@@ -83,10 +83,6 @@ const api = vi.hoisted(() => ({
   // 批量整理（右键「多选」进入、底部操作条触发）
   deleteNotes: vi.fn(async () => 0),
   setColorMany: vi.fn(async () => 0),
-  // 本地使用统计：App 在搜索/新建/打开结果时上报，缺了会抛 not a function
-  recordUsage: vi.fn(async () => undefined),
-  usageStats: vi.fn(async () => null),
-  clearUsage: vi.fn(async () => undefined),
 }))
 vi.mock('./lib/api', () => ({ api }))
 
@@ -180,7 +176,6 @@ const settings = (): Settings => ({
   closeToTrayHintShown: false,
   globalShortcut: 'Ctrl+Alt+N',
   firstRunTipShown: false,
-  usageStatsEnabled: true,
 })
 
 const info = (): AppInfo => ({
@@ -227,7 +222,7 @@ interface StoreOpts {
   switching?: boolean
   /** 传 null 表示 boot 中途失败、还没拿到 AppInfo（fatal 页的兜底文案要靠它验证）。 */
   info?: AppInfo | null
-  /** 覆盖部分设置项（首启引导条、统计开关等用例需要） */
+  /** 覆盖部分设置项（首启引导条等用例需要） */
   settings?: Partial<Settings>
 }
 

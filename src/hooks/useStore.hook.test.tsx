@@ -32,7 +32,6 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
   closeToTrayHintShown: false,
   globalShortcut: 'Ctrl+Alt+N',
   firstRunTipShown: false,
-  usageStatsEnabled: true,
   ...over,
 })
 

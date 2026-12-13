@@ -5,7 +5,6 @@ import { listen } from '@tauri-apps/api/event'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { api } from './lib/api'
-import { createRecallMark } from './lib/recall'
 import { perfMark } from './lib/perf'
 import {
   EVENT_NOTE_CHANGED,
@@ -55,12 +54,6 @@ export default function App() {
   const [draft, setDraft] = useState('')
   const draftRef = useRef('')
   draftRef.current = draft
-
-  /* M-06「找回成功」的判定器。惰性建一次，跨渲染保持。
-   * 规则（30 秒窗口 / 结果集归属 / 一次只算一次）全在 lib/recall.ts，有单测。 */
-  const recallRef = useRef<ReturnType<typeof createRecallMark> | null>(null)
-  if (!recallRef.current) recallRef.current = createRecallMark()
-  const recallMark = recallRef.current
 
   /* 批量整理。补的是 PRD RK-02（全册最高风险 16 分）缺失的缓解措施：
    * 搜索只能"找到"，不能帮用户"减量"。 */
@@ -162,17 +155,6 @@ export default function App() {
         const note = await api.getNote(id)
         actions.setCurrent(note)
         await actions.reload()
-
-        /* M-06 的分子：这次打开是不是「刚搜出来的结果之一」、且在 30 秒内。
-         *
-         * 口径写在 lib/recall.ts 里（纯函数、有单测），这里只负责把两边的
-         * 时间点喂进去。写成内联 if 的话，「30 秒」「结果集合」「只能算一次」
-         * 这三条规则会散在组件里，改一处忘一处。
-         *
-         * 只在选中路径上报，不在 reload / 键盘导航里补报：用户从别处
-         * （托盘、贴纸、Ctrl+N）打开一条，本来就不是"搜回来的"。
-         */
-        if (recallMark.consume(id)) void api.recordUsage('searchFollowedOpen').catch(() => {})
       } catch (e) {
         actions.toast('读取失败', String(e))
       } finally {
@@ -250,35 +232,6 @@ export default function App() {
     })
   }, [state.settings, actions])
 
-  /* ---------- 本地使用统计（PRD NFR-11） ----------
-   *
-   * 两个 effect 分工：
-   *   1. 搜索**次数**：按 query 变化计，延迟 160ms（略大于 useStore 的 140ms
-   *      防抖），保证连续输入只记一次 —— 否则「一次搜索」会被记成七八次，
-   *      M-06 的分母直接失真；
-   *   2. 搜索**结果集**：用 state.notes 标记。query 非空时 notes 就是当前
-   *      结果集，所以「结果集最后一次更新后的 30 秒」是它最准确的定义。
-   *      列表因编辑而刷新时会续上窗口 —— 这对分子是宽松的，但方向没错：
-   *      用户确实是在搜索上下文里打开了结果。
-   *
-   * 上报全部 catch 掉：统计不该成为任何操作的失败点。
-   */
-  useEffect(() => {
-    if (!state.query.trim()) return
-    const t = setTimeout(() => {
-      void api.recordUsage('search').catch(() => {})
-    }, 160)
-    return () => clearTimeout(t)
-  }, [state.query])
-
-  useEffect(() => {
-    if (!state.query.trim()) {
-      recallMark.clear()
-      return
-    }
-    recallMark.mark(state.notes.map((n) => n.id))
-  }, [state.query, state.notes, recallMark])
-
   /* ---------- 新建 ----------
    * Ctrl+N 和底部「新建」按钮走同一条路，所以抽成一个函数：
    * 两处各写一遍的话，"新建失败怎么提示"迟早会不一致。
@@ -288,8 +241,6 @@ export default function App() {
       // allowEmpty: 新建就是要一条空白便笺 —— 不给 true 的话后端会
       // 以「内容为空」拒绝，这个快捷键从上线起一直是坏的。
       const n = await api.createNote('', null, true)
-      // 统计：新建次数与活跃日。失败静默 —— 统计不该成为新建的失败点。
-      void api.recordUsage('recordCreated').catch(() => {})
       await actions.reload()
       const full = await api.getNote(n.id)
       actions.setCurrent(full)

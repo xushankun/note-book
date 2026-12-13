@@ -2167,7 +2167,7 @@ mod tests {
                      ('n-normal', '普通便笺的第二版', 200);
 
                  INSERT INTO settings(key, value) VALUES
-                     ('app', '{{\"theme\":\"light\",\"fontSize\":\"large\",\"sidebarWidth\":300}}');",
+                     ('app', '{{\"theme\":\"light\",\"fontSize\":\"large\",\"sidebarWidth\":300,\"usageStatsEnabled\":true}}');",
                 now = now,
                 due = now - 1_000,
                 trash = now,
@@ -2209,7 +2209,9 @@ mod tests {
         assert_eq!(db.versions("n-normal").unwrap().len(), 2, "历史版本被清掉了");
 
         // 6) 设置在：老 JSON 缺字段（fontFamily / globalShortcut / 首启引导标记），
-        //    必须靠 serde default 兜住，而不是整份回落到默认值。
+        //    必须靠 serde default 兜住，而不是整份回落到默认值；
+        //    同时它还带着 v0.7.0 已删的 usageStatsEnabled —— 未知字段被忽略，
+        //    不能让整份解析失败（那会把主题、字号、侧栏宽一起悄悄重置）。
         let s = db.settings();
         assert_eq!(s.theme, "light", "主题被重置成默认值了");
         assert_eq!(s.font_size, "large");

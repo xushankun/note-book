@@ -15,7 +15,6 @@ import type {
   StickerRow,
   StickerToggle,
   UpdateCheck,
-  UsageSummary,
 } from '../types'
 
 export const api = {
@@ -92,12 +91,6 @@ export const api = {
   setColorMany: (ids: string[], color: ColorKey | null) =>
     invoke<number>('set_color_many', { ids, color }),
 
-  // 本地使用统计（PRD NFR-11）
-  /** 上报一次使用事件。开关在后端再判一次，关掉后不写入 */
-  recordUsage: (event: 'search' | 'searchFollowedOpen' | 'recordCreated') =>
-    invoke<void>('record_usage', { event }),
-  usageStats: () => invoke<UsageSummary>('usage_stats'),
-  clearUsage: () => invoke<void>('clear_usage'),
 
   // 数据
   exportAll: (path: string) => invoke<number>('export_all', { path }),
