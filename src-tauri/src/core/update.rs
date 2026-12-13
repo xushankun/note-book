@@ -49,6 +49,58 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// 所有请求共用的 UA。
+///
+/// GitHub 要求带 UA，否则 403；带上应用名也便于对方限流时做 attribution。
+/// 抽成常量是因为它要出现在三个地方（查 release、取签名、下安装包），
+/// 而这三处原来各写一遍 `concat!` —— 改格式时忘一处不会报错，只会让
+/// 某个请求被 GitHub 当成匿名流量。
+const UA: &str = concat!("notes-book/", env!("CARGO_PKG_VERSION"));
+
+/// 建一个带超时策略与系统代理的 HTTP agent。
+///
+/// 两个调用点（API 查询、安装包下载）除了超时策略不同，其余完全一样：
+/// 都要跟随 HTTPS_PROXY / ALL_PROXY / NO_PROXY。原来这段是两份拷贝，
+/// 改代理逻辑时极容易只改一处。
+///
+/// `global` 与 `connect/recv` 互斥使用：查询用总时限（要保证 20s 内有答案），
+/// 下载用分项时限（大包不该被总时限砍断）。
+fn agent(
+    global: Option<Duration>,
+    connect: Option<Duration>,
+    recv: Option<Duration>,
+) -> ureq::Agent {
+    let mut b = ureq::Agent::config_builder();
+    if let Some(t) = global {
+        b = b.timeout_global(Some(t));
+    }
+    if let Some(t) = connect {
+        b = b.timeout_connect(Some(t));
+    }
+    if let Some(t) = recv {
+        b = b.timeout_recv_response(Some(t));
+    }
+
+    // 跟随系统代理环境变量。这一条对国内用户很实际：GitHub 在很多网络下
+    // 需要代理才能连，而用户通常已经为 git / 浏览器配好了环境变量。
+    // 应用自己不去读，表现就是「浏览器能开 GitHub，便笺说网络超时」。
+    //
+    // 不读 Windows 系统代理设置（注册表里的 ProxyServer）：那需要额外的
+    // crate 与 UI 解析（PAC 脚本没法简单支持），而真正需要代理的用户
+    // 基本都会设环境变量。宁可少支持一种，也不要在启动时读注册表却读不准。
+    if let Some(p) = ureq::Proxy::try_from_env() {
+        b = b.proxy(Some(p));
+    }
+    b.build().new_agent()
+}
+
+/// 查询用 agent：单一总时限。超时分开设的理由是「连接慢」和「传输卡住」
+/// 是两种病，给同一个值会误判；但查询的语义是「20 秒内必须有答案」，
+/// 所以这里只需要总时限。
+fn http_agent() -> ureq::Agent {
+    agent(Some(CHECK_TIMEOUT), None, None)
+}
+
 // ---------- 对外数据结构 ----------
 
 /// 检查结果。`version` 是远端最新版，`current` 是本地版本。
@@ -174,27 +226,34 @@ pub fn load_pending(data_dir: &Path) -> Option<PendingUpdate> {
 ///
 /// 返回是否真的清掉了东西，便于日志与测试断言。
 pub fn cleanup_stale_pending(data_dir: &Path, current: &str) -> bool {
-    let Some(p) = load_pending(data_dir) else {
-        // 没有 pending，但仍然可能有孤儿安装包（pending.json 丢了、exe 还在）
-        prune_old(data_dir, None);
-        return false;
-    };
-    if is_newer(&p.version, current) {
-        // 确实是「还没装上的新版本」，留着，用户下次打开还能直接装
-        return false;
+    // 「还没装上的新版本」要留着：用户下次打开设置页还能直接装。
+    // 判断与清理共用同一个判据，避免「决定留、却顺手 prune 掉了」。
+    let pending = load_pending(data_dir);
+    let keep = pending
+        .as_ref()
+        .filter(|p| is_newer(&p.version, current))
+        .map(|p| p.version.clone());
+    let stale = pending.is_some() && keep.is_none();
+
+    if stale {
+        let _ = clear_pending(data_dir);
     }
-    let _ = clear_pending(data_dir);
-    // 顺手扫掉可能残留的其他旧包（跳过前几个版本没装的场景）
-    prune_old(data_dir, None);
-    true
+
+    // 两种情况都要扫旧包：
+    //   - 没有 pending：可能 pending.json 丢了但 exe 还在（孤儿）
+    //   - 刚清掉 pending：它本身和更早的残留都该走
+    // 有待装新版时把 keep 传进去，只清「除它以外」的旧包 ——
+    // 原来这条路径完全不清，连着跳过几个版本就会堆一堆。
+    prune_old(data_dir, keep.as_deref());
+    stale
 }
 
 /// 写入待安装记录。先写临时文件再改名，避免写一半断电留下坏 JSON。
 pub fn save_pending(data_dir: &Path, p: &PendingUpdate) -> AppResult<()> {
-    let dir = updates_dir(data_dir);
-    fs::create_dir_all(&dir)?;
-    let target = dir.join("pending.json");
-    let tmp = dir.join("pending.json.tmp");
+    fs::create_dir_all(updates_dir(data_dir))?;
+    // 用 pending_path 而不是再拼一次 "pending.json"：改名时只改一处
+    let target = pending_path(data_dir);
+    let tmp = target.with_extension("json.tmp");
     let body = serde_json::to_vec_pretty(p)?;
     fs::write(&tmp, body)?;
     fs::rename(&tmp, &target)?;
@@ -385,26 +444,6 @@ struct GhAsset {
     browser_download_url: String,
 }
 
-fn http_agent() -> ureq::Agent {
-    // 超时分开设：连接慢和传输卡住是两种病，给同一个值会误判
-    let mut b = ureq::Agent::config_builder().timeout_global(Some(CHECK_TIMEOUT));
-
-    // 跟随系统代理环境变量（HTTPS_PROXY / ALL_PROXY / NO_PROXY）。
-    //
-    // 这一条对国内用户很实际：GitHub 在很多网络下需要代理才能连，
-    // 而用户通常已经为 git / 浏览器配好了环境变量。应用自己不去读，
-    // 表现就是「浏览器能开 GitHub，便笺说网络超时」—— 用户很难理解。
-    //
-    // 不读 Windows 系统代理设置（注册表里的 ProxyServer）：
-    // 那需要额外的 crate 与 UI 解析（PAC 脚本没法简单支持），
-    // 而真正需要代理的用户基本都会设环境变量。宁可少支持一种，
-    // 也不要在启动时读注册表却读不准。
-    if let Some(p) = ureq::Proxy::try_from_env() {
-        b = b.proxy(Some(p));
-    }
-    b.build().new_agent()
-}
-
 fn fetch_release() -> AppResult<GhRelease> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
 
@@ -415,13 +454,17 @@ fn fetch_release() -> AppResult<GhRelease> {
     //
     // 只重试 1 次而不是 3 次：真没网时重试只是让用户多等 20 秒。
     // 也不重试 403/404 —— 那些重试不会变好，属于确定性失败。
+    //
+    // 「值不值得重试」由 `classify_http_err` 在分类错误时一并判定，
+    // 不再靠匹配错误文案里的中文：原来写成 `contains("网络") || contains("超时")`，
+    // 改一句用户可见文案就会静默失去重试能力，而且不报错。
     let mut last_err = None;
     for attempt in 0..2 {
         match try_fetch_release(&url) {
             Ok(r) => return Ok(r),
-            Err(e) => {
-                let retryable = e.to_string().contains("网络") || e.to_string().contains("超时");
-                last_err = Some(e);
+            Err(f) => {
+                let retryable = f.retryable;
+                last_err = Some(f.err);
                 if !retryable || attempt == 1 {
                     break;
                 }
@@ -431,44 +474,69 @@ fn fetch_release() -> AppResult<GhRelease> {
     Err(last_err.unwrap_or_else(|| AppError::Io("检查更新失败".into())))
 }
 
-fn try_fetch_release(url: &str) -> AppResult<GhRelease> {
+fn try_fetch_release(url: &str) -> Result<GhRelease, HttpFailure> {
     let mut res = http_agent()
         .get(url)
         .header("Accept", "application/vnd.github+json")
         // GitHub 要求带 UA，否则 403。带上应用名也便于对方限流时 attribution
-        .header("User-Agent", concat!("notes-book/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", UA)
         .call()
-        .map_err(|e| map_http_err(e, "检查更新失败"))?;
+        .map_err(|e| classify_http_err(e, "检查更新失败"))?;
 
     res.body_mut()
         .read_json::<GhRelease>()
-        .map_err(|e| AppError::Io(format!("更新信息解析失败：{e}")))
+        .map_err(|e| {
+            // 解析失败不是网络问题：重试同一个响应体也解不出来
+            HttpFailure {
+                err: AppError::Io(format!("更新信息解析失败：{e}")),
+                retryable: false,
+            }
+        })
 }
 
-/// 把 ureq 的错误翻译成人话。
+/// 一次 HTTP 失败：给用户看的错误 + 是否值得重试。
+///
+/// 两件事必须一起决定，不能拆开：判断「值不值得重试」和「怎么向用户解释」
+/// 依赖同一份错误分类，拆到两处写就会漂移 —— 而漂移的表现是「某类错误
+/// 文案变了，但重试逻辑还按旧文案判断」，静默失效。
+struct HttpFailure {
+    err: AppError,
+    /// true = 换一次请求可能就好了（超时、连接被重置、5xx）
+    retryable: bool,
+}
+
+/// 把 ureq 的错误翻译成人话，并标出是否可重试。
 ///
 /// 默认的 `Display` 是给开发者看的（`http status: 404`、
 /// `io: peer closed connection without sending TLS close_notify`），
 /// 直接抛给用户等于没说。这里按「用户能采取什么动作」分类。
-fn map_http_err(e: ureq::Error, ctx: &str) -> AppError {
-    let msg = match e {
-        ureq::Error::StatusCode(code) => match code {
-            403 => "GitHub 拒绝了请求（查询太频繁）。请过几分钟再试".to_string(),
-            // 404 的措辞要能覆盖两种真实情况：仓库/版本不存在，
-            // 以及「资产文件名不对」。取签名时尤其容易撞上后者
-            // （比如早期版本根本没上传 .sig），说成「版本没发布」会误导排查方向。
-            404 => format!("请求的资源不存在（HTTP 404）。如果是取签名失败，\
-                 多半是这个版本发布时还没启用签名。请联系作者确认"),
-            429 => "请求太频繁，被 GitHub 限流了。请过几分钟再试".to_string(),
-            _ => format!("GitHub 返回了 HTTP {code}"),
-        },
+fn classify_http_err(e: ureq::Error, ctx: &str) -> HttpFailure {
+    let (msg, retryable) = match e {
+        ureq::Error::StatusCode(code) => {
+            let m = match code {
+                403 => "GitHub 拒绝了请求（查询太频繁）。请过几分钟再试".to_string(),
+                // 404 的措辞要能覆盖两种真实情况：仓库/版本不存在，
+                // 以及「资产文件名不对」。取签名时尤其容易撞上后者
+                // （比如早期版本根本没上传 .sig），说成「版本没发布」会误导排查方向。
+                404 => format!("请求的资源不存在（HTTP 404）。如果是取签名失败，\
+                     多半是这个版本发布时还没启用签名。请联系作者确认"),
+                429 => "请求太频繁，被 GitHub 限流了。请过几分钟再试".to_string(),
+                // 5xx 是服务端临时故障，隔一秒再来是对的
+                500..=599 => format!("GitHub 服务暂时不可用（HTTP {code}），请稍后重试"),
+                _ => format!("GitHub 返回了 HTTP {code}"),
+            };
+            (m, (500..=599).contains(&code))
+        }
         ureq::Error::Timeout(_) => {
             // 这条要特别说清「可能是什么原因」，否则用户只会反复点。
             // 国内访问 GitHub 失败大多是网络环境问题，不是应用坏了。
-            "网络超时。GitHub 在当前网络下可能无法直接访问：\
-             如果用了代理，请确认 HTTPS_PROXY 环境变量指向可用的代理；\
-             也可以换个网络再试"
-                .to_string()
+            (
+                "网络超时。GitHub 在当前网络下可能无法直接访问：\
+                 如果用了代理，请确认 HTTPS_PROXY 环境变量指向可用的代理；\
+                 也可以换个网络再试"
+                    .to_string(),
+                true,
+            )
         }
         other => {
             let s = other.to_string();
@@ -476,15 +544,19 @@ fn map_http_err(e: ureq::Error, ctx: &str) -> AppError {
             // 且**内容通常已经收全**。原样抛给用户是一串 rustls 文档链接，
             // 毫无意义，这里改写成可理解的描述。
             if s.contains("close_notify") || s.contains("UnexpectedEof") || s.contains("Peer disconnected") {
-                "连接被中断（GitHub 提前断开了连接）。多半是网络不稳定，重试一次通常就好".to_string()
+                ("连接被中断（GitHub 提前断开了连接）。多半是网络不稳定，重试一次通常就好".to_string(), true)
             } else if s.contains("dns") || s.contains("resolve") {
-                "域名解析失败。请检查网络连接或 DNS 设置".to_string()
+                // DNS 解析失败重试也是同一个结果：改了 DNS 或换了网络才会好
+                ("域名解析失败。请检查网络连接或 DNS 设置".to_string(), false)
             } else {
-                format!("网络请求失败：{s}")
+                (format!("网络请求失败：{s}"), false)
             }
         }
     };
-    AppError::Io(format!("{ctx}：{msg}"))
+    HttpFailure {
+        err: AppError::Io(format!("{ctx}：{msg}")),
+        retryable,
+    }
 }
 
 /// 在 release 资产里找当前平台的安装包。
@@ -496,15 +568,9 @@ fn pick_asset(release: &GhRelease, version: &str) -> Option<GhAsset> {
     release.assets.iter().find(|a| a.name == want).cloned()
 }
 
-/// 找签名文件。tauri 产出的名字是 `<安装包>.sig`。
-///
-/// 仅用于测试与人工排查：真正的下载路径是在安装包 URL 后面直接拼 `.sig`，
-/// 因为 Release 里 `.sig` 与 `.exe` 必然同源，不需要再从资产列表里反查。
-#[cfg(test)]
-fn pick_sig(release: &GhRelease, version: &str) -> Option<GhAsset> {
-    let want = format!("{}.sig", installer_name(version));
-    release.assets.iter().find(|a| a.name == want).cloned()
-}
+// 找 `.sig` 资产的函数只在测试里用（`pick_sig`，见 tests 模块）：
+// 真正的下载路径是在安装包 URL 后面直接拼 `.sig`，因为 Release 里
+// `.sig` 与 `.exe` 必然同源，不需要再从资产列表里反查。
 
 /// 检查更新。`current` 由调用方传入（编译期版本号）。
 pub fn check(current: &str, data_dir: &Path) -> AppResult<UpdateCheck> {
@@ -515,50 +581,93 @@ pub fn check(current: &str, data_dir: &Path) -> AppResult<UpdateCheck> {
 
     // 没有更新时不必挑资产，但仍然报一下本地已缓存的状态，
     // 否则用户在「已是最新」时看不到自己下过的东西（虽然一般不会出现）
-    let asset = pick_asset(&rel, &latest);
     let pending = load_pending(data_dir);
     let downloaded = pending
         .as_ref()
         .map(|p| p.version == latest)
         .unwrap_or(false);
 
-    let Some(a) = asset else {
-        // 有新版本但没有对应资产：这是发版流程的问题，不是用户的问题。
-        // 如实说「找不到安装包」，不要伪装成「已是最新」。
-        if available {
-            return Err(AppError::NotFound(format!(
-                "v{latest} 已发布，但找不到安装包 {ASSET_PREFIX}{latest}_x64-setup.exe。请稍后重试或联系作者"
-            )));
-        }
-        return Ok(UpdateCheck {
-            available: false,
-            current: current.to_string(),
-            latest,
-            notes: rel.body.unwrap_or_default(),
-            url: String::new(),
-            size: 0,
-            sha256: None,
-            downloaded,
-        });
-    };
-
-    Ok(UpdateCheck {
+    // 先拼出「无资产」时的完整结果，拿到资产再补 url / size / sha256。
+    // 原来这个结构体写了两遍，加字段时必有一处漏 —— 而漏的那处不会报错，
+    // 只会让某个分支返回 `size: 0`，前端进度条与校验就会跟着错。
+    //
+    // 先借用 `rel` 选资产，再构造结果（那一步会取走 `body` 与 `latest`）：
+    // 反过来会让 `rel` 处于部分移动状态，之后不能再整体借用（E0382）。
+    let asset = pick_asset(&rel, &latest);
+    let mut out = UpdateCheck {
         available,
         current: current.to_string(),
         latest,
         notes: rel.body.unwrap_or_default(),
-        url: a.browser_download_url,
-        size: a.size,
-        sha256: a.digest,
+        url: String::new(),
+        size: 0,
+        sha256: None,
         downloaded,
-    })
+    };
+
+    match asset {
+        Some(a) => {
+            out.url = a.browser_download_url;
+            out.size = a.size;
+            out.sha256 = a.digest;
+        }
+        // 有新版本但没有对应资产：这是发版流程的问题，不是用户的问题。
+        // 如实说「找不到安装包」，不要伪装成「已是最新」。
+        None if available => {
+            return Err(AppError::NotFound(format!(
+                "v{} 已发布，但找不到安装包 {ASSET_PREFIX}{}_x64-setup.exe。请稍后重试或联系作者",
+                out.latest, out.latest
+            )));
+        }
+        None => {}
+    }
+
+    Ok(out)
 }
 
 // ---------- 下载 ----------
 
+/// 下载中的临时文件；不显式转正，析构时就被删掉。
+///
+/// 原来「失败不留半成品」是靠每个失败分支手写一遍 `remove_file` —— 五处。
+/// 那等于把一条对外承诺交给人工记忆：以后再加第六个校验步骤，漏写一次，
+/// `updates/` 下就会留一个 `.part`，而 `pending.json` 不指向它，没人会去清。
+///
+/// 用 Drop 之后，承诺由类型保证：`download` 里任何 `?` 提前返回，
+/// 临时文件都会被带走，只有 `commit()` 这一条路能让它留下来。
+struct PartGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl PartGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, committed: false }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 原子转正：改成最终文件名。之后 Drop 不再删它。
+    fn commit(mut self, dest: &Path) -> AppResult<()> {
+        fs::rename(&self.path, dest)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// 下载安装包与签名，逐字节比对大小，最后做哈希与签名双重校验。
 ///
-/// 任何一步失败都不留半成品：`.part` 临时文件会被删掉，
+/// 任何一步失败都不留半成品：`.part` 临时文件由 `PartGuard` 在析构时删掉，
 /// 不会出现「pending.json 指向一个损坏 exe」的状态。
 ///
 /// `on_progress` 每 64KB 回调一次 —— 太少会导致 UI 线程被 IPC 淹掉，
@@ -577,28 +686,19 @@ pub fn download(
 
     let name = installer_name(version);
     let final_path = dir.join(&name);
-    let part_path = dir.join(format!("{name}.part"));
+    // 临时文件由 PartGuard 托管：任何一步失败（含以后的第 N 步）它在析构时
+    // 自动删掉，不需要每个分支记得写 remove_file。
+    let part = PartGuard::new(dir.join(format!("{name}.part")));
 
-    // 先清掉同版本的旧包，避免「文件已存在」导致后续逻辑走错分支
-    let _ = fs::remove_file(&part_path);
+    // 下载**不设**总时限：慢网下大包本来就该慢慢下，
+    // 设总时限等于惩罚网速慢的用户。只防「连不上」与「连上了不吐数据」。
+    let http = agent(None, Some(CONNECT_TIMEOUT), Some(READ_TIMEOUT));
 
-    let agent = {
-        // 下载**不设**总时限：慢网下大包本来就该慢慢下，
-        // 设总时限等于惩罚网速慢的用户。只防「连不上」与「连上了不吐数据」。
-        let mut b = ureq::Agent::config_builder()
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_recv_response(Some(READ_TIMEOUT));
-        if let Some(p) = ureq::Proxy::try_from_env() {
-            b = b.proxy(Some(p));
-        }
-        b.build().new_agent()
-    };
-
-    let mut res = agent
+    let mut res = http
         .get(url)
-        .header("User-Agent", concat!("notes-book/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", UA)
         .call()
-        .map_err(|e| map_http_err(e, "下载安装包失败"))?;
+        .map_err(|e| classify_http_err(e, "下载安装包失败").err)?;
 
     // 远端声明的长度可能和 API 报的不一致（CDN 偶尔加壳）。
     // 以实际传输为准记进度，但最终以 API 的 size 为验收标准。
@@ -611,7 +711,8 @@ pub fn download(
         .unwrap_or(size);
 
     let mut reader = res.body_mut().as_reader();
-    let mut out = fs::File::create(&part_path)?;
+    // create 会截断上次残留的同名 .part，不需要先 remove
+    let mut out = fs::File::create(part.path())?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut written: u64 = 0;
     let mut last_emit: u64 = 0;
@@ -636,26 +737,17 @@ pub fn download(
 
     // 大小不符：不是传输截断就是服务器给了别的东西。都不该继续。
     if size > 0 && written != size {
-        let _ = fs::remove_file(&part_path);
         return Err(AppError::Io(format!(
             "下载不完整：收到 {written} 字节，应为 {size} 字节。请重试"
         )));
     }
 
     // 哈希先做（便宜），签名后做（贵的但能证明来源）
-    if let Err(e) = verify_sha256(&part_path, expected_sha) {
-        let _ = fs::remove_file(&part_path);
-        return Err(e);
-    }
+    verify_sha256(part.path(), expected_sha)?;
 
     let sig_url = format!("{url}.sig");
     match fetch_sig_text(&sig_url) {
-        Ok(sig) => {
-            if let Err(e) = verify_signature(&part_path, &sig, pubkey) {
-                let _ = fs::remove_file(&part_path);
-                return Err(e);
-            }
-        }
+        Ok(sig) => verify_signature(part.path(), &sig, pubkey)?,
         Err(e) => {
             // 拿不到签名就中止。这是刻意的严格策略，理由：
             //
@@ -670,15 +762,14 @@ pub fn download(
             // 后两种都不该让用户装上。宁可报错让人来问，也不要静默装一个
             // 无法验证来源的可执行文件 —— 那等于把签名这道防线废掉，
             // 前面所有校验都白做。
-            let _ = fs::remove_file(&part_path);
             return Err(AppError::Io(format!(
                 "无法获取安装包签名，已中止下载：{e}。为安全起见，未通过签名校验的更新不会被安装"
             )));
         }
     }
 
-    // 校验全过，才从 .part 转正
-    fs::rename(&part_path, &final_path)?;
+    // 校验全过，才从 .part 转正（这一步之后 PartGuard 不再删它）
+    part.commit(&final_path)?;
 
     let p = PendingUpdate {
         version: version.to_string(),
@@ -694,9 +785,9 @@ pub fn download(
 fn fetch_sig_text(url: &str) -> AppResult<String> {
     let mut res = http_agent()
         .get(url)
-        .header("User-Agent", concat!("notes-book/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", UA)
         .call()
-        .map_err(|e| map_http_err(e, "获取签名失败"))?;
+        .map_err(|e| classify_http_err(e, "获取签名失败").err)?;
     res.body_mut()
         .read_to_string()
         .map_err(|e| AppError::Io(format!("签名读取失败：{e}")))
@@ -783,6 +874,16 @@ pub fn install(pending: &PendingUpdate) -> AppResult<std::process::Child> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 在资产列表里找 `.sig`。
+    ///
+    /// 放在 tests 里而不是生产代码里：生产路径是在安装包 URL 后直接拼
+    /// `.sig`（Release 里两者必然同源），这个反查只服务于「发版资产名
+    /// 有没有配对」这条断言，不该算进生产代码面。
+    fn pick_sig(release: &GhRelease, version: &str) -> Option<GhAsset> {
+        let want = format!("{}.sig", installer_name(version));
+        release.assets.iter().find(|a| a.name == want).cloned()
+    }
 
     // ---------- 版本比较 ----------
 
@@ -1241,6 +1342,66 @@ mod tests {
         assert!(!cleaned, "没有 pending 不算清过记录");
         assert!(!orphan.exists(), "孤儿安装包应被扫掉");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 有待装的新版本时，只清「除它以外」的旧包。
+    ///
+    /// 这条覆盖 v0.7.0 的行为变更：原来这条路径**完全不清**，
+    /// 连着跳过几个版本安装就会堆下好几个 2.6MB 的 exe，而没人会去手动清。
+    /// 注意别修过头 —— 清掉待装的那个等于让用户重下一遍。
+    #[test]
+    fn cleanup_keeps_newer_pending_but_prunes_others() {
+        let dir = tmp_dir("stale_mixed");
+        let keep = seed_pending(&dir, "0.1.5");
+        let old = updates_dir(&dir).join(installer_name("0.1.3"));
+        fs::write(&old, vec![0u8; 32]).unwrap();
+
+        let cleaned = cleanup_stale_pending(&dir, "0.1.4");
+        assert!(!cleaned, "有待装新版不算清过记录");
+        assert!(keep.exists(), "待装的那个不能删");
+        assert!(!old.exists(), "其他旧包该清掉");
+        assert_eq!(load_pending(&dir).unwrap().version, "0.1.5");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 没走到 commit 的临时文件必须被删掉。
+    ///
+    /// 守的是「失败不留半成品」这个承诺 —— 现在它由 Drop 保证，
+    /// 而不再依赖每个失败分支记得写 `remove_file`。
+    #[test]
+    fn part_guard_removes_file_unless_committed() {
+        let dir = tmp_dir("part_guard");
+        fs::create_dir_all(&dir).unwrap();
+
+        let tmp = dir.join("x.part");
+        fs::write(&tmp, b"partial").unwrap();
+        {
+            // 模拟「校验失败提前 return」：guard 随作用域结束析构
+            let _g = PartGuard::new(tmp.clone());
+        }
+        assert!(!tmp.exists(), "未 commit 的临时文件必须被删掉");
+
+        fs::write(&tmp, b"done").unwrap();
+        let dest = dir.join("x.exe");
+        PartGuard::new(tmp.clone()).commit(&dest).unwrap();
+        assert!(dest.exists(), "commit 之后应转正");
+        assert!(!tmp.exists(), "转正后不该留下 .part");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 可重试判定不许读错误文案。
+    ///
+    /// 原来是 `err.to_string().contains("网络")`，改一句用户可见文案
+    /// 就会静默失去重试能力 —— 不报错、不失败，只是不再重试。
+    #[test]
+    fn classify_retryable_does_not_depend_on_wording() {
+        // 5xx 是服务端临时故障，值得再来一次
+        assert!(classify_http_err(ureq::Error::StatusCode(500), "x").retryable);
+        assert!(classify_http_err(ureq::Error::StatusCode(503), "x").retryable);
+        // 4xx 重试同一个请求不会变好
+        assert!(!classify_http_err(ureq::Error::StatusCode(404), "x").retryable);
+        assert!(!classify_http_err(ureq::Error::StatusCode(403), "x").retryable);
+        assert!(!classify_http_err(ureq::Error::StatusCode(429), "x").retryable);
     }
 
     /// 空目录 / 目录不存在都不能 panic，这只是启动时的一次尽力而为。

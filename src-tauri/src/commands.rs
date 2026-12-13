@@ -942,7 +942,7 @@ pub fn exit_app(app: AppHandle, state: State<'_, AppState>) {
      *
      * 失败忽略：已经要退出了，checkpoint 失败不该拦住退出。
      */
-    if let Ok(mut db) = state.db.lock() {
+    if let Ok(db) = state.db.lock() {
         let _ = db.checkpoint();
     }
 

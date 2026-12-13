@@ -98,7 +98,7 @@ pub fn hide_main_window(app: &AppHandle) {
 ///    磁盘满，都不该让「关窗」这个动作失败。
 fn checkpoint_quietly(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
-        if let Ok(mut db) = state.db.lock() {
+        if let Ok(db) = state.db.lock() {
             let _ = db.checkpoint();
         }
     }
