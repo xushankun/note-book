@@ -43,9 +43,10 @@ const SCHEMA_VERSION: i64 = 3;
 const VERSION_TIERS: &[(i64, i64)] = &[
     // (窗口毫秒, 该窗口内的时间桶宽度)
     //
-    // 桶宽要 >= 3 分钟的合并窗口（VERSION_MIN_GAP_MS）：否则一次编辑
-    // 产生的两个相邻版本（间隔恰好 3 分钟多）会落进不同桶，留着冗余；
-    // 桶宽 < 合并窗口时还会出现「同一段思考被拆成两条」。
+    // 桶宽取 5 分钟而不是更细：落盘频率（自动保存 600ms、手敲一次）远高于
+    // 5 分钟时，同桶的中间态本来就该合成一版 —— 一屏历史全是几个字的差别，
+    // 等于没有历史。保存路径从 v0.7.0 起不再写版本，这条只约束
+    // `restore_version` 的快照。
     (10 * 60 * 1000, 0),              // 10 分钟内：全留（刚改完想立刻反悔）
     (60 * 60 * 1000, 5 * 60 * 1000),  // 1 小时内：每 5 分钟一版
     (12 * 60 * 60 * 1000, 30 * 60 * 1000), // 12 小时内：每 30 分钟一版
@@ -58,20 +59,6 @@ const VERSION_TIERS: &[(i64, i64)] = &[
 /// 硬顶保证任何情况下查询与磁盘都不会失控。
 const MAX_VERSIONS: i64 = 150;
 
-/// 两次版本快照之间的最小间隔。
-///
-/// 为什么要这个：原来每次 `save()` 都往 `versions` 里塞一条，只按条数保留 5 版。
-/// 于是「一边打字一边想」的时候，5 个版本可能只差几个字 —— 每条都是
-/// 上一次敲键盘的中间态，历史面板里看不出任何一次有意义的改动，
-/// 想找回「十分钟前那段完整的话」反而找不着。
-///
-/// 取 3 分钟的依据：自动保存是停手 600ms 落盘，正常连续输入一分钟能存几十次；
-/// 而人写一段话通常以「分钟」为单位停顿。3 分钟把「同一次思考」内的碎片
-/// 合成一版，又不至于让「上午写的」和「刚才改的」中间断档。
-///
-/// 这条只对**普通保存**生效；`restore_version` 另有自己的处理（见其注释），
-/// 用户主动恢复是明确意图，不该被时间窗口吞掉。
-const VERSION_MIN_GAP_MS: i64 = 3 * 60 * 1000;
 pub(crate) const MAX_CONTENT_CHARS: usize = 200_000;
 
 pub struct Db {
@@ -367,16 +354,20 @@ impl Db {
             return Ok(false);
         }
 
-        let tx = self.conn.transaction()?;
-        // 落盘前把上一版存为历史版本。走时间窗口合并 ——
-        // 自动保存 600ms 一次，不合并的话一屏历史全是几个字的差别。
-        Self::push_version(&tx, id, &old.content, now, true)?;
-
-        tx.execute(
+        // 这里**不再**存历史版本。
+        //
+        // 原实现每次保存前都把上一版塞进 versions（带 3 分钟合并窗口），
+        // 但历史面板在 v0.6.0 就移除了 —— 剩下的只是「每次编辑都双写一份
+        // 永远不会有人读的副本」。真实库里 20 条版本、涉及 7 条便笺，
+        // 最新一条写于编辑当时，此后没有任何读路径。
+        //
+        // 表与存量数据都不动：删列要重建 SQLite 表，为一个已死功能动用户
+        // 数据不值得。`restore_version` 仍会给自己留一份快照 —— 那是
+        // 「从旧数据里捞回」的最后一道自保，不该跟着一起失效。
+        self.conn.execute(
             "UPDATE notes SET content = ?1, updated_at = ?2 WHERE id = ?3",
             params![content, now, id],
         )?;
-        tx.commit()?;
         Ok(true)
     }
 
@@ -727,60 +718,15 @@ impl Db {
 
     /// 往版本表里塞一条旧内容，并把超额的旧版本裁掉。
     ///
-    /// 抽出来是因为有两条写入路径：`save()` 落盘前存旧版，
-    /// `restore_version()` 覆盖前存当前版。当初只有 `save()` 里写了裁剪，
-    /// `restore_version()` 那份是另抄一遍的，抄丢了 DELETE —— 于是
-    /// 「反复恢复旧版本」会让版本表一直长（`versions()` 查询自带 LIMIT 5，
-    /// 界面上完全看不出来）。两处共用这一份，就不会再各写各的。
+    /// **现在唯一的调用者是 `restore_version()`**：`save()` 从 v0.7.0 起
+    /// 不再写历史（历史面板早已移除，那份双写没有任何读路径）。所以原先
+    /// 那个 `respect_gap` 参数与 3 分钟合并窗口整段删掉了 —— 只剩一个
+    /// 恒为 false 的分支就是死代码，留着还会让人以为保存仍在留痕。
     ///
-    /// 空白内容直接跳过：历史面板里堆一串空白条目没有意义。
-    ///
-    /// `respect_gap` 决定是否套用 `VERSION_MIN_GAP_MS` 时间窗口：
-    /// - `save()` 传 true —— 连续敲键盘产生的碎片合并成一版
-    /// - `restore_version()` 传 false —— 恢复是用户的明确动作，每次都要留痕，
-    ///   否则「恢复 A → 恢复 B → 想回 A」就找不到 A 了
-    fn push_version(
-        conn: &Connection,
-        note_id: &str,
-        content: &str,
-        now: i64,
-        respect_gap: bool,
-    ) -> AppResult<()> {
+    /// 空白内容直接跳过：给空白内容留快照没有意义。
+    fn push_version(conn: &Connection, note_id: &str, content: &str, now: i64) -> AppResult<()> {
         if content.trim().is_empty() {
             return Ok(());
-        }
-
-        // 时间窗口：距上一版太近就不新增，但**把上一版的内容更新掉**。
-        //
-        // 更新而不是跳过，是为了让这一版代表「这段时间里最后的样子」。
-        // 若只是跳过，快照会永远停在窗口开始时的样子，用户找回的是
-        // 一个他从未真正停留过的中间态。
-        //
-        // 定位用 `id` 而不是 `created_at`：`restore_version` 不套窗口，
-        // 同一毫秒内连续恢复会插入两条时间戳相同的版本，按时间戳 UPDATE
-        // 会一次改掉两条。
-        if respect_gap {
-            let last: Option<(i64, i64, String)> = conn
-                .query_row(
-                    "SELECT id, created_at, content FROM versions
-                     WHERE note_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
-                    params![note_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .ok();
-
-            if let Some((last_id, last_at, last_content)) = last {
-                if now - last_at < VERSION_MIN_GAP_MS {
-                    // 内容没变就不动，避免无意义的写盘
-                    if last_content != content {
-                        conn.execute(
-                            "UPDATE versions SET content = ?1 WHERE id = ?2",
-                            params![content, last_id],
-                        )?;
-                    }
-                    return Ok(());
-                }
-            }
         }
 
         conn.execute(
@@ -924,7 +870,7 @@ impl Db {
         let tx = self.conn.transaction()?;
         // 先把当前内容存成一条版本，恢复才可反悔。
         // 不套时间窗口：恢复是明确动作，每次都要留痕。
-        Self::push_version(&tx, note_id, &cur.content, now, false)?;
+        Self::push_version(&tx, note_id, &cur.content, now)?;
         tx.execute(
             "UPDATE notes SET content = ?1, updated_at = ?2 WHERE id = ?3",
             params![content, now, note_id],
@@ -1550,92 +1496,29 @@ mod tests {
         assert!(db.create("   \n\t ", None, true).is_ok());
     }
 
-    /// 把版本表里所有记录的时间往前挪，模拟「过了一段时间」。
+    /// 保存不再产生历史版本。
     ///
-    /// 版本时间戳是 `Utc::now()` 直接取的，测试没法注入时钟；
-    /// 而 `VERSION_MIN_GAP_MS` 是 3 分钟，连续调 `save()` 必然落在
-    /// 同一个窗口里被合并。想测「窗口外会新增」，只能手动把时间改旧。
-    fn age_versions(db: &Db, note_id: &str, delta_ms: i64) {
-        db.conn
-            .execute(
-                "UPDATE versions SET created_at = created_at - ?1 WHERE note_id = ?2",
-                params![delta_ms, note_id],
-            )
-            .unwrap();
-    }
-
-    /// 连续保存（间隔小于 `VERSION_MIN_GAP_MS`）只留一条版本，
-    /// 且那条版本的内容是**最后**的样子。
-    ///
-    /// 这是「一边打字一边想，5 个版本只差几个字」的直接对症：
-    /// 自动保存 600ms 一次，一分钟能存几十条。若每条都留，
-    /// 历史面板里翻五页全是同一个句子的中间态，等于没有历史。
-    ///
-    /// 关键是**更新而不是跳过** —— 跳过的话窗口内那一条会永远
-    /// 停在窗口开始时的样子，用户找回的是他从未停留过的中间态。
+    /// 这条钉的是「删干净了没有」：v0.6.0 移除了历史面板，但 save 仍在
+    /// 每次落盘前双写一份永远没人读的副本。现在保存任意多次，版本表
+    /// 必须一条都不新增 —— 否则这次减法就只是把界面藏起来。
     #[test]
-    fn save_merges_within_gap_window() {
+    fn save_writes_no_version() {
         let mut db = tmp_db();
         let n = db.create("v1", None, false).unwrap();
-        for i in 2..=7 {
+        for i in 2..=6 {
             db.save(&n.id, &format!("v{i}")).unwrap();
         }
-        let vs = db.versions(&n.id).unwrap();
-        assert_eq!(vs.len(), 1, "窗口内应合并成一条，实际 {}", vs.len());
-        assert_eq!(vs[0].content, "v6", "合并后的版本应是最后一次保存前的样子");
-    }
-
-    /// 跨越时间窗口后每次保存各自成版，且**条数不会无限增长**。
-    ///
-    /// `save_merges_within_gap_window` 测的是合并，这个测的是合并之外那道防线。
-    /// v0.3.3 起上限不再是"固定 5 版"而是分层裁剪，所以断言改为：
-    /// 连续存 11 次后条数应该**明显多于 5** ——
-    /// 这正是这次改造的目标（5 版只覆盖 15 分钟，找不到一小时前的版本）。
-    ///
-    /// **步长必须大于桶宽**，这一条是踩出来的。最初这里每步只推
-    /// `VERSION_MIN_GAP_MS + 1s` = 181 秒，刚够跨过合并窗口，于是测试
-    /// 时而通过时而失败（单跑通、全量跑挂，报「实际 5 条」）。
-    /// 原因在于：这些版本都落在第二档（10 分钟~1 小时，5 分钟一桶），
-    /// 而 181 秒 < 300 秒，相邻两版**是否同桶取决于运行那一刻的挂钟对齐**——
-    /// 大约六成概率同桶，被去重掉一条，只剩 5 条。
-    /// 那次去重是**设计如此**（这一档本来就每 5 分钟留一版），不是缺陷；
-    /// 错的是测试把条数断言压在了一个随时刻漂移的量上。
-    /// 步长取 6 分钟 > 5 分钟桶宽，由 `div_euclid` 的性质可知相邻两版
-    /// 必然落在不同桶，条数就与挂钟无关了。
-    #[test]
-    fn save_keeps_versions_beyond_five() {
-        // 6 分钟：大于第二档 5 分钟的桶宽（见 VERSION_TIERS），
-        // 保证每一步都换桶；同时大于 3 分钟的合并窗口，保证真的新增一版。
-        const STEP_MS: i64 = 6 * 60 * 1000;
-        assert!(STEP_MS > VERSION_MIN_GAP_MS);
-        assert!(STEP_MS > 300_000, "步长必须大于第二档桶宽 5 分钟");
-
-        let mut db = tmp_db();
-        let n = db.create("v1", None, false).unwrap();
-        for i in 2..=12 {
-            // 每存一版就把已有的版本时间往前推，让下一次 save 落在窗口外
-            db.save(&n.id, &format!("v{i}")).unwrap();
-            age_versions(&db, &n.id, STEP_MS);
-        }
-        let vs = db.versions(&n.id).unwrap();
         assert!(
-            vs.len() > 5,
-            "分层保留应留下 5 版以上（覆盖更久），实际 {} 条",
-            vs.len()
-        );
-        assert!(
-            vs.len() <= MAX_VERSIONS as usize,
-            "无论如何不该超过硬顶 {MAX_VERSIONS}，实际 {}",
-            vs.len()
+            db.versions(&n.id).unwrap().is_empty(),
+            "保存不该再写历史版本"
         );
     }
 
     /// 分层裁剪：近期密、远期疏。
     ///
-    /// 直接用精确时间戳造数据，而不是靠 `save()` + `age_versions()`：
-    /// 后者会把**所有**版本一起往前推，得到的分布并不均匀，
-    /// 断言"跨度至少多少"会变成测测试桩本身的行为。
-    /// 这里要验的是剪裁规则，时间轴就得是可控的。
+    /// 直接用精确时间戳造数据，而不是靠保存动作：后者会把**所有**版本
+    /// 一起往前推，得到的分布并不均匀，断言"跨度至少多少"会变成测
+    /// 测试桩本身的行为。这里要验的是剪裁规则，时间轴就得是可控的。
     #[test]
     fn prune_keeps_wide_time_span() {
         let mut db = tmp_db();
@@ -1743,13 +1626,13 @@ mod tests {
 
     /// 恢复后版本表也必须被裁剪。
     ///
-    /// `save()` 插入后走 `push_version` → 裁剪，`restore_version()` 是另一条
-    /// 独立的写入路径，当初就漏过这一步。因为 `versions()` 曾经自带
+    /// `restore_version()` 是现在唯一的写入路径，它覆盖前要把当前内容存成
+    /// 一版 —— 当初这条路径漏过裁剪。因为 `versions()` 曾经自带
     /// `LIMIT 5`，界面上永远只看到 5 条，**从 UI 完全看不出异常** ——
     /// 只有直接数表里的行才会暴露：反复「恢复旧版本」会让这张表一直长。
     ///
-    /// 现在 `versions()` 不再截断（分层已经约束了条数），所以这条更关键：
-    /// 一旦裁剪漏了，界面会直接显示几百条。
+    /// `save()` 从 v0.7.0 起不再写版本，所以这条路径成了唯一的入口，
+    /// 裁剪漏了就会真的把表撑大。
     #[test]
     fn restore_version_keeps_versions() {
         let mut db = tmp_db();
