@@ -68,7 +68,7 @@ afterEach(() => {
 describe('useAutosave', () => {
   it('停止输入 600ms 后才落盘，中途再输入会重新计时', async () => {
     const { store } = fakeStore()
-    const { result } = renderHook(() => useAutosave(store, 'n1', () => ''))
+    const { result } = renderHook(() => useAutosave(store, 'n1'))
 
     act(() => result.current.onChange('第一版'))
     await tick(400)
@@ -89,7 +89,7 @@ describe('useAutosave', () => {
   it('切换便笺时把上一份内容写回它自己的 id，不串到新便笺', async () => {
     const { store } = fakeStore()
     const { result, rerender } = renderHook(
-      ({ id }: { id: string }) => useAutosave(store, id, () => ''),
+      ({ id }: { id: string }) => useAutosave(store, id),
       { initialProps: { id: 'A' } },
     )
 
@@ -107,7 +107,7 @@ describe('useAutosave', () => {
 
   it('没有当前便笺时的输入被忽略，不会报错也不会落盘', async () => {
     const { store } = fakeStore()
-    const { result } = renderHook(() => useAutosave(store, null, () => ''))
+    const { result } = renderHook(() => useAutosave(store, null))
 
     act(() => result.current.onChange('孤儿内容'))
     await tick(1000)
@@ -117,7 +117,7 @@ describe('useAutosave', () => {
 
   it('保存成功后回填 UI 并报 saved', async () => {
     const { store, calls } = fakeStore()
-    const { result } = renderHook(() => useAutosave(store, 'n1', () => ''))
+    const { result } = renderHook(() => useAutosave(store, 'n1'))
 
     act(() => result.current.onChange('正文'))
     await tick(700)
@@ -131,7 +131,7 @@ describe('useAutosave', () => {
   it('已切到别的便笺时，迟到的保存结果不覆盖当前正文', async () => {
     const { store, calls } = fakeStore()
     const { result, rerender } = renderHook(
-      ({ id }: { id: string }) => useAutosave(store, id, () => ''),
+      ({ id }: { id: string }) => useAutosave(store, id),
       { initialProps: { id: 'A' } },
     )
 
@@ -162,7 +162,7 @@ describe('useAutosave', () => {
     const { store, calls } = fakeStore()
     saveNote.mockRejectedValue(new Error('磁盘满'))
 
-    const { result } = renderHook(() => useAutosave(store, 'n1', () => ''))
+    const { result } = renderHook(() => useAutosave(store, 'n1'))
 
     act(() => result.current.onChange('重要内容'))
     await tick(700)
@@ -180,7 +180,7 @@ describe('useAutosave', () => {
     saveNote.mockRejectedValueOnce(new Error('网络抖动'))
     saveNote.mockResolvedValue(true)
 
-    const { result } = renderHook(() => useAutosave(store, 'n1', () => ''))
+    const { result } = renderHook(() => useAutosave(store, 'n1'))
 
     act(() => result.current.onChange('第一次'))
     await tick(700)
@@ -193,7 +193,7 @@ describe('useAutosave', () => {
 
   it('flush 能不等防抖立即落盘（切便笺/失焦时用）', async () => {
     const { store } = fakeStore()
-    const { result } = renderHook(() => useAutosave(store, 'n1', () => ''))
+    const { result } = renderHook(() => useAutosave(store, 'n1'))
 
     act(() => result.current.onChange('马上要走'))
     await act(async () => {
@@ -205,7 +205,7 @@ describe('useAutosave', () => {
 
   it('没有改动时 flush 不发请求（避免无意义的写盘）', async () => {
     const { store } = fakeStore()
-    const { result } = renderHook(() => useAutosave(store, 'n1', () => ''))
+    const { result } = renderHook(() => useAutosave(store, 'n1'))
 
     await act(async () => {
       await result.current.flush()
@@ -218,7 +218,7 @@ describe('useAutosave', () => {
     let release: (v: boolean) => void = () => {}
     saveNote.mockImplementationOnce(() => new Promise<boolean>((r) => (release = r)))
 
-    const { result } = renderHook(() => useAutosave(store, 'n1', () => ''))
+    const { result } = renderHook(() => useAutosave(store, 'n1'))
 
     act(() => result.current.onChange('第一笔'))
     await tick(700)

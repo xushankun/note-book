@@ -36,11 +36,6 @@ export interface NoteSummary {
   openTodos: number
 }
 
-export interface VersionItem {
-  content: string
-  createdAt: number
-}
-
 /** 一条桌面贴纸窗的记录。 */
 export interface StickerRow {
   noteId: string

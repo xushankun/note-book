@@ -67,13 +67,6 @@ describe('PendingQueue', () => {
     expect(q.peek()?.content).toBe('失败的内容')
   })
 
-  it('clear 清空队列', () => {
-    const q = new PendingQueue()
-    q.push('n1', 'x')
-    q.clear()
-    expect(q.has()).toBe(false)
-  })
-
   it('peek 不改变队列状态', () => {
     const q = new PendingQueue()
     q.push('n1', 'x')

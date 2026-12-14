@@ -10,7 +10,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { FONT_MONO, FONT_OPTIONS, FONT_STACKS, fontStackFor } from './fonts'
+import { FONT_OPTIONS, FONT_STACKS, fontStackFor } from './fonts'
 
 const GENERIC = ['sans-serif', 'serif', 'monospace', 'system-ui']
 
@@ -65,12 +65,5 @@ describe('fontStackFor', () => {
   it('认不出的标识回退 system（旧数据里的 custom:xxx 会走到这里）', () => {
     expect(fontStackFor('custom:f1700000000')).toBe(FONT_STACKS['system'])
     expect(fontStackFor('')).toBe(FONT_STACKS['system'])
-  })
-})
-
-describe('FONT_MONO', () => {
-  it('是等宽栈，且不受用户的字体设置影响', () => {
-    expect(FONT_MONO).toContain('monospace')
-    expect(FONT_MONO).not.toBe(FONT_STACKS['system'])
   })
 })

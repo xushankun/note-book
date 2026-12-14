@@ -201,8 +201,6 @@ input::selection {
   color: inherit;
 }
 
-.caret-color { caret-color: var(--accent); }
-
 ::-webkit-scrollbar { width: 11px; height: 11px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb {
@@ -608,22 +606,6 @@ body.reordering .item { cursor: grabbing; }
 
 .item-sub .flag { color: var(--accent); }
 .item-sub .flag-danger { color: var(--danger); }
-
-.item-more {
-  flex: 0 0 auto;
-  width: 20px;
-  height: 20px;
-  display: grid;
-  place-items: center;
-  border-radius: var(--r-1);
-  color: var(--text-3);
-  opacity: 0;
-  transition: opacity var(--dur-1) var(--ease-std);
-  margin-top: 1px;
-}
-
-.item:hover .item-more { opacity: 1; }
-.item-more:hover { background: var(--hover); color: var(--text); }
 
 .list-empty {
   padding: 26px 16px;
@@ -1215,16 +1197,6 @@ body.reordering .item { cursor: grabbing; }
 .sec-note[open] > summary::before { transform: rotate(90deg); }
 .sec-note[open] > summary { color: var(--text); }
 
-.sec-note-body {
-  padding: 0 10px 9px 20px;
-  font-size: 11.5px;
-  color: var(--text-2);
-  line-height: 1.7;
-}
-
-.sec-note-body .li { display: flex; gap: 6px; margin-top: 4px; }
-.sec-note-body .li::before { content: '·'; color: var(--text-3); flex: 0 0 auto; }
-
 /* 就地折起一整组内容（如「快捷键一览」），而不是折一段说明。
  *
  * 区别：`.sec-note` 是灰底小方块，用在「解释性段落」上；这里折的是真正的
@@ -1253,15 +1225,6 @@ body.reordering .item { cursor: grabbing; }
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 9px;
-}
-
-/* 分组末尾的一句补充说明。比 .desc 再轻一档：
- * 它是"顺便告诉你"的信息，不应该和正文抢注意力。 */
-.sec-foot {
-  margin-top: 8px;
-  font-size: 11.5px;
-  color: var(--text-3);
-  line-height: 1.65;
 }
 
 /* 全局快捷键的输入行：输入框 + 「应用」按钮。
@@ -1327,138 +1290,6 @@ body.reordering .item { cursor: grabbing; }
 
 .sel:hover { border-color: var(--text-3); }
 .sel:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-
-/* ---------- 自导入字体列表 ---------- */
-
-/* 列表紧跟在「导入字体」那一行下面，左侧缩进对齐 Row 控件的起始位置，
- * 让它读起来像是那一行的展开内容，而不是一组新的顶层设置。 */
-.font-list {
-  margin: 2px 0 4px;
-  padding: 0 0 0 2px;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.font-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 7px;
-  border-radius: var(--r-2);
-  min-width: 0;
-}
-
-.font-row:hover { background: var(--hover); }
-
-/* 当前正在用的那一档：左侧一条强调色竖条。
- * 不用整块背景色 —— 列表里多行都有底色时，哪一行是"选中"反而看不清。 */
-.font-row.on {
-  background: var(--accent-soft);
-  box-shadow: inset 2px 0 0 var(--accent);
-}
-
-.font-name {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  text-align: left;
-  font-size: 12.5px;
-  color: var(--text);
-  padding: 0;
-  overflow: hidden;
-  cursor: pointer;
-}
-
-/* 字体名本身要用被预览的字形渲染，所以这里不能再指定 font-family；
- * 但要挡住 name 过长把「删除」挤出可见区的情况。 */
-.font-name > span:first-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.font-tag {
-  flex: 0 0 auto;
-  font-size: 10px;
-  line-height: 1;
-  padding: 2px 4px;
-  border-radius: 3px;
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-
-.font-meta {
-  flex: 0 0 auto;
-  font-size: 11px;
-  color: var(--text-3);
-  font-variant-numeric: tabular-nums;
-}
-
-/* 预设字体未安装的提示。
- *
- * 刻意用 danger 而不是 accent：这是一条「你的设置没生效」的坏消息。
- * 用强调色会被读成"又一个功能介绍"，用户扫过去就当没看见 ——
- * 而这正是要避免的。左色条 + 浅底，与更新失败的提示保持同一套视觉语言。 */
-.font-warn {
-  margin: 2px 0 8px;
-  padding: 9px 11px;
-  border: 1px solid var(--danger-soft);
-  border-left: 3px solid var(--danger);
-  border-radius: var(--r-2);
-  background: var(--panel-2);
-}
-
-.font-warn-t {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  font-size: 12.5px;
-  color: var(--text);
-  line-height: 1.5;
-}
-
-/* 小圆点替代感叹号图标：这行文字已经说了「没有」，再配一个大图标
- * 会把注意力从"怎么办"抢到"出事了"上。 */
-.font-warn-dot {
-  flex: 0 0 auto;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--danger);
-  transform: translateY(-2px);
-}
-
-.font-warn-d {
-  margin-top: 4px;
-  font-size: 11.5px;
-  color: var(--text-3);
-  line-height: 1.6;
-}
-
-.font-warn-a {
-  margin-top: 8px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-/* 下载地址是给人看/手抄的，不点开（外链要在系统浏览器里开，
- * 为此多加一次命令调用不值得）。等宽 + 省略，完整值走 title。 */
-.font-warn-url {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
-  font-size: 10.5px;
-  color: var(--text-3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 
 /* 图标 + 文字：图标尺寸跟着字号走。
  *
@@ -1844,43 +1675,6 @@ body.reordering .item { cursor: grabbing; }
 .trash-m .a:hover { background: var(--hover); color: var(--accent); }
 .trash-m .a.danger:hover { color: var(--danger); }
 
-.hist-row {
-  padding: 9px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-2);
-  margin-bottom: 7px;
-}
-
-.hist-row:hover { border-color: var(--border-2); }
-
-.hist-m { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--text-3); }
-.hist-m .a { margin-left: auto; color: var(--accent); font-size: 11.5px; padding: 1px 5px; border-radius: var(--r-1); }
-.hist-m .a:hover { background: var(--accent-soft); }
-
-/* 相对年龄。比绝对时间淡一档：它是辅助信息，扫读时眼睛该先落在
- * 时间戳上，再决定"这是不是我要找的那一版"。
- * 用 pill 而不是纯文字，是因为它夹在两个时间戳之间时，
- * 不加边界会读成 "2026-12-09 13:15 2 小时前" 这样一整串。 */
-.hist-age {
-  font-size: 10.5px;
-  color: var(--text-3);
-  padding: 1px 5px;
-  border-radius: var(--r-pill);
-  background: var(--hover);
-  white-space: nowrap;
-}
-
-.hist-p {
-  margin-top: 6px;
-  font-size: 12px;
-  color: var(--text-2);
-  line-height: 1.7;
-  white-space: pre-wrap;
-  max-height: 66px;
-  overflow: hidden;
-  -webkit-mask-image: linear-gradient(to bottom, #000 55%, transparent);
-  mask-image: linear-gradient(to bottom, #000 55%, transparent);
-}
 
 /* ---------- 悬停提示 ----------
  *
@@ -2297,11 +2091,3 @@ body.sticker-page {
 
 /* ---------- 使用统计 ---------- */
 
-/* 指标小字：只在开关开着且有数据时出现，跨整行（不进 Row 的右侧控件位，
- * 那段文字比任何控件都长）。 */
-.usage-note {
-  margin: -4px 0 8px;
-  font-size: 11px;
-  line-height: 1.55;
-  color: var(--text-3);
-}

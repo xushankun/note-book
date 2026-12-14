@@ -55,10 +55,6 @@ export const FONT_OPTIONS: Array<{ v: string; label: string; hint: string }> = [
   { v: 'kaiti', label: '霞鹜文楷', hint: '开源 · 手写感' },
 ]
 
-/** 等宽字体栈。快捷键标签、路径、代码用，不跟用户设置走。 */
-export const FONT_MONO =
-  "ui-monospace, 'Cascadia Code', 'Cascadia Mono', Consolas, 'Courier New', monospace"
-
 /**
  * 把字体标识翻译成可直接写进 CSS 的 font-family 值。
  *

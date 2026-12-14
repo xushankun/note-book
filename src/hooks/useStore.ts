@@ -22,7 +22,6 @@ export interface State {
   current: Note | null
   settings: Settings
   info: AppInfo | null
-  trash: NoteSummary[]
   /** 用户自导入的字体（不含内置预设）。首启装载，导入/删除后同步。 */
 
   /* 查询与筛选 */
@@ -52,7 +51,6 @@ type Action =
   | { type: 'filterColor'; color: FilterColor }
   | { type: 'settings'; settings: Settings }
   | { type: 'info'; info: AppInfo }
-  | { type: 'trash'; items: NoteSummary[] }
   | { type: 'toast'; title: string; body?: string }
   | { type: 'closeToast' }
   | { type: 'undo'; note: { id: string; title: string } | null }
@@ -72,7 +70,6 @@ export const INITIAL: State = {
     globalShortcut: 'Ctrl+Alt+N',
   },
   info: null,
-  trash: [],
   query: '',
   filterColor: null,
   loading: true,
@@ -117,8 +114,6 @@ export function storeReducer(s: State, a: Action): State {
       return { ...s, settings: a.settings }
     case 'info':
       return { ...s, info: a.info }
-    case 'trash':
-      return { ...s, trash: a.items }
     case 'toast':
       return { ...s, toast: { id: ++toastSeq, title: a.title, body: a.body } }
     case 'closeToast':
@@ -261,7 +256,6 @@ export function useStore() {
       closeToast: () => dispatch({ type: 'closeToast' }),
       setUndo: (note: { id: string; title: string } | null) => dispatch({ type: 'undo', note }),
       reload,
-      setNotes: (notes: NoteSummary[]) => dispatch({ type: 'notes', notes }),
       setCurrent: (note: Note | null) => dispatch({ type: 'current', note }),
       setSwitching: (on: boolean) => dispatch({ type: 'switching', on }),
       patchCurrent: (patch: Partial<Note>) => dispatch({ type: 'patchCurrent', patch }),
@@ -269,8 +263,6 @@ export function useStore() {
         dispatch({ type: 'saveState', state: st, error, at }),
       setSettings: (settings: Settings) => dispatch({ type: 'settings', settings }),
       setInfo: (info: AppInfo) => dispatch({ type: 'info', info }),
-      setTrash: (items: NoteSummary[]) => dispatch({ type: 'trash', items }),
-      setFatal: (error: string) => dispatch({ type: 'fatal', error }),
     }),
     [reload],
   )

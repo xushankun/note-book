@@ -34,17 +34,4 @@ export function perfMark(name: string): void {
   }
 }
 
-/** 读取全部打点（调试用；e2e 走 window.__perf）。 */
-export function perfEntries(): PerfEntry[] {
-  return buf
-}
-
-/** 两个打点之间的毫秒数；任一端缺失返回 null，调用方自行决定怎么展示。 */
-export function perfGap(from: string, to: string): number | null {
-  const a = buf.find((e) => e.name === from)
-  const b = buf.find((e) => e.name === to)
-  if (!a || !b) return null
-  return b.t - a.t
-}
-
 attach()

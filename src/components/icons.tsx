@@ -90,14 +90,6 @@ export const IconTrash = ({ size = ICON.md, sw = 1.8 }: P) => (
   </svg>
 )
 
-export const IconHistory = ({ size = ICON.md, sw = 1.8 }: P) => (
-  <svg {...base(size)} strokeWidth={sw}>
-    <path d="M3.5 12a8.5 8.5 0 108.5-8.5A8.5 8.5 0 005.3 6.8" />
-    <path d="M3.5 3.5v3.6h3.6" />
-    <path d="M12 7.5V12l3.2 2" />
-  </svg>
-)
-
 /** 拖放导入用的「文件落进托盘」图标。只在遮罩里出现，默认给 lg。 */
 export const IconImport = ({ size = ICON.lg, sw = 1.6 }: P) => (
   <svg {...base(size)} strokeWidth={sw}>
@@ -142,12 +134,6 @@ export const IconInfo = ({ size = ICON.sm, sw = 1.8 }: P) => (
     <circle cx="12" cy="12" r="9" />
     <path d="M12 11.2v5.3" />
     <circle cx="12" cy="7.9" r="0.9" fill="currentColor" stroke="none" />
-  </svg>
-)
-
-export const IconChevronDown = ({ size = ICON.sm, sw = 2 }: P) => (
-  <svg {...base(size)} strokeWidth={sw}>
-    <path d="M6 9l6 6 6-6" />
   </svg>
 )
 

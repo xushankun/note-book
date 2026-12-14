@@ -26,11 +26,7 @@ export interface Autosave {
   isDirty: () => boolean
 }
 
-export function useAutosave(
-  store: Store,
-  noteId: string | null,
-  getContent: () => string,
-): Autosave {
+export function useAutosave(store: Store, noteId: string | null): Autosave {
   const { actions } = store
   const timer = useRef<number | null>(null)
   const dirty = useRef(false)
@@ -159,9 +155,6 @@ export function useAutosave(
       onHide()
     }
   }, [doSave])
-
-  // 暴露给外部手动 flush（失焦时）
-  void getContent
 
   return { onChange, flush, isDirty }
 }

@@ -165,13 +165,13 @@ describe('storeReducer', () => {
   })
 
   it('notes 整体替换列表，不动其它字段', () => {
-    const prev = { ...INITIAL, current: note('a'), trash: [summary('t')] }
+    const prev = { ...INITIAL, current: note('a') }
     const s = storeReducer(prev, { type: 'notes', notes: [summary('x'), summary('y')] })
 
     expect(s.notes.map((n) => n.id)).toEqual(['x', 'y'])
     // 换列表不该把当前打开的便笺清掉 —— 那是另一个 action 的事
     expect(s.current?.id).toBe('a')
-    expect(s.trash).toHaveLength(1)
+    expect(s.loading).toBe(prev.loading)
   })
 
   it('current 可以设置与清空', () => {
@@ -187,12 +187,6 @@ describe('storeReducer', () => {
     expect(s.info?.trashCount).toBe(3)
     // 不该顺手把 loading 改掉（首屏与刷新是两件事）
     expect(s.loading).toBe(INITIAL.loading)
-  })
-
-  it('trash 列表独立于主列表', () => {
-    const s = storeReducer({ ...INITIAL, notes: [summary('a')] }, { type: 'trash', items: [summary('b')] })
-    expect(s.notes).toHaveLength(1)
-    expect(s.trash).toHaveLength(1)
   })
 
   it('未知 action 原样返回同一对象（不触发重渲染）', () => {

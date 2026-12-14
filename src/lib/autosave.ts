@@ -51,12 +51,14 @@ export class PendingQueue {
     return this.job !== null
   }
 
+  /** 只读观察队列当前内容，不消费。
+   *
+   *  生产路径只经 take()/restore()，这个方法的存在只为让单测能断言
+   *  「push 与 restore 到底把哪一份留在了队列里」—— 用 take() 观察会
+   *  把状态清掉，同一个用例里就断言不了第二次。
+   */
   peek(): SaveJob | null {
     return this.job
-  }
-
-  clear(): void {
-    this.job = null
   }
 }
 

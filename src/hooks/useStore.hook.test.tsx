@@ -575,14 +575,6 @@ describe('useStore actions', () => {
     act(() => result.current.actions.setInfo({ ...info(), noteCount: 9 }))
     expect(result.current.state.info?.noteCount).toBe(9)
 
-    act(() => result.current.actions.setTrash([summary('t1')]))
-    expect(result.current.state.trash).toHaveLength(1)
-    // 回收站不影响主列表
-    expect(result.current.state.notes).toHaveLength(0)
-
-    act(() => result.current.actions.setNotes([summary('x')]))
-    expect(result.current.state.notes.map((n) => n.id)).toEqual(['x'])
-
     act(() => result.current.actions.setCurrent(note('y')))
     expect(result.current.state.current?.id).toBe('y')
 
@@ -592,9 +584,6 @@ describe('useStore actions', () => {
     act(() => result.current.actions.saveState('fail', '磁盘满'))
     expect(result.current.state.saveState).toBe('fail')
     expect(result.current.state.saveError).toBe('磁盘满')
-
-    act(() => result.current.actions.setFatal('起不来'))
-    expect(result.current.state.fatal).toBe('起不来')
   })
 
   it('初始状态与 INITIAL 一致（订阅前不会闪现脏值）', () => {

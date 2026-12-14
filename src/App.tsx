@@ -10,7 +10,7 @@ import {
   EVENT_NOTE_CHANGED,
   EVENT_OPEN_NOTE,
 } from './types'
-import type { ColorKey, Note } from './types'
+import type { ColorKey } from './types'
 import { useStore } from './hooks/useStore'
 import { useAutosave } from './hooks/useAutosave'
 import { useActiveNoteSync } from './hooks/useActiveNoteSync'
@@ -60,7 +60,7 @@ export default function App() {
   const [bulkConfirm, setBulkConfirm] = useState(false)
 
   const currentId = state.current?.id ?? null
-  const autosave = useAutosave(store, currentId, () => draftRef.current)
+  const autosave = useAutosave(store, currentId)
   // 右键菜单改色：改的是当前条时要回读正文，否则工具栏颜色点会停在旧值。
   const applyColor = useNoteColor(store, currentId)
 
@@ -567,12 +567,12 @@ export default function App() {
         />
       )}
 
-      {/* v0.6.0：历史版本的**界面**已移除（见 PRD 16.2 与 docs/release-notes）。
-          后端仍会在每次覆盖前留旧版（最近 5 版），数据不丢 —— 需要时可直接查库
-          或用 `list_versions` / `restore_version` 命令捞回来。
-          删 UI 的理由：它是「大段内容被改坏」的第三道防线，前两道（撤销条 6 秒、
-          回收站 30 天）已经覆盖了绝大多数场景，而这道从未被真正用过
-          （真实库 18 个版本、单条最多 4 版，从未触及 5 版上限）。 */}
+      {/* 历史版本界面在 v0.6.0 移除，后端链路在 v0.7.1 一并删掉
+          （见 PRD 16.2 与 docs/release-notes）。
+          删的理由：它是「大段内容被改坏」的第三道防线，前两道（撤销条 6 秒、
+          回收站 30 天）已经覆盖绝大多数场景，而这道从未被真正用过
+          （真实库 18 个版本、单条最多 4 版，从未触及当时 5 版的上限）。
+          `versions` 表与存量数据仍留在库里，需要时可查 sqlite 直接读。 */}
 
       {ctx && (
         <ContextMenu
@@ -650,4 +650,3 @@ export default function App() {
   )
 }
 
-export type { Note }
