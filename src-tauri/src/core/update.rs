@@ -278,7 +278,7 @@ pub fn clear_pending(data_dir: &Path) -> AppResult<()> {
 pub fn prune_old(data_dir: &Path, keep_version: Option<&str>) {
     let dir = updates_dir(data_dir);
     let Ok(entries) = fs::read_dir(&dir) else { return };
-    let keep = keep_version.map(|v| installer_name(v));
+    let keep = keep_version.map(installer_name);
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if !name.ends_with(".exe") {
@@ -518,8 +518,9 @@ fn classify_http_err(e: ureq::Error, ctx: &str) -> HttpFailure {
                 // 404 的措辞要能覆盖两种真实情况：仓库/版本不存在，
                 // 以及「资产文件名不对」。取签名时尤其容易撞上后者
                 // （比如早期版本根本没上传 .sig），说成「版本没发布」会误导排查方向。
-                404 => format!("请求的资源不存在（HTTP 404）。如果是取签名失败，\
-                     多半是这个版本发布时还没启用签名。请联系作者确认"),
+                404 => "请求的资源不存在（HTTP 404）。如果是取签名失败，\
+                     多半是这个版本发布时还没启用签名。请联系作者确认"
+                    .to_string(),
                 429 => "请求太频繁，被 GitHub 限流了。请过几分钟再试".to_string(),
                 // 5xx 是服务端临时故障，隔一秒再来是对的
                 500..=599 => format!("GitHub 服务暂时不可用（HTTP {code}），请稍后重试"),
@@ -1415,14 +1416,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 真实签名验证：用本地打出来的包 + 它的 .sig + 内置公钥，
-    /// 走一遍完整校验链。这是「签名能用」这件事唯一的硬证据 ——
-    /// 前面所有测试都只验证了自己的逻辑，没验证过 tauri 产出的格式
-    /// 能否被这个库正确接受。两者格式一旦不兼容，线上表现是
-    /// 「所有用户都装不上更新」，而单测全绿。
-    ///
-    /// 样本不存在时跳过（CI 上没打包就没这个文件），但本地发版前必须跑过。
-    ///
     // ---------- 安装参数 ----------
 
     /// `/R` **不能在**参数里，自动重启归安装器管。
@@ -1696,6 +1689,18 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// 真实签名验证：用本地打出来的包 + 它的 .sig + 内置公钥，
+    /// 走一遍完整校验链。这是「签名能用」这件事唯一的硬证据 ——
+    /// 前面所有测试都只验证了自己的逻辑，没验证过 tauri 产出的格式
+    /// 能否被这个库正确接受。两者格式一旦不兼容，线上表现是
+    /// 「所有用户都装不上更新」，而单测全绿。
+    ///
+    /// 样本不存在时跳过（CI 上没打包就没这个文件），但本地发版前必须跑过：
+    /// `$env:NOTESBOOK_SIG_SAMPLE = "<exe路径>,<sig路径>"`。
+    ///
+    /// 这条注释原先挂在 `// ---------- 安装参数 ----------` 上方，下面并没有
+    /// 对应的测试 —— 真正的实现在这里，中间隔了 280 行。clippy 报「doc comment
+    /// 后有空行」正是在指这件事：文档注释悬空挂在了下一个无关的 item 上。
     #[test]
     fn verify_real_tauri_signature() {
         let Some((exe, sigf)) = sig_sample() else {

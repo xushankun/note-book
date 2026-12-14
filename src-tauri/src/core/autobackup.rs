@@ -85,9 +85,9 @@ pub fn prune(dir: &Path, keep: usize) -> usize {
     let mut files: Vec<(String, PathBuf)> = entries
         .flatten()
         .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("nbbackup"))
-        .filter_map(|e| {
+        .map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            Some((name, e.path()))
+            (name, e.path())
         })
         .collect();
     if files.len() <= keep {

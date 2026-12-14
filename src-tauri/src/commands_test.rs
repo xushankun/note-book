@@ -66,11 +66,14 @@ fn list_notes_empty_query_matches_all() {
 
 /// `create_note` 的 `allow_empty.unwrap_or(false)` —— 前端漏传时不放行空内容。
 /// 这是刻意的保守默认：最坏结果是「新建被拒并弹提示」，而不是悄悄攒一堆空便笺。
+///
+/// 这里直接把「漏传」写成 `false` 而不是 `Option::None.unwrap_or(false)`：
+/// 要验的是**命令层的默认值语义**，而那个默认值在 `commands.rs` 里。
+/// 测试里再造一个 None 只会多一层与实际代码无关的间接。
 #[test]
 fn create_note_defaults_to_rejecting_empty() {
     let mut db = tmp_db();
-    let allow_empty: Option<bool> = None;
-    let r = db.create("", None, allow_empty.unwrap_or(false));
+    let r = db.create("", None, false);
     assert!(r.is_err(), "漏传 allowEmpty 时必须维持严格校验");
     assert!(r.unwrap_err().to_string().contains("内容为空"));
 }
@@ -80,8 +83,7 @@ fn create_note_defaults_to_rejecting_empty() {
 #[test]
 fn create_note_allows_empty_when_explicitly_asked() {
     let mut db = tmp_db();
-    let allow_empty = Some(true);
-    let n = db.create("", None, allow_empty.unwrap_or(false)).unwrap();
+    let n = db.create("", None, true).unwrap();
     assert_eq!(n.content, "");
     assert!(db.get(&n.id).unwrap().is_some(), "空便笺必须真的落库");
 }

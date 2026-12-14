@@ -136,10 +136,17 @@ npm run dev            # 只跑前端，Tauri API 不可用，界面能看
 ```bash
 npm run check          # 类型检查 + 单元测试
 npm test               # 只跑单元测试
+npm run lint:rust      # clippy（-D warnings，零警告才算过）
 npm run build          # 前端构建（tsc --noEmit 后 vite build）
 npm run tauri build    # 打包 release exe + NSIS 安装包
 npm run verify:bundle  # 校验打包产物
 ```
+
+> **`lint:rust` 不在 CI 里**，这是有意的：发版当天不该被风格问题挡住。
+> 但它确实会攒 —— v0.7.1 前积了 11 条，其中一条是**孤儿文档注释**
+> （`update.rs` 里描述「真实签名验证」的注释，那个测试早已挪走，
+> 注释却悬空挂到了下一个无关的测试上）。那种警告有信息量，只是不会自己喊。
+> 改完 Rust 顺手跑一次，比攒到某个版本再清便宜得多。
 
 ### 打包注意（国内网络）
 

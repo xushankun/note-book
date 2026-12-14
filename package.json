@@ -2,11 +2,12 @@
   "name": "notes-book",
   "private": true,
   "type": "module",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
+    "lint:rust": "cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",

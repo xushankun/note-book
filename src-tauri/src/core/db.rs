@@ -1489,7 +1489,7 @@ mod tests {
             .unwrap();
 
         std::thread::sleep(std::time::Duration::from_millis(12));
-        let moved = db.trash_many(&[n.id.clone()]).unwrap();
+        let moved = db.trash_many(std::slice::from_ref(&n.id)).unwrap();
         assert_eq!(moved, 0, "已在回收站的应被 WHERE 条件排除");
 
         let after: i64 = db
@@ -1521,7 +1521,7 @@ mod tests {
     fn set_color_many_can_clear_color() {
         let mut db = tmp_db();
         let a = db.create("A", Some("pink"), false).unwrap();
-        let n = db.set_color_many(&[a.id.clone()], None).unwrap();
+        let n = db.set_color_many(std::slice::from_ref(&a.id), None).unwrap();
         assert_eq!(n, 1);
         assert_eq!(db.get(&a.id).unwrap().unwrap().color, None, "传 None 表示清空颜色");
     }
@@ -1548,7 +1548,7 @@ mod tests {
             "单条改色不该刷新 updated_at"
         );
 
-        db.set_color_many(&[a.id.clone()], Some("pink")).unwrap();
+        db.set_color_many(std::slice::from_ref(&a.id), Some("pink")).unwrap();
         assert_eq!(
             db.get(&a.id).unwrap().unwrap().updated_at,
             old,

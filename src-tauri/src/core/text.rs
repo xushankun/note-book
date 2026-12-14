@@ -209,7 +209,12 @@ pub fn make_snippet(content: &str, query: &str) -> Option<String> {
     Some(out)
 }
 
-/// 简易 HTML/文本安全转义不在这里做——前端用 textContent 渲染，不拼 HTML。
+// 简易 HTML/文本安全转义不在这里做——前端用 textContent 渲染，不拼 HTML。
+//
+// 用 `//` 而不是 `///`：`///` 是文档注释，会挂到紧跟其后的 item 上。这里后面是
+// `mod tests`，挂上去就等于宣称「这个测试模块是一个转义函数」，clippy 报
+// 「doc comment 后有空行」正是在指这种悬空。注释本身有价值（说明为什么**没有**
+// 这个函数），保留；形式改为普通注释。
 
 #[cfg(test)]
 mod tests {

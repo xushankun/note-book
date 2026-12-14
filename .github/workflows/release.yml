@@ -110,6 +110,10 @@ jobs:
       #
       #   lint / format 检查 —— 本项目没有接 clippy / eslint 的 CI 门。
       #   本地编辑器已经覆盖，放进发布流水线只会在发版当天因为风格问题挡住发版。
+      #   clippy 的口子留在本地：`npm run lint:rust`（带 -D warnings，零警告才算过）。
+      #   不放 CI 的理由是「发版当天不该被风格问题挡住」，不是「警告无所谓」——
+      #   实测过一次积压：v0.7.1 前攒了 11 条，其中一条是孤儿文档注释（描述的函数
+      #   早已删除，注释却挂到了下一个无关的测试上），那种警告是有信息量的。
 
       - name: 校验 tag 与三处版本号一致
         id: version
@@ -188,7 +192,7 @@ jobs:
 
       # cargo check 已删除：test 编译的是它的严格超集（见文件头说明）。
       - name: Rust 测试
-        # 195 条，含 db.rs 的 WAL 备份一致性与 text.rs 的双端对齐。
+        # 186 条，含 db.rs 的 WAL 备份一致性与 text.rs 的双端对齐。
         # 之前 CI 只做 cargo check，这些测试从未执行过 —— 等于没有。
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
