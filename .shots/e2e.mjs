@@ -547,18 +547,60 @@ async function main() {
   log(/rgb\(/.test(dotColor || ''), '设置颜色标签后列表出现色点', dotColor)
 
   /* ---------- 9. 置顶 ---------- */
-  // 同样按 title 找，不用序号 —— 序号会随工具条增删按钮漂移
-  await cdp.eval(`(() => {
+  //
+  // 这条断言原来隐含依赖一个副作用：**改色会刷新 updated_at**，
+  // 于是第 8 段改过色的那条一定排在最前，点完「置顶」后它仍是第一条。
+  //
+  // v0.7.1 起改色不再动 updated_at（改色不是内容变更，不该让便笺跳位），
+  // 那个副作用消失，原来的写法就变成了「碰巧通过」：
+  // 它其实从没验证过置顶本身 —— 便笺本来就在第一位，
+  // 无论置顶有没有生效，断言都是绿的。
+  //
+  // 现在显式验两件事：
+  //   1. 按钮语义正确（未置顶时显示「置顶」，点完真的进置顶组）
+  //   2. 置顶组内它排第一（pinned DESC 的第一顺位）
+  const pinBtn = await cdp.eval(`(()=>{
     const b=[...document.querySelectorAll('.ed-tools .icon-btn')].find(x=>/置顶/.test(x.title||''));
-    if(b) b.click();
-    return !!b;
+    if(!b) return {found:false};
+    // 「取消置顶」也含「置顶」二字，必须先看清当前语义再决定点不点
+    const wasPinned = /取消置顶/.test(b.title||'');
+    if(wasPinned) return {found:true, wasPinned:true, skipped:true};
+    b.click();
+    return {found:true, wasPinned:false, clicked:true};
   })()`)
-  await sleep(1100)
-  const pinnedFirst = await cdp.eval(`(()=>{
-    const f=document.querySelector('.list .item');
-    return !!f && f.classList.contains('active');
+
+  if (pinBtn.skipped) {
+    // 目标本来就是置顶的：说明示例数据里这条是 pinned，先取消再置顶，
+    // 否则测的其实是「取消置顶」，断言名与内容对不上。
+    await cdp.eval(`(()=>{
+      const b=[...document.querySelectorAll('.ed-tools .icon-btn')].find(x=>/取消置顶/.test(x.title||''));
+      if(b) b.click();
+    })()`)
+    await sleep(900)
+    await cdp.eval(`(()=>{
+      const b=[...document.querySelectorAll('.ed-tools .icon-btn')].find(x=>x.title==='置顶');
+      if(b) b.click();
+    })()`)
+    await sleep(1100)
+  } else {
+    await sleep(1100)
+  }
+
+  const pinnedState = await cdp.eval(`(()=>{
+    const items=[...document.querySelectorAll('.list .item')];
+    const f=items[0];
+    const activeTitle=(document.querySelector('.item.active .item-title')?.textContent||'').slice(0,20);
+    return {
+      firstIsActive: !!f && f.classList.contains('active'),
+      firstHasPinFlag: !!f && /置顶/.test(f.textContent||''),
+      activeTitle,
+    };
   })()`)
-  log(pinnedFirst, '置顶后条目上浮到列表最前')
+  log(
+    pinBtn.found && pinnedState.firstIsActive && pinnedState.firstHasPinFlag,
+    '置顶后条目上浮到列表最前',
+    `active=${pinnedState.firstIsActive} flag=${pinnedState.firstHasPinFlag} 「${pinnedState.activeTitle}」`,
+  )
 
   /* ---------- 10. 删除 + 撤销 ---------- */
   const cnt0 = await cdp.eval("document.querySelectorAll('.list .item').length")

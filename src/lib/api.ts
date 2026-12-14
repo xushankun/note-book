@@ -73,9 +73,13 @@ export const api = {
   dropEmptyDrafts: (keep: string | null) =>
     invoke<number>('drop_empty_drafts', { keep }),
 
-  /* 历史版本：v0.6.0 移除了界面（见 App.tsx 里的说明），前端不再封装
-   * `list_versions` / `restore_version`。**后端命令保留**，旧版数据也仍在库里，
-   * 需要时可以直接调用命令或查 sqlite 捞回来 —— 删的只是那个从未被用过的抽屉。 */
+  /* 历史版本：界面在 v0.6.0 移除，后端整条链路在 v0.7.1 一并删除
+   * （`list_versions` / `restore_version` / push / prune 与分层档位常量）。
+   *
+   * `versions` 表与存量数据仍在库里 —— 删表要重建 SQLite 结构，为一个已死
+   * 功能动用户数据不值得。需要找旧内容时，用任意 SQLite 客户端直接读
+   * `SELECT content, created_at FROM versions WHERE note_id = ?` 即可，
+   * 不必由应用背一条永远不会被点到的命令。 */
 
   // 设置
   getSettings: () => invoke<Settings>('get_settings'),
