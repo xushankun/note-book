@@ -15,49 +15,11 @@ use crate::core::text;
 use crate::error::{AppError, AppResult};
 use crate::model::{
     AppInfo, BackupResult, Note, NoteSummary, RestoreResult, Settings, StickerRow,
-    VersionItem, WindowState,
+    WindowState,
 };
 
 /// 3 = 增加 `stickers` 表（桌面贴纸窗）。
 const SCHEMA_VERSION: i64 = 3;
-
-/// 历史版本的分层保留档位（由近及远）。**顺序即优先级**。
-///
-/// 原来是「只留最近 5 版」，配合 3 分钟合并窗口，最多覆盖约 15 分钟 ——
-/// 用户想找回「一小时前那段完整的话」时，5 版早已被后续编辑挤光。
-/// 单纯把上限调大不行：那样一晚上能堆几百版，磁盘和查询都跟着涨，
-/// 而且最近的粒度反而不如分层设计。
-///
-/// 现在的策略是**越近越密、越远越疏**：
-///   10 分钟内 全留（刚改完想立刻反悔）
-///   1 小时内  每 5 分钟一版（找回"刚才那段"）
-///   12 小时内 每 30 分钟一版（找回"上午/下午写的"）
-///   7 天内    每 4 小时一版（找回"前天那版"）
-///   30 天内   每天一版（找回"上周那版"）
-///   更久远的删掉（再往前的属于归档需求，不该由便笺承担）
-///
-/// 每档只保留**该桶里最新的一条**，所以总条数有上界：
-/// 10 分钟档受合并窗口约束（十几条）+ 50 + 22 + 42 + 30 ≈ 150 条，
-/// 实际远小于此（不会一整天每 30 分钟都在编辑同一条便笺），
-/// 且 MAX_VERSIONS 再兜一道硬顶。
-const VERSION_TIERS: &[(i64, i64)] = &[
-    // (窗口毫秒, 该窗口内的时间桶宽度)
-    //
-    // 桶宽取 5 分钟而不是更细：落盘频率（自动保存 600ms、手敲一次）远高于
-    // 5 分钟时，同桶的中间态本来就该合成一版 —— 一屏历史全是几个字的差别，
-    // 等于没有历史。保存路径从 v0.7.0 起不再写版本，这条只约束
-    // `restore_version` 的快照。
-    (10 * 60 * 1000, 0),              // 10 分钟内：全留（刚改完想立刻反悔）
-    (60 * 60 * 1000, 5 * 60 * 1000),  // 1 小时内：每 5 分钟一版
-    (12 * 60 * 60 * 1000, 30 * 60 * 1000), // 12 小时内：每 30 分钟一版
-    (7 * 24 * 60 * 60 * 1000, 4 * 60 * 60 * 1000), // 7 天内：每 4 小时一版
-    (30 * 24 * 60 * 60 * 1000, 24 * 60 * 60 * 1000), // 30 天内：每天一版
-];
-
-/// 版本表的总条数上限。分层窗口已经让条数有界，这里再加一道硬顶：
-/// 极端的"一直在编辑同一条便笺"场景下，10 分钟全留档也会累积；
-/// 硬顶保证任何情况下查询与磁盘都不会失控。
-const MAX_VERSIONS: i64 = 150;
 
 pub(crate) const MAX_CONTENT_CHARS: usize = 200_000;
 
@@ -242,7 +204,17 @@ impl Db {
         // 处理，用户会看到列表突然全空 —— 那是 bug 不是功能。
         let query = query.trim();
         if !query.is_empty() {
-            sql.push_str(" AND content LIKE ?");
+            // `ESCAPE '\'` 不是可选的装饰。
+            //
+            // escape_like() 把 `_` 改写成 `\_`、`%` 改写成 `\%`，但 SQLite 默认
+            // 没有转义字符 —— 没有 ESCAPE 声明时，`\_` 会被理解为「一个反斜杠
+            // 后跟任意单字符」，而正文里并不存在反斜杠，于是搜 `a_b` 永远
+            // 命中 0 条。也就是说缺了它，转义函数做的功全部反向。
+            //
+            // 实测（Python sqlite3，正文 a_b / 100%）：
+            //   有 ESCAPE  → 搜 a_b 命中，搜 100% 命中
+            //   无 ESCAPE  → 两者都 0 条，与「搜不到自己」的现象一致
+            sql.push_str(" AND content LIKE ? ESCAPE '\\'");
             args.push(Box::new(format!("%{}%", escape_like(query))));
         }
 
@@ -354,16 +326,16 @@ impl Db {
             return Ok(false);
         }
 
-        // 这里**不再**存历史版本。
+        // 保存**不写历史版本**。
         //
-        // 原实现每次保存前都把上一版塞进 versions（带 3 分钟合并窗口），
-        // 但历史面板在 v0.6.0 就移除了 —— 剩下的只是「每次编辑都双写一份
-        // 永远不会有人读的副本」。真实库里 20 条版本、涉及 7 条便笺，
-        // 最新一条写于编辑当时，此后没有任何读路径。
+        // v0.6.0 移除历史面板后，save 仍在每次落盘前双写一份没人读的副本；
+        // v0.7.0 停掉了双写，v0.7.1 把整条版本链（push/prune/versions/
+        // restore + 分层档位常量，约 450 行）一并删除 —— 前端早已无入口，
+        // 留着就是死代码，而覆盖率会把它算进分母。
         //
-        // 表与存量数据都不动：删列要重建 SQLite 表，为一个已死功能动用户
-        // 数据不值得。`restore_version` 仍会给自己留一份快照 —— 那是
-        // 「从旧数据里捞回」的最后一道自保，不该跟着一起失效。
+        // `versions` 表与存量数据仍不动：删表要重建 SQLite 结构，为一个
+        // 已死功能动用户数据不值得。旧版本记录继续躺在库里，需要时可用
+        // 任意 SQLite 客户端直接读，不必由应用背这条命令。
         self.conn.execute(
             "UPDATE notes SET content = ?1, updated_at = ?2 WHERE id = ?3",
             params![content, now, id],
@@ -461,26 +433,27 @@ impl Db {
     ///
     /// 同样只动未删除的便笺：给回收站里的条目改色没有意义，
     /// 也会让「共 N 条」之外的视图出现意料之外的颜色。
+    ///
+    /// **不动 `updated_at`**。列表按 `updated_at DESC` 排序，而改色不是
+    /// 内容变更 —— 改一下颜色就把便笺顶到列表最前面，等于把「最近改过什么」
+    /// 这条信息冲掉了。用户改色的动机通常是「给它做个标记」，
+    /// 恰恰不希望它因此跳位。
     pub fn set_color_many(&mut self, ids: &[String], color: Option<&str>) -> AppResult<i64> {
         if ids.is_empty() {
             return Ok(0);
         }
-        let now = Utc::now().timestamp_millis();
         let placeholders = std::iter::repeat("?")
             .take(ids.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "UPDATE notes SET color = ?1, updated_at = ?2
+            "UPDATE notes SET color = ?1
              WHERE deleted_at IS NULL AND id IN ({placeholders})"
         );
 
         let tx = self.conn.transaction()?;
-        // 参数顺序：color 在最前、updated_at 其次，与 SQL 里的 ?1/?2 对应
-        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![
-            Box::new(color.map(|c| c.to_string())),
-            Box::new(now),
-        ];
+        // 参数顺序：color 在最前，与 SQL 里的 ?1 对应
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(color.map(|c| c.to_string()))];
         for id in ids {
             params_vec.push(Box::new(id.clone()));
         }
@@ -558,11 +531,12 @@ impl Db {
         Ok(ids.len() as i64)
     }
 
+    /// 单条改色。与 `set_color_many` 一致：**不动 `updated_at`**，
+    /// 否则改色会让便笺在「按最近编辑」排序的列表里跳到最前。
     pub fn set_color(&mut self, id: &str, color: Option<&str>) -> AppResult<()> {
-        let now = Utc::now().timestamp_millis();
         self.conn.execute(
-            "UPDATE notes SET color = ?1, updated_at = ?2 WHERE id = ?3",
-            params![color, now, id],
+            "UPDATE notes SET color = ?1 WHERE id = ?2",
+            params![color, id],
         )?;
         Ok(())
     }
@@ -667,7 +641,6 @@ impl Db {
         Ok(min.map(|m| m - 1))
     }
 
-
     /// 丢掉内容为空的便笺（彻底删除，不进回收站）。
     ///
     /// 用于把「Ctrl+N 开了一张白纸，但一个字都没写就切走」的草稿清理掉。
@@ -712,171 +685,6 @@ impl Db {
         }
         tx.commit()?;
         Ok(ids.len() as i64)
-    }
-
-    // ---------- 历史版本 ----------
-
-    /// 往版本表里塞一条旧内容，并把超额的旧版本裁掉。
-    ///
-    /// **现在唯一的调用者是 `restore_version()`**：`save()` 从 v0.7.0 起
-    /// 不再写历史（历史面板早已移除，那份双写没有任何读路径）。所以原先
-    /// 那个 `respect_gap` 参数与 3 分钟合并窗口整段删掉了 —— 只剩一个
-    /// 恒为 false 的分支就是死代码，留着还会让人以为保存仍在留痕。
-    ///
-    /// 空白内容直接跳过：给空白内容留快照没有意义。
-    fn push_version(conn: &Connection, note_id: &str, content: &str, now: i64) -> AppResult<()> {
-        if content.trim().is_empty() {
-            return Ok(());
-        }
-
-        conn.execute(
-            "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
-            params![note_id, content, now],
-        )?;
-        Self::prune_versions(conn, note_id)?;
-        Ok(())
-    }
-
-    /// 按分层档位裁剪版本。
-    ///
-    /// 时间基准取**最新那一版**而不是"现在"：如果用户半小时没编辑，
-    /// "现在"会比所有版本都新很多，按它算窗口会把每一条都划进很老的档位，
-    /// 于是刚留下的一版也会被当成年纪很大的旧版删掉。
-    /// 以最新版为锚点，窗口的含义才是「相对最近一次编辑」——
-    /// 这也正是用户说「一小时前那版」时脑子里的距离。
-    fn prune_versions(conn: &Connection, note_id: &str) -> AppResult<()> {
-        // 把这条便笺的所有版本按时间倒序取出来（只取 id 与时间，不取正文：
-        // 正文可能几十 KB，裁剪用不上，白读一遍是浪费）。
-        let mut stmt = conn.prepare(
-            "SELECT id, created_at FROM versions
-             WHERE note_id = ?1 ORDER BY created_at DESC, id DESC",
-        )?;
-        let all: Vec<(i64, i64)> = stmt
-            .query_map(params![note_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .filter_map(Result::ok)
-            .collect();
-        drop(stmt);
-
-        if all.is_empty() {
-            return Ok(());
-        }
-
-        // 逐条判定「留还是删」。
-        //
-        // 判定方式：对每一条，找出它落在哪个档位（按**相对最新版的年龄**），
-        // 再看它是不是该档位、该时间桶里**最新**的那一条。是则留，否则删。
-        //
-        // 两个关键设计：
-        //
-        // 1. **桶按绝对时间算，不按年龄算**。若用 `age / interval`，
-        //    每插入一版锚点就往前移，所有桶号跟着漂 —— 上一次判定为
-        //    "桶里最新"的那条，这一次可能落到别的桶里，而它原本所在的桶
-        //    又冒出一个"最新"。反复裁几次，保留集会被切得七零八落，
-        //    时间跨度比固定 5 版还短（实测 6 分钟间隔存 40 次只剩 60 分钟）。
-        //    改用 `created_at / interval`，桶边界钉死在挂钟上，
-        //    同一版每次判定的桶号都一样，裁剪才是稳定的。
-        //
-        // 2. **遍历按时间倒序，第一次遇到的即该桶最新**，所以只需记住
-        //    桶号、不需要比较年龄，更不需要回过头删掉先前放进来的那条。
-        //    早期版本用 `age / interval` 又要比较、又要回删，
-        //    复杂度上去了反而错得更隐蔽。
-        //
-        // 档位窗口仍按「相对最新版」的年龄算：用户说"一小时前那版"时，
-        // 指的就是相对最近一次编辑的距离，不是某个绝对时刻。
-        let anchor = all[0].1;
-        let mut keep: Vec<(i64, i64)> = Vec::new();
-        let mut seen_bucket: std::collections::HashSet<(usize, i64)> =
-            std::collections::HashSet::new();
-
-        for (id, created_at) in &all {
-            // 比锚点还新（同一毫秒插入的并列项）按 0 距离算
-            let age = (anchor - created_at).max(0);
-
-            // 找第一个装得下它的档位
-            let Some((tier_idx, (_, interval))) = VERSION_TIERS
-                .iter()
-                .enumerate()
-                .find(|(_, (window, _))| age < *window)
-            else {
-                continue; // 超出最外档 → 删
-            };
-
-            // 全留档（interval == 0）：这个窗口里每一条都要
-            if *interval == 0 {
-                keep.push((*id, *created_at));
-                continue;
-            }
-
-            // 其余档位按绝对时间桶去重
-            let bucket = (tier_idx, created_at.div_euclid(*interval));
-            if seen_bucket.insert(bucket) {
-                keep.push((*id, *created_at));
-            }
-        }
-
-        // 硬顶：极端情况下（长时间不间断编辑）桶数仍可能超限，
-        // 按时间从新到旧截断。
-        keep.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
-        keep.truncate(MAX_VERSIONS as usize);
-
-        // 一条都不用删就别写这次事务
-        if keep.len() == all.len() {
-            return Ok(());
-        }
-
-        // 批量删除：NOT IN 一次搞定，避免逐条 DELETE 的往返开销
-        let placeholders = std::iter::repeat("?")
-            .take(keep.len().max(1))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!("DELETE FROM versions WHERE note_id = ?1 AND id NOT IN ({placeholders})");
-        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(note_id.to_string())];
-        for (id, _) in &keep {
-            params_vec.push(Box::new(*id));
-        }
-        let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
-        conn.execute(&sql, refs.as_slice())?;
-        Ok(())
-    }
-
-    pub fn versions(&self, note_id: &str) -> AppResult<Vec<VersionItem>> {
-        // 不再套 LIMIT：分层裁剪已经把条数约束在 MAX_VERSIONS 以内，
-        // 再套一层 LIMIT 会让「分层留下 30 天档那几条」在界面上看不见 ——
-        // 那正是这次改造要解决的问题（用户找不到一小时前的版本）。
-        // MAX_VERSIONS 作为硬顶仍在 prune_versions 里生效。
-        let mut stmt = self.conn.prepare(
-            "SELECT content, created_at FROM versions
-             WHERE note_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![note_id, MAX_VERSIONS], |r| {
-            Ok(VersionItem {
-                content: r.get(0)?,
-                created_at: r.get(1)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    }
-
-    /// 恢复到某个历史版本：当前内容先存为新版本，再覆盖。
-    pub fn restore_version(&mut self, note_id: &str, content: &str) -> AppResult<()> {
-        let now = Utc::now().timestamp_millis();
-        let cur = self.get(note_id)?;
-        let cur = cur.ok_or_else(|| AppError::NotFound(format!("便笺 {note_id}")))?;
-
-        let tx = self.conn.transaction()?;
-        // 先把当前内容存成一条版本，恢复才可反悔。
-        // 不套时间窗口：恢复是明确动作，每次都要留痕。
-        Self::push_version(&tx, note_id, &cur.content, now)?;
-        tx.execute(
-            "UPDATE notes SET content = ?1, updated_at = ?2 WHERE id = ?3",
-            params![content, now, note_id],
-        )?;
-        tx.commit()?;
-        Ok(())
     }
 
     // ---------- 设置 ----------
@@ -1358,19 +1166,36 @@ impl Db {
         fs::create_dir_all(dir)?;
         let notes = self.list("", None, false)?;
         let mut written = 0usize;
+        // 本次导出已经占用的文件名（小写比较：Windows 文件系统不区分大小写，
+        // "A.md" 与 "a.md" 会互相覆盖）。跨次导出也可能撞名，所以还要查磁盘。
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for n in &notes {
             let Some(full) = self.get(&n.id)? else { continue };
 
+            // 精确到秒而不是分钟：同一分钟内更新过的两条同名便笺，
+            // 按分钟取戳会得到一模一样的文件名，后写的静默覆盖前一条 ——
+            // 用户导出备份，结果少了一条，且没有任何提示。
             let stamp = chrono::DateTime::from_timestamp_millis(n.updated_at)
-                .map(|d| d.format("%Y%m%d-%H%M").to_string())
-                .unwrap_or_else(|| "00000000-0000".into());
+                .map(|d| d.format("%Y%m%d-%H%M%S").to_string())
+                .unwrap_or_else(|| "00000000-000000".into());
             let base = if n.title.trim().is_empty() {
                 "未命名".to_string()
             } else {
                 n.title.clone()
             };
-            let name = format!("{}-{}.md", stamp, Self::safe_file_name(&base));
+            let stem = format!("{}-{}", stamp, Self::safe_file_name(&base));
+
+            // 去重：先按内存里的集合判，再落盘前查一次磁盘。
+            // `-2`、`-3` 后缀只在真的撞名时出现，正常情况下文件名保持原样。
+            let mut name = format!("{stem}.md");
+            let mut seq = 2;
+            while used.contains(&name.to_lowercase()) || dir.join(&name).exists() {
+                name = format!("{stem}-{seq}.md");
+                seq += 1;
+            }
+            used.insert(name.to_lowercase());
+
             let path = dir.join(name);
 
             let mut body = String::new();
@@ -1467,6 +1292,109 @@ mod tests {
         Db::open(&p).unwrap()
     }
 
+    /* ---------- 导出 ---------- */
+    //
+    // 这个函数长期零测试覆盖（grep 在测试区没有任何命中）。它不难，
+    // 但错误方式是「静默丢数据」：同名 + 同一时间戳 → 后写的覆盖前一条，
+    // 用户以为备份成功了，其实少了一条。所以这几条断的是文件名唯一性。
+
+    fn tmp_dir() -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("nb-export-{}", new_id()));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn export_writes_one_file_per_note() {
+        let mut db = tmp_db();
+        db.create("第一条", None, false).unwrap();
+        db.create("第二条", None, false).unwrap();
+
+        let dir = tmp_dir();
+        let n = db.export_all_markdown(&dir).unwrap();
+        assert_eq!(n, 2);
+        let files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".md"))
+            .collect();
+        assert_eq!(files.len(), 2, "两条便笺应对应两个文件");
+    }
+
+    #[test]
+    fn export_does_not_overwrite_same_title_in_same_minute() {
+        let mut db = tmp_db();
+        // 两条同名便笺，创建后立刻导出 —— 秒级时间戳都可能相同，
+        // 这是最坏情况：必须靠序号后缀区分，而不是互相覆盖。
+        db.create("重名标题", None, false).unwrap();
+        db.create("重名标题", None, false).unwrap();
+
+        let dir = tmp_dir();
+        let n = db.export_all_markdown(&dir).unwrap();
+        assert_eq!(n, 2);
+
+        let count = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".md"))
+            .count();
+        assert_eq!(count, 2, "同名便笺必须落成两个文件，而不是覆盖成一个");
+    }
+
+    #[test]
+    fn export_twice_into_same_dir_keeps_both_rounds() {
+        let mut db = tmp_db();
+        db.create("会重复导出的", None, false).unwrap();
+
+        let dir = tmp_dir();
+        db.export_all_markdown(&dir).unwrap();
+        // 第二次导到同一目录：不能把第一次的文件覆盖掉
+        db.export_all_markdown(&dir).unwrap();
+
+        let count = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".md"))
+            .count();
+        assert_eq!(count, 2, "重复导出到同一目录应保留两轮文件");
+    }
+
+    #[test]
+    fn export_sanitizes_illegal_filename_chars() {
+        let mut db = tmp_db();
+        // Windows 下这些字符不能进文件名，必须被替换而不是让写入失败
+        db.create("a/b\\c:d*e?f\"g<h>i|j", None, false).unwrap();
+
+        let dir = tmp_dir();
+        assert_eq!(db.export_all_markdown(&dir).unwrap(), 1);
+        let files: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let name = &files[0];
+        for bad in ['/', '\\', ':', '*', '?', '"', '<', '>', '|'] {
+            assert!(!name.contains(bad), "文件名不该含非法字符 {bad}：{name}");
+        }
+    }
+
+    /// 直接数某条便笺的版本行数。
+    ///
+    /// 版本链（versions/restore_version/prune_versions）在 v0.7.1 已整条删除，
+    /// 但 `versions` **表**和存量数据保留着。剩下这几条断言关心的是
+    /// 「表被清空了没有」（purge、迁移、空正文不落盘），所以直接查表，
+    /// 不为了测试再把那个已死的方法加回来。
+    fn version_rows(db: &Db, note_id: &str) -> i64 {
+        db.conn
+            .query_row(
+                "SELECT COUNT(*) FROM versions WHERE note_id = ?1",
+                params![note_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
     #[test]
     fn create_and_list() {
         let mut db = tmp_db();
@@ -1509,7 +1437,7 @@ mod tests {
             db.save(&n.id, &format!("v{i}")).unwrap();
         }
         assert!(
-            db.versions(&n.id).unwrap().is_empty(),
+            version_rows(&db, &n.id) == 0,
             "保存不该再写历史版本"
         );
     }
@@ -1519,202 +1447,6 @@ mod tests {
     /// 直接用精确时间戳造数据，而不是靠保存动作：后者会把**所有**版本
     /// 一起往前推，得到的分布并不均匀，断言"跨度至少多少"会变成测
     /// 测试桩本身的行为。这里要验的是剪裁规则，时间轴就得是可控的。
-    #[test]
-    fn prune_keeps_wide_time_span() {
-        let mut db = tmp_db();
-        let n = db.create("v1", None, false).unwrap();
-
-        // 造 120 版，间隔 6 分钟（跨度约 12 小时）
-        let now = chrono::Utc::now().timestamp_millis();
-        for i in 0..120 {
-            let at = now - (120 - i) * 6 * 60 * 1000;
-            db.conn
-                .execute(
-                    "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
-                    params![n.id, format!("第 {i} 版"), at],
-                )
-                .unwrap();
-        }
-        Db::prune_versions(&db.conn, &n.id).unwrap();
-
-        let vs = db.versions(&n.id).unwrap();
-        assert!(!vs.is_empty());
-
-        let newest = vs.iter().map(|v| v.created_at).max().unwrap();
-        let oldest = vs.iter().map(|v| v.created_at).min().unwrap();
-        let span_min = (newest - oldest) / 1000 / 60;
-
-        // 旧实现（5 版 × 3 分钟合并窗口）最多覆盖 15 分钟。
-        // 这里要求至少 10 小时，即基本保住 12 小时的编辑历史。
-        assert!(
-            span_min >= 600,
-            "版本时间跨度只有 {span_min} 分钟，覆盖不到 10 小时（共 {} 条）",
-            vs.len()
-        );
-        assert!(vs.len() <= MAX_VERSIONS as usize, "不该突破硬顶");
-        // 越近越密：最近 10 分钟内的应比最远 10 分钟内的密
-        let recent = vs.iter().filter(|v| newest - v.created_at < 10 * 60 * 1000).count();
-        let ancient = vs
-            .iter()
-            .filter(|v| newest - v.created_at > 11 * 3600 * 1000)
-            .count();
-        assert!(
-            recent >= ancient,
-            "近期应不比远期稀疏：近 {recent} 条 vs 远 {ancient} 条"
-        );
-    }
-
-    /// 超出最外档（30 天）的版本会被清掉。
-    ///
-    /// 没有这条，分层就成了"只加不删"：用户几个月前的一堆版本永远堆在表里。
-    #[test]
-    fn prune_drops_versions_older_than_last_tier() {
-        let mut db = tmp_db();
-        let n = db.create("v1", None, false).unwrap();
-
-        let now = chrono::Utc::now().timestamp_millis();
-        // 三条：60 天前（该删）、1 天前（该留）、刚刚（该留）
-        for (content, age_days) in [("很久以前", 60i64), ("昨天", 1), ("刚刚", 0)] {
-            db.conn
-                .execute(
-                    "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
-                    params![n.id, content, now - age_days * 24 * 60 * 60 * 1000],
-                )
-                .unwrap();
-        }
-        Db::prune_versions(&db.conn, &n.id).unwrap();
-
-        let vs = db.versions(&n.id).unwrap();
-        let kept: Vec<&str> = vs.iter().map(|v| v.content.as_str()).collect();
-        assert!(
-            !kept.contains(&"很久以前"),
-            "60 天前的版本应被清掉，实际还在：{kept:?}"
-        );
-        assert!(kept.contains(&"昨天"), "1 天前的版本应保留，实际：{kept:?}");
-        assert!(kept.contains(&"刚刚"), "最新版必须保留，实际：{kept:?}");
-    }
-
-    /// 少量版本（都在最内档内）一条都不该被删。
-    ///
-    /// 这是最容易被写坏的边界：分层逻辑若把"10 分钟内全留"写成
-    /// "10 分钟内只留一条"，用户刚改完想反悔一步会发现历史是空的。
-    #[test]
-    fn prune_keeps_all_within_innermost_tier() {
-        let mut db = tmp_db();
-        let n = db.create("v1", None, false).unwrap();
-
-        let now = chrono::Utc::now().timestamp_millis();
-        // 4 版都在最内档（10 分钟）内
-        for i in 0..4 {
-            db.conn
-                .execute(
-                    "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
-                    params![n.id, format!("第 {i} 版"), now - i * 60 * 1000],
-                )
-                .unwrap();
-        }
-        Db::prune_versions(&db.conn, &n.id).unwrap();
-
-        let vs = db.versions(&n.id).unwrap();
-        assert_eq!(
-            vs.len(),
-            4,
-            "最内档内的版本应全部保留，实际只留了 {} 条",
-            vs.len()
-        );
-    }
-
-    /// 恢复后版本表也必须被裁剪。
-    ///
-    /// `restore_version()` 是现在唯一的写入路径，它覆盖前要把当前内容存成
-    /// 一版 —— 当初这条路径漏过裁剪。因为 `versions()` 曾经自带
-    /// `LIMIT 5`，界面上永远只看到 5 条，**从 UI 完全看不出异常** ——
-    /// 只有直接数表里的行才会暴露：反复「恢复旧版本」会让这张表一直长。
-    ///
-    /// `save()` 从 v0.7.0 起不再写版本，所以这条路径成了唯一的入口，
-    /// 裁剪漏了就会真的把表撑大。
-    #[test]
-    fn restore_version_keeps_versions() {
-        let mut db = tmp_db();
-        let n = db.create("v1", None, false).unwrap();
-        for i in 2..=7 {
-            db.save(&n.id, &format!("v{i}")).unwrap();
-        }
-        // 反复恢复到最早的那一版，每恢复一次就多插一条版本记录
-        for _ in 0..40 {
-            db.restore_version(&n.id, "v1").unwrap();
-        }
-
-        let rows: i64 = db
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM versions WHERE note_id = ?1",
-                params![n.id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(
-            rows <= MAX_VERSIONS,
-            "版本表涨到 {rows} 条，超过硬顶 {MAX_VERSIONS}，restore_version 没有裁剪"
-        );
-    }
-
-    /// 恢复不受时间窗口约束：每次恢复都要留痕。
-    ///
-    /// 否则「恢复 A → 恢复 B → 想回 A」里 A 会被合并掉，
-    /// 用户点两下就把退路走没了。
-    #[test]
-    fn restore_bypasses_gap_window() {
-        let mut db = tmp_db();
-        let n = db.create("原始", None, false).unwrap();
-        // 先造一条版本，再在同一毫秒量级内反复恢复
-        db.save(&n.id, "改了一版").unwrap();
-        let before = db.versions(&n.id).unwrap().len();
-        db.restore_version(&n.id, "原始").unwrap();
-        let after = db.versions(&n.id).unwrap().len();
-        assert!(
-            after > before,
-            "连续恢复应新增版本，实际 {before} → {after}（被窗口合并了）"
-        );
-    }
-
-    /// 恢复语义：当前内容先入库，正文才被覆盖。
-    ///
-    /// 也就是「改错了能反悔」这件事必须双向 —— 恢复本身也要可反悔，
-    /// 否则点一下「恢复此版本」就把刚写的东西永久弄丢了。
-    #[test]
-    fn restore_version_saves_current_first() {
-        let mut db = tmp_db();
-        let n = db.create("原始", None, false).unwrap();
-        db.save(&n.id, "第二版").unwrap();
-
-        db.restore_version(&n.id, "原始").unwrap();
-
-        assert_eq!(db.get(&n.id).unwrap().unwrap().content, "原始");
-        let vs = db.versions(&n.id).unwrap();
-        assert!(
-            vs.iter().any(|v| v.content == "第二版"),
-            "被覆盖掉的「第二版」应留在历史里，实际版本表：{:?}",
-            vs.iter().map(|v| &v.content).collect::<Vec<_>>()
-        );
-    }
-
-    /// 空正文不写版本记录 —— 免得历史面板里堆一串空白条目。
-    #[test]
-    fn restore_version_skips_empty_current() {
-        let mut db = tmp_db();
-        let n = db.create("原始", None, false).unwrap();
-        db.restore_version(&n.id, "改过的").unwrap();
-
-        // 恢复完之后当前内容非空，但假设用户把它清空再恢复一次
-        db.save(&n.id, "   ").unwrap();
-        let before = db.versions(&n.id).unwrap().len();
-        db.restore_version(&n.id, "原始").unwrap();
-        // 只该多出「改过的」那条，空白的「   」不占版本
-        let after = db.versions(&n.id).unwrap();
-        assert_eq!(after.len(), before + 1);
-        assert!(after.iter().all(|v| !v.content.trim().is_empty()));
-    }
 
     #[test]
     fn trash_and_restore() {
@@ -1794,6 +1526,36 @@ mod tests {
         assert_eq!(db.get(&a.id).unwrap().unwrap().color, None, "传 None 表示清空颜色");
     }
 
+    /// 改色**不能**动 `updated_at`。
+    ///
+    /// 列表按 `updated_at DESC` 排序。若改色刷新时间，用户「给便笺做个标记」
+    /// 会让它跳到列表最前面，等于把「最近编辑过什么」这条信息冲掉。
+    /// 这个 bug 不报错、不崩溃，只是列表顺序莫名其妙地变了。
+    #[test]
+    fn setting_color_keeps_updated_at() {
+        let mut db = tmp_db();
+        let a = db.create("不该跳位的", None, false).unwrap();
+        // 手动把时间推早，制造一个明显可比的基准
+        let old = a.updated_at - 60_000;
+        db.conn
+            .execute("UPDATE notes SET updated_at = ?1 WHERE id = ?2", params![old, a.id])
+            .unwrap();
+
+        db.set_color(&a.id, Some("blue")).unwrap();
+        assert_eq!(
+            db.get(&a.id).unwrap().unwrap().updated_at,
+            old,
+            "单条改色不该刷新 updated_at"
+        );
+
+        db.set_color_many(&[a.id.clone()], Some("pink")).unwrap();
+        assert_eq!(
+            db.get(&a.id).unwrap().unwrap().updated_at,
+            old,
+            "批量改色不该刷新 updated_at"
+        );
+    }
+
     #[test]
     fn trash_many_empty_input_is_noop() {
         let mut db = tmp_db();
@@ -1809,7 +1571,7 @@ mod tests {
         let n = db.create("v1", None, false).unwrap();
         db.save(&n.id, "v2").unwrap();
         db.purge(&n.id).unwrap();
-        assert!(db.versions(&n.id).unwrap().is_empty());
+        assert!(version_rows(&db, &n.id) == 0);
         assert!(db.get(&n.id).unwrap().is_none());
     }
 
@@ -1845,7 +1607,7 @@ mod tests {
 
         // 过期的那条连历史版本一起没了
         assert!(db.get(&old.id).unwrap().is_none());
-        assert!(db.versions(&old.id).unwrap().is_empty());
+        assert!(version_rows(&db, &old.id) == 0);
 
         // 刚删的仍在回收站，可以恢复
         assert!(db.get(&recent.id).unwrap().is_some());
@@ -1936,6 +1698,65 @@ mod tests {
         let mut db = tmp_db();
         db.create("ABC 测试", None, false).unwrap();
         assert_eq!(db.list("abc", None, false).unwrap().len(), 1);
+    }
+
+    /* ---------- LIKE 通配符转义 ---------- */
+    //
+    // 这三条守的是同一个 bug：escape_like() 会把 `_` 与 `%` 改写成带反斜杠的
+    // 形式，而 SQL 若没有 ESCAPE 声明，SQLite 不认这个反斜杠 —— 于是用户
+    // 搜自己写的下划线/百分号内容，一条都搜不到。
+    //
+    // 之前只测了普通中文与大小写，恰好绕过了这条路径：中文不触发转义。
+
+    #[test]
+    fn search_finds_literal_underscore() {
+        let mut db = tmp_db();
+        db.create("字段 user_id 与 snake_case", None, false).unwrap();
+        db.create("别的便笺", None, false).unwrap();
+
+        let hit = db.list("user_id", None, false).unwrap();
+        assert_eq!(hit.len(), 1, "下划线是普通字符，应当能搜到");
+
+        // 下划线不能当通配符用：`user_id` 不该命中 `userXid`
+        db.create("userXid", None, false).unwrap();
+        assert_eq!(db.list("user_id", None, false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn search_finds_literal_percent() {
+        let mut db = tmp_db();
+        db.create("完成度 100% 了", None, false).unwrap();
+        db.create("另一条", None, false).unwrap();
+
+        let hit = db.list("100%", None, false).unwrap();
+        assert_eq!(hit.len(), 1, "百分号是普通字符，应当能搜到");
+    }
+
+    #[test]
+    fn search_treats_wildcards_as_literal() {
+        let mut db = tmp_db();
+        db.create("正常内容", None, false).unwrap();
+        db.create("带 % 号", None, false).unwrap();
+
+        // 单搜 `%`：只该命中真的含有 `%` 的那条，而不是全部。
+        // 这正是 escape_like() 存在的理由 —— 少了 ESCAPE 它反而变成「命中 0 条」，
+        // 两种错法都离谱，所以两条都要断言。
+        let hit = db.list("%", None, false).unwrap();
+        assert_eq!(hit.len(), 1, "单个 % 不应被当成通配符命中全部");
+        assert!(hit[0].title.contains('%') || hit[0].snippet.as_deref().is_some_and(|s| s.contains('%')));
+
+        let underscore = db.list("_", None, false).unwrap();
+        assert_eq!(underscore.len(), 0, "没有任何正文含下划线时不该有命中");
+    }
+
+    #[test]
+    fn search_finds_literal_backslash() {
+        let mut db = tmp_db();
+        // 反斜杠是 ESCAPE 字符本身，最容易被转义逻辑吃掉
+        db.create(r"路径 C:\Users\demo", None, false).unwrap();
+
+        let hit = db.list(r"C:\Users", None, false).unwrap();
+        assert_eq!(hit.len(), 1, "反斜杠应当能按字面搜到");
     }
 
     #[test]
@@ -2206,7 +2027,7 @@ mod tests {
         assert_eq!(kept.title, "要提醒的一条");
 
         // 5) 历史版本还在，条数不变
-        assert_eq!(db.versions("n-normal").unwrap().len(), 2, "历史版本被清掉了");
+        assert_eq!(version_rows(&db, "n-normal"), 2, "历史版本被清掉了");
 
         // 6) 设置在：老 JSON 缺字段（fontFamily / globalShortcut / 首启引导标记），
         //    必须靠 serde default 兜住，而不是整份回落到默认值；
