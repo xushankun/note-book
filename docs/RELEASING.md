@@ -30,6 +30,10 @@ npx tauri signer generate -w ~/.tauri/notes-book.key
 | `TAURI_SIGNING_PRIVATE_KEY` | 私钥文件全文 |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 私钥密码；生成时没设密码就留空字符串 |
 
+写 Secret 不用手抄：`python scripts/set-gh-secret.py` 会读本机私钥文件，
+用仓库公钥做 libsodium sealed box 加密后直接传到 GitHub，明文不落地也不打印。
+换密钥时同样跑它，别去网页里粘贴（私钥含换行，手工粘贴极易贴坏）。
+
 > **私钥丢了会怎样**：已发布的客户端只认旧公钥，你换新密钥对之后，那些客户端永远收不到更新（会一直提示"签名校验未通过"）。只能让用户手动重新下载安装包。
 >
 > 所以 `~/.tauri/notes-book.key` 必须备份 —— 至少再存一份到密码管理器或离线介质。它比代码重要。

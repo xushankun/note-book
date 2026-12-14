@@ -203,9 +203,9 @@ src-tauri/                Rust 后端
 
 scripts/                  图标生成、产物校验、e2e 配置生成、回归编排、zip 解包、Secret 上传
 .shots/                   端到端与专项测试脚本（截图产物不入库）
-  e2e.mjs                 69 条端到端断言（CDP 驱动真实 WebView2）
+  e2e.mjs                 78 条端到端断言（CDP 驱动真实 WebView2）
   probe-sticker.mjs       32 条多窗口验收（贴纸窗作为独立 CDP target）
-  verify-v032.mjs         47 条视觉与交互核对（真实布局、主题与字号）
+  verify-v032.mjs         56 条视觉与交互核对（真实布局、主题与字号）
   backup_test.mjs         14 条备份/恢复专项
   shot-settings-full.mjs  设置页整页截图 + 布局量测（人工核对用，非断言）
   verify-update-link.mjs  发版后实测 check_update 能否取到新版本
@@ -259,13 +259,13 @@ npm run regress -- --no-multi # 跳过两层探针（少等一分钟）
 ════════════════════════════════════════
  回归结果  通过   7/7 层
 ════════════════════════════════════════
- ✓ 单元     786 条通过      覆盖 97.27%
+ ✓ 单元     783 条通过      覆盖 97.45%
  ✓ e2e    69/69 通过
  ✓ 多窗口    32/32 通过
  ✓ 视觉     47/47 通过
  ✓ 交互     14/14 通过
  ✓ UIA      8/8 通过
- ✓ Rust   184 条通过
+ ✓ Rust   186 条通过
 ════════════════════════════════════════
 ```
 
@@ -313,7 +313,7 @@ python uia/run.py             # 原生窗口层（8 条断言：关窗进托盘�
 node .shots/probe-wal.mjs     # WAL 归零专项（5 条），同上
 node .shots/probe-update.mjs  # 更新链路专项（13 条，验到待安装为止），需要旧版本号的构建
 node .shots/e2e.mjs --exe <path>  # 换成任意带调试端口的产物（release 版也行）
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（184 条）
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（186 条）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（6 项）
 ```
@@ -366,9 +366,9 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### 前端测试
 
-786 条（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写；下面各文件的条数会随改动漂移）。
+783 条（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写；下面各文件的条数会随改动漂移）。
 
-2026-12-13 实测：34 个文件、786 条（v0.7.0 减去 95 条随功能一起删掉的测试，另加 1 条空态文案用例）。
+2026-12-14 实测：34 个文件、783 条（在 v0.7.0 的 786 条上，删掉 3 条随死代码一起走的用例，另加 5 条导出与改色、1 条搜索转义 —— 搜索那几条是净增）。
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
@@ -436,7 +436,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 - 剩下那一点是**单元测试做不到**的东西：真实布局（jsdom 里 `getBoundingClientRect` 恒为 0）、
   pointer capture、以及只有在 WebView2 里才会走到的分支。
-- 这些归 e2e（69 条）+ 三层探针（多窗口 32 条、视觉 47 条、交互 14 条）+ UIA 8 条 + Rust 命令层测试保证。
+- 这些归 e2e（78 条）+ 三层探针（多窗口 32 条、视觉 47 条、交互 14 条）+ UIA 8 条 + Rust 命令层测试保证。
 
 所以不要再写「前端覆盖率 100%」—— 那只是十个纯逻辑文件的数字。
 要说「lib 层 100%，全 src 97.0%，端到端另算」。
@@ -462,12 +462,12 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### Rust 测试
 
-184 条，分两层（`cargo test --lib -- --list` 汇总）。
+186 条，分两层（`cargo test --lib -- --list` 汇总）。
 
-> **有两条的「通过」可能是空跑，别被 184 这个数字骗了。**
+> **有两条的「通过」可能是空跑，别被 186 这个数字骗了。**
 > `core/update.rs` 的 `check_live_release` 与 `download_live_installer` 要真连 GitHub，
 > 没设 `NOTESBOOK_NET_TEST=1` 时直接 `eprintln! + return` —— 它们**不会失败，也不会
-> 标 ignored**，所以汇总里永远显示 `184 passed, 0 ignored`。
+> 标 ignored**，所以汇总里永远显示 `186 passed, 0 ignored`。
 > 也就是说默认环境下真正验证过的只有 182 条。
 > 要真验：`NOTESBOOK_NET_TEST=1 cargo test --lib`（网络不可达时会打印「跳过：网络不可用」）。
 
@@ -568,7 +568,7 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 
 | 层面 | 结果 | 是否在 CI |
 |---|---|---|
-| 前端单元测试 | 786 / 786 | ✅ |
+| 前端单元测试 | 783 / 783 | ✅ |
 | lib 层覆盖率 | 语句/行/函数 100%，分支 98.6%（门槛 ≥95%） | ✅ 硬门槛 |
 | 全 src 覆盖率 | 97.27% | ✅ 仅统计 |
 | Rust 测试 | 195 / 195（含 2 条联网空跑） | ✅ |
