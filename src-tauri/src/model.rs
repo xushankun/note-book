@@ -59,13 +59,6 @@ pub struct NoteSummary {
     pub open_todos: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VersionItem {
-    pub content: String,
-    pub created_at: i64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {

@@ -21,13 +21,6 @@ use tauri::{Manager, WindowEvent};
 
 use crate::core::db::Db;
 
-/// 是否以 `--silent` 启动（开机自启）。
-///
-/// 用全局原子而不是塞进 AppState：`frontend_ready` 命令要在窗口第一次
-/// 显示前读它，而那时 AppState 可能还没被 manage —— 一个 bool 不值得
-/// 引入那层耦合。
-pub static SILENT_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// 进程是否正在退出。
 ///
 /// 用来区分「用户主动关掉贴纸窗」与「应用退出时窗口被一起销毁」：
@@ -56,6 +49,14 @@ pub struct AppState {
     /// 一个便笺最多一个贴纸窗，用 note_id 比用 label 少一次解析。
     /// 关窗时会移除对应键，不留垃圾。
     pub sticker_flush: Mutex<std::collections::HashMap<String, i64>>,
+    /// 主窗上次落盘几何的时间戳（毫秒）。
+    ///
+    /// 与贴纸窗同一个理由：拖动/缩放时 `Moved`/`Resized` 是连续事件，
+    /// 一次拖拽几十次回调，每次都 `lock` + UPSERT 是纯浪费。贴纸窗一直
+    /// 有节流，主窗却没有 —— 两条路径本该对称。
+    ///
+    /// 单值而不是 map：主窗只有一个，不需要按键索引。
+    pub main_flush: Mutex<Option<i64>>,
     /// 主窗当前正在看的便笺 id。
     ///
     /// 贴纸窗用它判断自己能不能写：主窗正开着同一条时，贴纸降为只读。
@@ -93,15 +94,12 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
 
-            // 开机自启时带 --silent：登录后只驻留托盘，不弹窗抢焦点。
-            // 用户刚开机，最不需要的就是一个便笺窗口盖在桌面上。
-            // 其余情况（正常双击启动）照旧显示窗口。
-            let silent = std::env::args().any(|a| a == "--silent");
-            if silent {
-                // 前端 frontend_ready 会无条件 show 窗口，这里先记一个标记，
-                // 由 frontend_ready 读它决定要不要显示。
-                SILENT_START.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
+            // 启动后一律显示窗口。
+            //
+            // 这里曾有一条 `--silent` 分支（开机自启时只驻留托盘、不弹窗）。
+            // 自启功能在 v0.4.1 就移除了（见 core::platform::clear_autostart），
+            // 从此没有任何代码会带这个参数 —— 注册表写入路径已经不存在，
+            // 只剩下「读一个永远为假的标记」，属于死链路，v0.7.1 删除。
 
             // 数据库放在 %LOCALAPPDATA%\NotesBook\notes.db
             let db = Db::open_default().map_err(|e| {
@@ -114,6 +112,7 @@ pub fn run() {
                 db: Mutex::new(db),
                 installer_child: Mutex::new(None),
                 sticker_flush: Mutex::new(std::collections::HashMap::new()),
+                main_flush: Mutex::new(None),
                 active_note: Mutex::new(None),
             });
 
@@ -174,10 +173,7 @@ pub fn run() {
             // 兜底：窗口配置为 visible:false，要等前端调 frontend_ready 才显示。
             // 若前端加载失败（资源路径错、JS 报错），窗口会永远不出现，用户只看到一个
             // 后台进程。这里延时强制显示一次，宁可白屏也要让用户看见窗口。
-            //
-            // 开机自启（--silent）时不做这个兜底：那条路径的"窗口不出现"
-            // 是设计行为，不是故障。强行显示会把自启变成开机弹窗。
-            if !silent {
+            {
                 let h = handle.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(2500));
@@ -238,13 +234,14 @@ pub fn run() {
                     let label = window.label();
                     // 只有主窗写 settings['window']。贴纸窗写进去会让
                     // 「拖一下贴纸 → 下次打开主窗变成贴纸大小」。
+                    //
+                    // 两条路径都节流：拖动/缩放是连续事件，一次拖拽几十次回调，
+                    // 每次 take 锁再 UPSERT 是纯浪费。关窗与退出时另有无条件
+                    // 落盘兜底（persist_window_now / persist_sticker_geometry），
+                    // 所以节流不会让最后一次移动丢失。
                     if crate::core::window_policy::should_persist_window_state(label) {
-                        let app = window.app_handle();
-                        if let Some(w) = app.get_webview_window(label) {
-                            tray::persist_window_state(app, &w);
-                        }
+                        crate::tray::persist_window_state_throttled(window.app_handle(), label);
                     } else {
-                        // 贴纸走自己的表，并节流
                         crate::tray::persist_sticker_geometry_throttled(window.app_handle(), label);
                     }
                 }
@@ -264,8 +261,6 @@ pub fn run() {
             commands::toggle_pin,
             commands::reorder_notes,
             commands::drop_empty_drafts,
-            commands::list_versions,
-            commands::restore_version,
             commands::list_trash,
             commands::get_settings,
             commands::update_settings,

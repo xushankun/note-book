@@ -5,7 +5,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::core::db::Db;
 use crate::core::update::{self, DownloadProgress, PendingUpdate, UpdateCheck};
 use crate::model::{
-    AppInfo, BackupResult, Note, NoteSummary, RestoreResult, Settings, VersionItem,
+    AppInfo, BackupResult, Note, NoteSummary, RestoreResult, Settings,
 };
 use crate::AppState;
 
@@ -148,22 +148,6 @@ pub fn reorder_notes(state: State<'_, AppState>, ids: Vec<String>) -> Result<(),
 #[tauri::command]
 pub fn drop_empty_drafts(state: State<'_, AppState>, keep: Option<String>) -> Result<i64, String> {
     with_db(&state, |db| db.drop_empty_drafts(keep.as_deref()))
-}
-
-// ---------- 历史版本 ----------
-
-#[tauri::command]
-pub fn list_versions(state: State<'_, AppState>, id: String) -> Result<Vec<VersionItem>, String> {
-    with_db(&state, |db| db.versions(&id))
-}
-
-#[tauri::command]
-pub fn restore_version(
-    state: State<'_, AppState>,
-    id: String,
-    content: String,
-) -> Result<(), String> {
-    with_db(&state, |db| db.restore_version(&id, &content))
 }
 
 // ---------- 设置 ----------
@@ -490,17 +474,13 @@ pub fn app_info(state: State<'_, AppState>) -> Result<AppInfo, String> {
 
 /// 前端就绪后调用：此时才显示窗口，避免白屏闪烁。
 ///
-/// 开机自启（`--silent`）时**不显示**：登录后直接弹一个窗口盖在桌面上
-/// 是最烦人的自启行为。此时进程留在托盘，用户点图标或按全局快捷键才出现。
-///
-/// 返回 `bool`：本次是否真的把窗口显示出来了。前端可以据此知道
-/// 自己是在"静默驻留"状态，不必额外猜。
+/// 返回 `bool`：本次是否真的把窗口显示出来了。历史上开机自启（`--silent`）
+/// 会走「只驻留托盘、不显示」的分支并返回 false；自启功能在 v0.4.1 移除后
+/// 那个分支已无入口，v0.7.1 删除，现在恒为 true。保留返回值是为了不动
+/// 命令签名与前端封装 —— 前端本来就丢弃它。
 #[tauri::command]
 pub fn frontend_ready(app: AppHandle) -> Result<bool, String> {
     use tauri::Manager;
-    if crate::SILENT_START.load(std::sync::atomic::Ordering::SeqCst) {
-        return Ok(false);
-    }
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.set_focus();

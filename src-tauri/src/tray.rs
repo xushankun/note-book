@@ -330,6 +330,36 @@ pub fn persist_window_now(app: &AppHandle) {
     }
 }
 
+/// 主窗几何的节流落盘。与贴纸窗同一个机制（`should_flush_now`，400ms）。
+///
+/// 为什么需要：`Moved`/`Resized` 是连续事件，用户拖一次窗口能触发几十次回调，
+/// 每次都 `lock` + UPSERT 纯属浪费 —— 而贴纸窗早就有节流，主窗一直没有，
+/// 这两条路径本该对称。
+///
+/// 节流的必然副作用是「最后一次可能落在窗口内被跳过」，所以关窗
+/// （`persist_window_now`）与退出时都要无条件补写一次。
+pub fn persist_window_state_throttled(app: &AppHandle, label: &str) {
+    let Some(w) = app.get_webview_window(label) else { return };
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+
+    let now = now_ms();
+    // 显式 match 绑定而不是 `if let Ok(guard)`：后者的 Result 临时值会活到
+    // 函数末尾，而 `state` 在那之前就 drop，会撞 E0597（贴纸那边踩过）。
+    match state.main_flush.lock() {
+        Ok(mut last) => {
+            if !crate::core::window_policy::should_flush_now(now, *last) {
+                return;
+            }
+            *last = Some(now);
+        }
+        Err(_) => return,
+    }
+
+    persist_window_state(app, &w);
+}
+
 // ---------- 贴纸窗几何 ----------
 
 fn now_ms() -> i64 {
