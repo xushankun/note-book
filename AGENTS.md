@@ -12,24 +12,27 @@ Windows 桌面便笺：Tauri v2 + React 19 + SQLite（rusqlite bundled）。数�
 ```bash
 npm install
 npm run check                  # tsc + vitest + 覆盖率门槛，约 30s
-npm run e2e:dev                # 真实 WebView2，69 条，按需构建
+npm run e2e:dev                # 真实 WebView2，按需构建
 npm run regress                # 七层：单元 / e2e / 多窗口 / 视觉 / 交互 / UIA / Rust
 npm run regress -- --fast      # 只单元，改前端时用
 node .shots/e2e.mjs --exe <exe> # 指定任意带调试端口的产物（release 也行）
 ```
 
+条数不要写死在这里 —— 看 `npm run regress` 的汇总行。源码里 `log(` 的个数和实际
+执行数不同（有些在条件分支里），数源码会得到的多于汇总。
+
 ## 硬约束（破坏这些会出真问题）
+
+只列**看代码看不出来、踩了才发现**的五条。细节与实测过程在 README 对应章节。
 
 - **数据目录**：测试一律走 `NOTESBOOK_DATA_DIR`（指向 `.shots/.tmp/data`）。
   绝不删除或写入 `%LOCALAPPDATA%\NotesBook`，那是用户的真实便笺。
 - **前端资源必须相对路径**：Tauri 用 `tauri://localhost`，写成 `/assets/x.js` 会 404 白屏。
-- **每个贴纸窗是独立 WebView2**：浏览器参数必须继承主窗的 `additionalBrowserArgs`，
-  否则建窗直接失败（`0x8007139F`，报错完全不提参数）。
+- **每个贴纸窗是独立 WebView2**：浏览器参数必须继承主窗的 `additionalBrowserArgs`。
 - **同一条便笺同一时刻只能有一个可写窗口**：主窗开着时贴纸降为只读；
-  隐藏主窗必须走 `hide_main_window` 命令，不能直接 `win.hide()`（贴纸永远等不到解锁）。
+  隐藏主窗必须走 `hide_main_window`，不能直接 `win.hide()`（贴纸永远等不到解锁）。
 - **CSP 是 `script-src 'self'`**：入口页只能引用外部模块，内联脚本会被拦掉（症状是白屏，
   不报错）。首帧主题在 `src/boot-theme.ts`；`devCsp` 单独放行热更新的 ws。
-  护栏测试：`src/lib/csp.test.ts`。
 
 ## 约定
 
@@ -40,6 +43,8 @@ node .shots/e2e.mjs --exe <exe> # 指定任意带调试端口的产物（release
 - 覆盖率口径：`src/lib/` 十个文件必须 100%（分支 95%），其余只统计不设门槛。
   不要写「前端覆盖率 100%」——那只是 lib 层的数字。
 - 注释与文案写「为什么」，不写「做了什么」；用户可见文案用中文。
+- **别信注释里的数字和行号**。这份仓库的注释写得很细，但版本一升，里面的
+  「69 条」「2307 行」「第 N 行」就会过期。要数字就实测（跑命令），要位置就搜符号。
 
 ## 功能预算（v0.6.0 起生效）
 
@@ -65,18 +70,16 @@ node .shots/e2e.mjs --exe <exe> # 指定任意带调试端口的产物（release
 
 ## 别踩
 
-- `regress` 的 Rust 层用独立目录 `src-tauri/target-rust-test`。别让它和 e2e 共用
-  `target`：feature 组合不同会让两套缓存互相失效，表现为 262 个 crate 重编、
-  全程无输出，看起来像卡死。
-- e2e 的调试端口只能通过 `.shots/tauri.e2e.conf.json` 构建出来；
-  设 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 环境变量无效。
-- 应用未签名，首次运行有 SmartScreen、更新时可能被安全软件拦截 —— 已知行为，不是 bug。
-- `--no-sandbox` 是硬依赖（本机 WebView2 沙箱异常，去掉后渲染进程不创建）。
-- **静默安装必须在 Git Bash 里关掉路径转换**：`./便笺_x-setup.exe /S /UPDATE` 会被
-  MSYS 把 `/S` 转成路径，NSIS 收到非法参数就退回 GUI 向导并等人点确认，
-  现象是「安装卡住十几分钟、版本号没变」。正确写法加前缀：
-  `MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*"`。装之前还要自己结束旧进程 ——
-  Tauri 的 `CheckIfAppIsRunning` 在静默模式下**也会弹框**（动手前确认 `notes.db-wal` 是 0 字节）。
-- **`vite emptyDir` 可能被「一次删太多文件」的护栏拦下**（阈值 50），报
-  `SAFE_DELETE_BULK_CONFIRM_REQUIRED`，看起来像构建失败。先把 `dist` 分批清空
-  （每批 <40 个文件）再构建。
+这里只留**会误判成别的问题**的那几条。装包、e2e 端口、target 目录这些的
+完整做法与实测记录在 README「开发」与「测试」两节，不在这里重复。
+
+- **Rust 有两套 target 目录**：`regress` 的 Rust 层走 `src-tauri/target-rust-test`，
+  e2e 走 `target`。别让它们合并 —— feature 组合不同会让缓存互相失效，
+  表现是全量重编、全程无输出，看起来像卡死。
+- **静默安装必须在 Git Bash 里关掉路径转换**：`/S` 会被 MSYS 当成路径转掉，
+  NSIS 收到非法参数就退回 GUI 向导并等人点确认，现象是「安装卡住十几分钟、版本号没变」。
+  前缀加 `MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*"`；装之前还要自己结束旧进程 ——
+  Tauri 的 `CheckIfAppIsRunning` 在静默模式下**也会弹框**。
+- **应用未签名**：首次运行有 SmartScreen、更新时可能被安全软件拦截 —— 已知行为，不是 bug。
+- **`--no-sandbox` 是硬依赖**：本机 WebView2 沙箱异常，去掉后渲染进程不创建。
+  看着像「该删的安全隐患」，实际删了应用就白屏。

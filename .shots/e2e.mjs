@@ -703,40 +703,34 @@ async function main() {
     log(putBack === 0, '量完手动把便笺从回收站还原', `回收站剩 ${putBack} 条`)
   }
 
-  /* ---------- 11.5 历史版本：v0.6.0 移除界面，v0.7.0 起连写入也停了 ----------
+  /* ---------- 11.5 历史版本：v0.6.0 移除界面，v0.7.1 连后端一起删了 ----------
    *
-   * 抽屉早已删掉（理由见 PRD 16.2 与 release notes）。v0.7.0 又把「保存时存旧版」
-   * 一起停了 —— 历史面板不存在之后，那份双写只是每次编辑多写一份没人读的副本。
+   * 抽屉在 v0.6.0 删掉（理由见 PRD 16.2 与 release notes），v0.7.0 又停了
+   * 「保存时存旧版」的写入。v0.7.1 把 `list_versions` / `restore_version`
+   * 两条命令也删了 —— 界面没了、写入停了，命令留着就是一条没人调的公开接口。
    *
-   * 所以这条断言的方向反过来：**保存多少次，版本表都必须一条不增**。
-   * 原来的版本断言是「旧版还在吗」，它守的是"别把数据弄丢"；
-   * 现在守的是"别偷偷写回去"—— 两个方向都得有人看着，否则减法会被慢慢填回来。
-   * 表与存量数据仍然保留（删列要重建 SQLite 表，不值得），
-   * 所以 list_versions 命令照常可用，只是对新建的便笺必然返回空。 */
+   * **这一段原来断言什么**：调 `list_versions` 看返回是不是空数组。命令删掉之后
+   * 那个断言变成了恒真 —— `ipc()` 在命令不存在时返回 `{ok:false}`，于是
+   * `(vers?.v || []).length === 0` 算出来是 `0 === 0`。它看着通过，其实只是在
+   * 验证「一条不存在的命令会报错」。假绿比红更糟。
+   *
+   * **现在断言什么**：命令**真的不存在了**。方向反过来之后它才有意义 ——
+   * 将来谁想"顺手加回来"，这里会红，逼他先过功能预算那道门。
+   * 「保存不写版本」这件事本身由 Rust 侧 `save_writes_no_version` 守着
+   * （造 5 次保存后直接查表断言行数为 0），那一层够得着数据库，比这里扎实。 */
   {
-    const v1 = '历史版本验证 A 版'
-    const v2 = '历史版本验证 B 版（当前）'
-    const seed = await ipc(cdp, 'create_note', { content: v1, color: null, allowEmpty: true })
-    if (seed?.ok) {
-      const id = seed.v.id
-      await ipc(cdp, 'save_note', { id, content: v2 })
-      const vers = await ipc(cdp, 'list_versions', { id })
-      const empty = (vers?.v || []).length === 0
-      log(empty, '保存不再产生历史版本（v0.7.0 起连写入也停了）', empty ? '' : `仍写了 ${(vers?.v || []).length} 条`)
+    const gone = await ipc(cdp, 'list_versions', { id: 'any-id' })
+    log(
+      gone?.ok === false,
+      '历史版本命令已删除（v0.7.1 移除后端，不只是藏界面）',
+      gone?.ok === true ? '命令居然还能调通，说明后端没删干净' : '',
+    )
 
-      // 界面上不该再有入口了 —— 这条防止有人"好心"把它加回来却没过功能预算
-      const noBtn = await cdp.eval(
-        "![...document.querySelectorAll('button')].some(b => b.title === '历史版本')",
-      )
-      log(noBtn, '编辑区已无「历史版本」入口')
-
-      /* 造完就彻底删掉。后面 11.7 断言「便笺总数 = 6 示例 + 1 浮层 + 2 导入」，
-       * 少清这一条会让那条断言凭空多 1 —— 而失败信息只说"实际 10 条"，
-       * 看不出是谁多出来的。测试自己制造的数据必须自己收干净。 */
-      await ipc(cdp, 'purge_note', { id })
-    } else {
-      log(false, '历史版本数据校验：建便笺失败', '跳过')
-    }
+    // 界面上不该再有入口 —— 这条防的是「加回来却没过功能预算」
+    const noBtn = await cdp.eval(
+      "![...document.querySelectorAll('button')].some(b => b.title === '历史版本')",
+    )
+    log(noBtn, '编辑区已无「历史版本」入口')
   }
   /* ---------- 11.6 导出（FR-12）----------
    *
