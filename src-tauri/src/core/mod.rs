@@ -1,8 +1,11 @@
-pub mod autobackup;
+pub mod clipboard;
 pub mod db;
+pub mod github;
 pub mod hotkey;
 pub mod import;
 pub mod platform;
+pub mod secret;
+pub mod sync;
 pub mod text;
 pub mod update;
 pub mod window_policy;

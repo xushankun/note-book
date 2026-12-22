@@ -393,7 +393,7 @@ pub fn verify_signature(file: &Path, sig_b64: &str, pubkey_b64: &str) -> AppResu
 
 /// 极简 base64 解码。只处理标准字母表与 `=` 填充，
 /// 够用来解 `.sig`（tauri 产出的就是标准 base64，无换行以外的东西）。
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     const fn val(c: u8) -> Option<u8> {
         match c {
             b'A'..=b'Z' => Some(c - b'A'),

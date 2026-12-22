@@ -398,54 +398,6 @@ pub fn backup_database(state: State<'_, AppState>, path: String) -> Result<Backu
     with_db(&state, |db| db.backup(std::path::Path::new(&path)))
 }
 
-/// 自动备份的现状：给设置页显示「上次备份是什么时候」。
-///
-/// 为什么要让用户看见：自动备份是**静默**的（不弹窗、不提示），
-/// 而静默的后台机制最容易被误认为"根本没在跑"。把最新一份的时间与大小
-/// 摆出来，用户才有办法自己判断"我的数据有没有被照看"。
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BackupStatus {
-    /// 备份目录（绝对路径），方便用户自己去翻或拷走
-    pub dir: String,
-    /// 目录里的备份份数
-    pub count: usize,
-    pub latest_path: Option<String>,
-    pub latest_name: Option<String>,
-    pub latest_size: Option<u64>,
-    /// 毫秒时间戳（文件修改时间）
-    pub latest_at: Option<i64>,
-}
-
-#[tauri::command]
-pub fn backup_status(state: State<'_, AppState>) -> Result<BackupStatus, String> {
-    let dir = {
-        let guard = state.db.lock().map_err(|e| format!("数据库锁不可用：{e}"))?;
-        crate::core::autobackup::dir_of(guard.data_dir())
-    };
-
-    let count = std::fs::read_dir(&dir)
-        .map(|it| {
-            it.flatten()
-                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("nbbackup"))
-                .count()
-        })
-        .unwrap_or(0);
-
-    let newest = crate::core::autobackup::latest(&dir);
-
-    Ok(BackupStatus {
-        dir: dir.to_string_lossy().to_string(),
-        count,
-        latest_path: newest.as_ref().map(|(p, _, _)| p.to_string_lossy().to_string()),
-        latest_name: newest
-            .as_ref()
-            .and_then(|(p, _, _)| p.file_name().map(|s| s.to_string_lossy().to_string())),
-        latest_size: newest.as_ref().map(|(_, s, _)| *s),
-        latest_at: newest.as_ref().map(|(_, _, t)| *t),
-    })
-}
-
 /// 从 .nbbackup 恢复。恢复前会自动把当前数据备份到同目录，
 /// 返回 autoBackup 路径供前端展示「出事能退回哪里」。
 #[tauri::command]
@@ -965,4 +917,786 @@ pub fn set_color_many(state: State<'_, AppState>, ids: Vec<String>, color: Optio
         return Ok(0);
     }
     with_db(&state, |db| db.set_color_many(&ids, color.as_deref()))
+}
+
+// ---------- GitHub 登录与同步 ----------
+
+/// 自动同步的最小间隔：5 分钟。
+/// 太短会把每次自动保存都变成一次提交，仓库历史很快变成噪音。
+const SYNC_AUTO_INTERVAL_MS: i64 = 5 * 60 * 1000;
+/// 授权成功后默认绑定/新建的私有仓库名。
+const DEFAULT_SYNC_REPO: &str = "notes-book-sync";
+const EVENT_SYNC_DONE: &str = "sync://done";
+/// 同步状态有变化（含失败、绑定仓库）时让设置页刷新一次。
+const EVENT_SYNC_STATUS: &str = "sync://status";
+/// 后台设备流登录的终态事件：authorized / expired / denied / error。
+const EVENT_GITHUB_LOGIN: &str = "github://login";
+
+fn db_lock_err(e: impl std::fmt::Display) -> String {
+    format!("数据库锁不可用：{e}")
+}
+
+fn token_required() -> Result<String, String> {
+    crate::core::secret::load_token()
+        .map_err(|e| e.to_string())?
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| "还没有登录 GitHub".to_string())
+}
+
+/// 当前内存里的 pending 是否还是这一次登录（后台轮询据此判断是否已被取消/替换）。
+fn is_current_pending(app: &AppHandle, device_code: &str) -> bool {
+    let state = app.state::<AppState>();
+    state
+        .pending_auth
+        .lock()
+        .ok()
+        .and_then(|s| s.as_ref().map(|p| p.device_code == device_code))
+        .unwrap_or(false)
+}
+
+fn clear_pending(app: &AppHandle, device_code: &str) -> bool {
+    let state = app.state::<AppState>();
+    let Ok(mut slot) = state.pending_auth.lock() else {
+        return false;
+    };
+    let same = slot
+        .as_ref()
+        .map(|p| p.device_code == device_code)
+        .unwrap_or(false);
+    if same {
+        *slot = None;
+    }
+    same
+}
+
+/// 自动把设备码写进剪贴板并打开浏览器。
+/// GitHub 目前不返回 verification_uri_complete，退而求其次附带 ?user_code= 做尽力预填；
+/// 不支持也只是正常落在设备页，用户 Ctrl+V 即可。
+fn open_login_page(pending: &crate::core::github::PendingAuth) {
+    let url = match &pending.verification_uri_complete {
+        Some(u) if u.starts_with("https://github.com/") => u.clone(),
+        _ if !pending.verification_uri.starts_with("https://github.com/") => return,
+        _ => {
+            let sep = if pending.verification_uri.contains('?') {
+                '&'
+            } else {
+                '?'
+            };
+            format!(
+                "{}{}user_code={}",
+                pending.verification_uri, sep, pending.user_code
+            )
+        }
+    };
+    let _ = open::that(url);
+}
+
+/// 开始设备流登录：申请一次性码 → 自动复制到剪贴板 → 打开浏览器 → 后台线程轮询。
+/// 轮询放在 Rust 侧：即使用户关掉设置页或切走，授权完成后登录也会自动生效。
+#[tauri::command]
+pub async fn github_login_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::model::DeviceLogin, String> {
+    let stored = {
+        let db = state.db.lock().map_err(db_lock_err)?;
+        db.sync_state().client_id
+    };
+    let cid = crate::core::github::client_id(stored.as_deref()).ok_or_else(|| {
+        "还没有配置 GitHub OAuth App 的 client_id。请先注册 OAuth App（勾选 Enable Device Flow）并在上方填入"
+            .to_string()
+    })?;
+    let cid2 = cid.clone();
+    let dc = tauri::async_runtime::spawn_blocking(move || {
+        crate::core::github::Github::new().device_code_start(&cid2)
+    })
+    .await
+    .map_err(|e| format!("登录任务失败：{e}"))?
+    .map_err(|e| e.to_string())?;
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let pending = crate::core::github::PendingAuth {
+        client_id: cid,
+        device_code: dc.device_code.clone(),
+        user_code: dc.user_code.clone(),
+        verification_uri: dc.verification_uri.clone(),
+        verification_uri_complete: dc.verification_uri_complete.clone(),
+        interval: dc.interval.max(5),
+        expires_at: now + dc.expires_in * 1000,
+    };
+    {
+        let mut slot = state
+            .pending_auth
+            .lock()
+            .map_err(|e| format!("登录状态锁不可用：{e}"))?;
+        *slot = Some(pending.clone());
+    }
+    let _ = crate::core::clipboard::set_text(&pending.user_code);
+    open_login_page(&pending);
+
+    let handle = app.clone();
+    let thread_pending = pending.clone();
+    std::thread::spawn(move || poll_login_blocking(handle, thread_pending));
+
+    Ok(crate::model::DeviceLogin {
+        user_code: dc.user_code,
+        verification_uri: dc.verification_uri,
+        expires_in: dc.expires_in,
+        interval: dc.interval.max(5),
+    })
+}
+
+/// 后台轮询设备流，直到授权成功 / 过期 / 拒绝 / 被取消。
+/// 每次 sleep 之后先确认内存里的 pending 还是自己，避免旧线程覆盖新一次登录。
+fn poll_login_blocking(app: AppHandle, pending: crate::core::github::PendingAuth) {
+    use crate::core::github::{Github, TokenPoll};
+    let mut interval = pending.interval.max(5);
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(interval as u64));
+        if !is_current_pending(&app, &pending.device_code) {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        if now > pending.expires_at {
+            if clear_pending(&app, &pending.device_code) {
+                let _ = app.emit(EVENT_GITHUB_LOGIN, serde_json::json!({ "status": "expired" }));
+            }
+            return;
+        }
+        match Github::new().device_token_poll(&pending.client_id, &pending.device_code) {
+            Ok(TokenPoll::Pending) => {}
+            Ok(TokenPoll::SlowDown(next)) => {
+                interval = next.max(5);
+            }
+            Ok(TokenPoll::Expired) => {
+                if clear_pending(&app, &pending.device_code) {
+                    let _ = app.emit(EVENT_GITHUB_LOGIN, serde_json::json!({ "status": "expired" }));
+                }
+                return;
+            }
+            Ok(TokenPoll::Denied) => {
+                if clear_pending(&app, &pending.device_code) {
+                    let _ = app.emit(EVENT_GITHUB_LOGIN, serde_json::json!({ "status": "denied" }));
+                }
+                return;
+            }
+            Ok(TokenPoll::Error(message)) => {
+                if clear_pending(&app, &pending.device_code) {
+                    let _ = app.emit(
+                        EVENT_GITHUB_LOGIN,
+                        serde_json::json!({ "status": "error", "message": message }),
+                    );
+                }
+                return;
+            }
+            Ok(TokenPoll::Authorized(token)) => {
+                // 拿用户信息失败时重试两次（token 已经到手，不能因为一次网络抖动丢掉）
+                let mut user_res = Github::new().get_user(&token);
+                for _ in 0..2 {
+                    if user_res.is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    user_res = Github::new().get_user(&token);
+                }
+                match user_res {
+                    Ok(user) => {
+                        if let Err(e) = crate::core::secret::save_token(&token) {
+                            if clear_pending(&app, &pending.device_code) {
+                                let _ = app.emit(
+                                    EVENT_GITHUB_LOGIN,
+                                    serde_json::json!({ "status": "error", "message": e.to_string() }),
+                                );
+                            }
+                            return;
+                        }
+                        {
+                            let state = app.state::<AppState>();
+                            if let Ok(db) = state.db.lock() {
+                                let mut st = db.sync_state();
+                                st.user = Some(user.clone());
+                                let _ = db.save_sync_state(&st);
+                            };
+                        }
+                        clear_pending(&app, &pending.device_code);
+                        let _ = app.emit(
+                            EVENT_GITHUB_LOGIN,
+                            serde_json::json!({ "status": "authorized", "user": user }),
+                        );
+                        // 授权后自动走完剩下的路：没有仓库就绑定/新建默认私有仓库，再首次同步
+                        bootstrap_after_login(&app, &token, &user.login);
+                    }
+                    Err(e) => {
+                        if clear_pending(&app, &pending.device_code) {
+                            let _ = app.emit(
+                                EVENT_GITHUB_LOGIN,
+                                serde_json::json!({ "status": "error", "message": e.to_string() }),
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+            Err(_network) => {
+                // 网络抖动：继续等下一个周期，直到过期
+            }
+        }
+    }
+}
+
+/// 授权成功后：没有绑定仓库时尝试绑定/新建默认私有仓库，然后立即首次同步。
+/// 任何一步失败都不影响已登录状态，设置页会回到可手动选的界面。
+fn bootstrap_after_login(app: &AppHandle, token: &str, login: &str) {
+    let state = app.state::<AppState>();
+    let need_repo = {
+        let Ok(db) = state.db.lock() else {
+            return;
+        };
+        db.sync_state().repo.is_none()
+    };
+    if need_repo {
+        let client = crate::core::github::Github::new();
+        let repo = match client.get_repo(token, login, DEFAULT_SYNC_REPO) {
+            Ok(r) => Some(r),
+            Err(crate::core::github::GhError::NotFound) => {
+                client.create_private_repo(token, DEFAULT_SYNC_REPO).ok()
+            }
+            Err(_) => None,
+        };
+        if let Some(repo) = repo {
+            if let Ok(db) = state.db.lock() {
+                let mut st = db.sync_state();
+                if st.repo.is_none() {
+                    st.repo = Some(repo);
+                    st.last_commit = None;
+                    st.last_sync_at = None;
+                    st.last_attempt_at = None;
+                    st.last_result = None;
+                    st.last_error = None;
+                    let _ = db.save_sync_state(&st);
+                }
+            }
+        }
+        let _ = app.emit(EVENT_SYNC_STATUS, serde_json::json!({}));
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    match crate::core::sync::run(&state.db, token, now) {
+        Ok(out) => notify_sync_outcome(app, &out),
+        Err(_) => {
+            let _ = app.emit(EVENT_SYNC_STATUS, serde_json::json!({}));
+        }
+    }
+}
+
+/// 用户点「在浏览器中打开 / 复制代码」：重新复制并打开设备页。
+#[tauri::command]
+pub fn github_open_login_page(state: State<'_, AppState>) -> Result<(), String> {
+    let pending = {
+        let slot = state
+            .pending_auth
+            .lock()
+            .map_err(|e| format!("登录状态锁不可用：{e}"))?;
+        slot.clone()
+            .ok_or_else(|| "当前没有等待中的 GitHub 登录".to_string())?
+    };
+    let _ = crate::core::clipboard::set_text(&pending.user_code);
+    open_login_page(&pending);
+    Ok(())
+}
+
+/// 取消进行中的登录（后台轮询线程会在下一次醒来时发现并退出）。
+#[tauri::command]
+pub fn github_login_cancel(state: State<'_, AppState>) -> Result<(), String> {
+    let mut slot = state
+        .pending_auth
+        .lock()
+        .map_err(|e| format!("登录状态锁不可用：{e}"))?;
+    *slot = None;
+    Ok(())
+}
+
+/// 设置页挂载时读一次：登录态、绑定仓库、上次同步结果。
+#[tauri::command]
+pub fn github_status(state: State<'_, AppState>) -> Result<crate::model::SyncStatus, String> {
+    let db = state.db.lock().map_err(db_lock_err)?;
+    let st = db.sync_state();
+    let token = crate::core::secret::load_token().ok().flatten();
+    let logged_in = token.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false)
+        && st.user.is_some();
+    let configured = crate::core::github::client_id(st.client_id.as_deref()).is_some();
+    let note_count = db.app_info().map(|i| i.note_count).unwrap_or(0);
+    let pending = state.pending_auth.lock().ok().and_then(|slot| {
+        slot.as_ref().map(|p| crate::model::PendingLogin {
+            user_code: p.user_code.clone(),
+            verification_uri: p.verification_uri.clone(),
+            expires_at: p.expires_at,
+        })
+    });
+    Ok(crate::model::SyncStatus {
+        configured,
+        client_id_from_config: crate::core::github::has_config_client_id(),
+        logged_in,
+        user: if logged_in { st.user.clone() } else { None },
+        repo: if logged_in { st.repo.clone() } else { None },
+        auto: st.auto,
+        syncing: state
+            .sync_running
+            .load(std::sync::atomic::Ordering::SeqCst),
+        last_sync_at: st.last_sync_at,
+        last_result: st.last_result.clone(),
+        last_error: st.last_error.clone(),
+        last_message: st.last_message.clone(),
+        pending: if logged_in { None } else { pending },
+        note_count,
+    })
+}
+
+/// 退出登录：只删本地凭据与绑定，本地便笺一条不动。
+#[tauri::command]
+pub fn github_logout(state: State<'_, AppState>) -> Result<(), String> {
+    crate::core::secret::delete_token().map_err(|e| e.to_string())?;
+    if let Ok(mut slot) = state.pending_auth.lock() {
+        *slot = None;
+    }
+    let db = state.db.lock().map_err(db_lock_err)?;
+    let mut st = db.sync_state();
+    st.user = None;
+    st.repo = None;
+    st.last_commit = None;
+    st.last_sync_at = None;
+    st.last_attempt_at = None;
+    st.last_result = None;
+    st.last_error = None;
+    st.last_message = None;
+    db.save_sync_state(&st).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 保存用户填写的 OAuth App client_id（client_id 不是密钥，存本地设置）。
+#[tauri::command]
+pub fn sync_set_client_id(
+    state: State<'_, AppState>,
+    client_id: Option<String>,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(db_lock_err)?;
+    let mut st = db.sync_state();
+    st.client_id = client_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    db.save_sync_state(&st).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_list_repos() -> Result<Vec<crate::model::RepoRef>, String> {
+    let token = token_required()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::core::github::Github::new().list_private_repos(&token)
+    })
+    .await
+    .map_err(|e| format!("仓库列表任务失败：{e}"))?
+    .map_err(|e| e.to_string())
+}
+
+/// 新建私有仓库并直接绑定。默认名 notes-book-sync。
+#[tauri::command]
+pub async fn sync_create_repo(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<crate::model::RepoRef, String> {
+    let token = token_required()?;
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("仓库名不能为空".into());
+    }
+    let repo = tauri::async_runtime::spawn_blocking(move || {
+        crate::core::github::Github::new().create_private_repo(&token, &name)
+    })
+    .await
+    .map_err(|e| format!("新建仓库任务失败：{e}"))?
+    .map_err(|e| e.to_string())?;
+    {
+        let db = state.db.lock().map_err(db_lock_err)?;
+        let mut st = db.sync_state();
+        st.repo = Some(repo.clone());
+        st.last_commit = None;
+        st.last_sync_at = None;
+        st.last_attempt_at = None;
+        st.last_result = None;
+        st.last_error = None;
+        db.save_sync_state(&st).map_err(|e| e.to_string())?;
+    }
+    Ok(repo)
+}
+
+/// 绑定已有仓库：先向 GitHub 核对它确实是私有的。
+#[tauri::command]
+pub async fn sync_bind_repo(
+    state: State<'_, AppState>,
+    owner: String,
+    name: String,
+) -> Result<crate::model::RepoRef, String> {
+    let token = token_required()?;
+    let owner2 = owner.clone();
+    let name2 = name.clone();
+    let repo = tauri::async_runtime::spawn_blocking(move || {
+        crate::core::github::Github::new().get_repo(&token, &owner2, &name2)
+    })
+    .await
+    .map_err(|e| format!("仓库校验任务失败：{e}"))?
+    .map_err(|e| e.to_string())?;
+    {
+        let db = state.db.lock().map_err(db_lock_err)?;
+        let mut st = db.sync_state();
+        st.repo = Some(repo.clone());
+        st.last_commit = None;
+        st.last_sync_at = None;
+        st.last_attempt_at = None;
+        st.last_result = None;
+        st.last_error = None;
+        db.save_sync_state(&st).map_err(|e| e.to_string())?;
+    }
+    Ok(repo)
+}
+
+#[tauri::command]
+pub fn sync_set_auto(state: State<'_, AppState>, on: bool) -> Result<(), String> {
+    let db = state.db.lock().map_err(db_lock_err)?;
+    let mut st = db.sync_state();
+    st.auto = on;
+    db.save_sync_state(&st).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 列出涉及 notes-book/notes.json 的最近提交（「从云端恢复」按历史版本选）。
+#[tauri::command]
+pub async fn sync_list_snapshots(
+    app: AppHandle,
+) -> Result<Vec<crate::core::github::GhCommit>, String> {
+    let token = token_required()?;
+    let repo = {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(db_lock_err)?;
+        db.sync_state()
+            .repo
+            .ok_or_else(|| "还没有绑定同步仓库".to_string())?
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::core::github::Github::new().list_commits(
+            &token,
+            &repo.owner,
+            &repo.name,
+            crate::core::sync::NOTES_PATH,
+            20,
+        )
+    })
+    .await
+    .map_err(|e| format!("历史版本任务失败：{e}"))?
+    .map_err(|e| e.to_string())
+}
+
+/// 从云端某个历史版本恢复：先备份当前本地库，再用该快照覆盖本地，
+/// 最后把恢复结果作为一个新提交推回云端（否则下一次自动同步会把恢复结果改回去）。
+#[tauri::command]
+pub async fn sync_restore_snapshot(
+    app: AppHandle,
+    sha: String,
+) -> Result<crate::model::RestoreSnapshotResult, String> {
+    let token = token_required()?;
+    let handle = app.clone();
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        restore_snapshot_blocking(&handle, &token, &sha)
+    })
+    .await;
+    match joined {
+        Ok(Ok((result, out))) => {
+            notify_sync_outcome(&app, &out);
+            Ok(result)
+        }
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(format!("恢复任务失败：{e}")),
+    }
+}
+
+fn restore_snapshot_blocking(
+    app: &AppHandle,
+    token: &str,
+    sha: &str,
+) -> Result<(crate::model::RestoreSnapshotResult, crate::core::sync::RunOutcome), String> {
+    use crate::core::github::{GhError, Github};
+    use crate::core::sync;
+
+    let state = app.state::<AppState>();
+    let repo = {
+        let db = state.db.lock().map_err(db_lock_err)?;
+        db.sync_state()
+            .repo
+            .ok_or_else(|| "还没有绑定同步仓库".to_string())?
+    };
+    let client = Github::new();
+    let snapshot = sync::fetch_at(&client, token, &repo, sha).map_err(|e| e.to_string())?;
+    if snapshot.notes_text.is_none() {
+        return Err("这个历史版本里没有 notes-book/notes.json".into());
+    }
+    let notes_file = snapshot.notes_file.clone();
+    let settings_file = snapshot.settings_file.clone();
+    let notes_text = sync::pretty(&notes_file).map_err(|e| e.to_string())?;
+    let settings_text = sync::pretty(&settings_file).map_err(|e| e.to_string())?;
+
+    // 1) 覆盖前先给当前本地库留一份 .nbbackup（出问题能退回去）
+    let (before_ids, backup_path) = {
+        let db = state.db.lock().map_err(db_lock_err)?;
+        let before: Vec<String> = db
+            .sync_notes()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let path = db
+            .data_dir()
+            .join(format!("notes-before-restore-{stamp}.nbbackup"));
+        db.backup(&path).map_err(|e| e.to_string())?;
+        (before, path)
+    };
+
+    // 2) 用快照覆盖本地便笺 / 墓碑 / 可同步配置（本地专属字段不动）
+    {
+        let mut db = state.db.lock().map_err(db_lock_err)?;
+        let cur = db.settings();
+        let m = &settings_file.settings;
+        let next_settings = crate::model::Settings {
+            theme: m
+                .theme
+                .as_ref()
+                .map(|x| x.value.clone())
+                .unwrap_or_else(|| cur.theme.clone()),
+            font_size: m
+                .font_size
+                .as_ref()
+                .map(|x| x.value.clone())
+                .unwrap_or_else(|| cur.font_size.clone()),
+            font_family: m
+                .font_family
+                .as_ref()
+                .map(|x| x.value.clone())
+                .unwrap_or_else(|| cur.font_family.clone()),
+            sidebar_width: m
+                .sidebar_width
+                .as_ref()
+                .map(|x| x.value)
+                .unwrap_or(cur.sidebar_width),
+            close_to_tray_hint_shown: cur.close_to_tray_hint_shown,
+            global_shortcut: cur.global_shortcut.clone(),
+        };
+        let meta = sync::settings_meta_of(&settings_file);
+        db.replace_with_snapshot(
+            &notes_file.notes,
+            &notes_file.tombstones,
+            &next_settings,
+            &meta,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    // 3) 把恢复结果推回云端：新提交覆盖当前最新状态；冲突时重拉当前 head 再试
+    let short: String = sha.chars().take(7).collect();
+    let active = notes_file
+        .notes
+        .iter()
+        .filter(|n| n.deleted_at.is_none())
+        .count();
+    let mut commit: Option<String> = None;
+    let mut last_err: Option<String> = None;
+    for attempt in 0..3 {
+        let remote = sync::fetch_remote(&client, token, &repo).map_err(|e| e.to_string())?;
+        let message = format!("从历史版本恢复：{short}（{active} 条）");
+        match sync::push_remote(&client, token, &repo, &remote, &notes_text, &settings_text, &message)
+        {
+            Ok(sha) => {
+                commit = Some(sha);
+                break;
+            }
+            Err(GhError::Conflict) if attempt < 2 => {
+                last_err = Some("远端在恢复期间发生变化，正在重试".into());
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let Some(commit) = commit else {
+        return Err(last_err.unwrap_or_else(|| "恢复推送冲突，请稍后再试".into()));
+    };
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let message = format!("已从历史版本恢复：{active} 条便笺（{short}）");
+    {
+        let db = state.db.lock().map_err(db_lock_err)?;
+        let mut st = db.sync_state();
+        st.last_sync_at = Some(now);
+        st.last_attempt_at = Some(now);
+        st.last_commit = Some(commit.clone());
+        st.last_result = Some("ok".into());
+        st.last_error = None;
+        st.last_message = Some(message.clone());
+        db.save_sync_state(&st).map_err(|e| e.to_string())?;
+    }
+
+    let restored_ids: Vec<String> = notes_file.notes.iter().map(|n| n.id.clone()).collect();
+    let removed: Vec<String> = before_ids
+        .into_iter()
+        .filter(|id| !restored_ids.contains(id))
+        .collect();
+    let result = crate::model::SyncResult {
+        pulled: restored_ids.len(),
+        pushed: true,
+        total_notes: active,
+        commit: Some(commit.clone()),
+        message: message.clone(),
+    };
+    let out = crate::core::sync::RunOutcome {
+        result,
+        changed_note_ids: restored_ids,
+        removed_note_ids: removed,
+        settings_changed: true,
+    };
+    let restore = crate::model::RestoreSnapshotResult {
+        backup_path: backup_path.display().to_string(),
+        note_count: active,
+        commit: Some(commit),
+        message,
+    };
+    Ok((restore, out))
+}
+
+/// 同步完成后通知各窗口：主窗重拉列表/设置/当前便笺，贴纸窗按单条事件刷新。
+async fn run_sync(
+    app: AppHandle,
+    token: String,
+    now: i64,
+) -> Result<crate::model::SyncResult, String> {
+    let state = app.state::<AppState>();
+    if state
+        .sync_running
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err("正在同步，请稍候".into());
+    }
+    let handle = app.clone();
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        let st = handle.state::<AppState>();
+        crate::core::sync::run(&st.db, &token, now)
+    })
+    .await;
+    app.state::<AppState>()
+        .sync_running
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let out = match joined {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            let _ = app.emit(EVENT_SYNC_STATUS, serde_json::json!({}));
+            return Err(e.to_string());
+        }
+        Err(e) => {
+            let _ = app.emit(EVENT_SYNC_STATUS, serde_json::json!({}));
+            return Err(format!("同步任务失败：{e}"));
+        }
+    };
+    notify_sync_outcome(&app, &out);
+    Ok(out.result)
+}
+
+/// 把一次同步的结果广播给各窗口：主窗重拉列表/设置/当前便笺，贴纸窗按单条事件刷新。
+fn notify_sync_outcome(app: &AppHandle, out: &crate::core::sync::RunOutcome) {
+    let st = app.state::<AppState>();
+    for id in &out.changed_note_ids {
+        let note = {
+            st.db
+                .lock()
+                .ok()
+                .and_then(|db| db.get(id).ok().flatten())
+        };
+        match &note {
+            Some(n) if n.deleted_at.is_some() => crate::sticker_window::hide_for_trashed_note(app, id),
+            Some(_) => crate::sticker_window::reopen_after_restore(app, id),
+            None => {}
+        }
+        let _ = app.emit(
+            "note://changed",
+            serde_json::json!({ "noteId": id, "source": "sync" }),
+        );
+    }
+    for id in &out.removed_note_ids {
+        crate::sticker_window::destroy(app, id);
+        let _ = app.emit(
+            "note://changed",
+            serde_json::json!({ "noteId": id, "source": "sync" }),
+        );
+    }
+    let _ = app.emit(
+        EVENT_SYNC_DONE,
+        serde_json::json!({
+            "pulled": out.result.pulled,
+            "pushed": out.result.pushed,
+            "settingsChanged": out.settings_changed,
+            "message": out.result.message,
+        }),
+    );
+    // 贴纸窗只监听 app://appearance；同步改了外观也要通知它们，
+    // 否则主窗换了主题、桌面贴纸还停在旧配色。
+    if out.settings_changed {
+        let s = st.db.lock().ok().map(|db| db.settings());
+        if let Some(s) = s {
+            let _ = app.emit(
+                "app://appearance",
+                serde_json::json!({
+                    "theme": s.theme,
+                    "fontSize": s.font_size,
+                    "fontFamily": s.font_family,
+                }),
+            );
+        }
+    }
+    // 设置页的「上次同步 / 上次结果」也刷新一次（同步失败时没有 sync://done 载荷）
+    let _ = app.emit(EVENT_SYNC_STATUS, serde_json::json!({}));
+}
+
+/// 手动「立即同步」。调用前前端已 flushPending()。
+#[tauri::command]
+pub async fn sync_now(app: AppHandle) -> Result<crate::model::SyncResult, String> {
+    let token = token_required()?;
+    let now = chrono::Utc::now().timestamp_millis();
+    run_sync(app, token, now).await
+}
+
+/// 自动同步入口：未开启 / 未绑定 / 未登录 / 未到间隔都直接返回 None。
+/// 前端定时调用它，节流在 Rust 侧做（时间戳存在同步状态里，重启也有效）。
+#[tauri::command]
+pub async fn sync_maybe(app: AppHandle) -> Result<Option<crate::model::SyncResult>, String> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let token = {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(db_lock_err)?;
+        let st = db.sync_state();
+        if !st.auto || st.repo.is_none() {
+            return Ok(None);
+        }
+        if let Some(last) = st.last_attempt_at {
+            if now - last < SYNC_AUTO_INTERVAL_MS {
+                return Ok(None);
+            }
+        }
+        drop(db);
+        if state
+            .sync_running
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(None);
+        }
+        match crate::core::secret::load_token().ok().flatten() {
+            Some(t) if !t.trim().is_empty() => t,
+            _ => return Ok(None),
+        }
+    };
+    run_sync(app, token, now).await.map(Some)
 }

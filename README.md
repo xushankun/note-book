@@ -2,7 +2,7 @@
 
 Windows 桌面便笺。打开就能写，关掉不会丢。
 
-Tauri v2 + React 19 + SQLite，全部数据留在本机 —— 不联网、不登录、不上传。
+Tauri v2 + React 19 + SQLite，数据默认全留在本机 —— 不登录、不上传；只有你主动点「检查更新」或登录并开启 GitHub 同步时才会联网。
 安装包 2 MB 级，主程序 5 MB 级。
 
 ---
@@ -47,7 +47,7 @@ Tauri v2 + React 19 + SQLite，全部数据留在本机 —— 不联网、不�
 | **全局快捷键** | 默认 `Ctrl+Alt+N`，窗口在后台/托盘也能唤出到前台，设置里可改 |
 | **深浅主题** | 跟随系统或手动切换，字号三档，字体 5 种内置预设（界面与正文共用，中文界面跟着变） |
 | **整库备份** | 一键 `VACUUM INTO` 快照（`.nbbackup`），或导出全部为 Markdown 文件夹 |
-| **自动备份** | 启动后若距上次超过 24 小时，自动备份一份，保留最近 7 份；设置页显示最近一份的时间与大小，可一键恢复 |
+| **GitHub 同步** | 可选：点「登录 GitHub」自动复制设备码并打开默认浏览器，后台轮询完成授权；随后自动创建/绑定私有仓库并首次同步。便笺与外观配置写入仓库 `notes-book/` 目录，双向合并（按修改时间 LWW + 墓碑），默认每 5 分钟最多自动同步一次；**支持从云端历史版本恢复**（恢复前自动备份本地）；示例便笺不参与同步；支持 Windows 系统代理；token 存 Windows 凭据管理器 |
 | **导出单条** | 右键「另存为 TXT」，UTF-8 with BOM + CRLF，记事本直接打开不乱码 |
 | **检查更新** | 应用内检查 GitHub Release，带签名校验 |
 
@@ -176,10 +176,10 @@ strings node_modules/@tauri-apps/cli-win32-x64-msvc/cli.win32-x64-msvc.node \
 
 ```
 src/                      前端
-  components/             TitleBar / Sidebar / Editor / 浮层 / 抽屉 / StickerBody
+  components/             TitleBar / Sidebar / Editor / 浮层 / 抽屉 / StickerBody / SyncSection
   hooks/                  useStore（全局状态）、useAutosave、useActiveNoteSync、
                           useStickerWindow、useStickerAppearance、useImportDrop、useTrayEvents、useNoteDeletion、useNoteColor
-  lib/api.ts              所有 invoke 调用集中处（47 个封装）
+  lib/api.ts              所有 invoke 调用集中处（60 个封装）
   lib/text.ts             纯函数（标题提取、待办解析与编辑、时间格式、高亮切分）
   lib/autosave.ts         自动保存队列与重试退避
   lib/sublabel.ts         列表副行文案（更新时间 + 待办数）
@@ -201,7 +201,10 @@ src-tauri/                Rust 后端
   src/core/import.rs      txt / md 导入：编码嗅探（BOM / UTF-8 / GB18030）、清洗、校验
   src/core/hotkey.rs      全局快捷键：组合键归一、注册/热更新、失败回传
   src/core/update.rs      检查 GitHub Release、下载校验、调用安装器
-  src/core/autobackup.rs  24 小时自动备份与保留最近 7 份
+  src/core/github.rs      GitHub OAuth Device Flow + REST 客户端（用户 / 仓库 / Git Data API）
+  src/core/sync.rs        同步快照格式、LWW 合并、拉取与原子提交编排
+  src/core/secret.rs      GitHub token 存 Windows 凭据管理器（不落库）
+  src/core/clipboard.rs   设备码自动写入 Windows 剪贴板
   src/core/window_policy.rs 窗口策略纯函数（关窗该隐藏还是销毁、label 编解码）
   windows/hooks.nsh       NSIS 钩子：装完自己把应用拉起来（见 PRD 16.3.5）
   src/commands.rs         命令层（薄，只做参数转换与加锁），48 个命令
@@ -232,6 +235,19 @@ WAL 模式。**v0.6.1 起 `notes.db-wal` 会在「关窗到托盘」和「退出
 
 任何时候都正确的做法：用设置页的「整库备份」（`VACUUM INTO` 一致快照，不依赖 WAL 是否已合并）。
 
+### GitHub 同步的数据在哪
+
+- 仓库里的 `notes-book/notes.json`（便笺 + 墓碑）与 `notes-book/settings.json`（主题/字号/字体/侧栏宽），
+  每次同步一次原子提交，只写这两个文件，不碰仓库其它内容。
+- 本机 `settings` 表里多两行：`device_id`（本机设备 id）与 `sync`（绑定仓库、上次同步结果、配置字段修改戳）。
+- 示例便笺在 `notes` 表里标 `sync_exclude=1`，不进入同步快照、删除时不写墓碑；用户编辑/改色/置顶后标记清 0，从此正常同步。
+- 「从云端恢复」列出 `notes-book/notes.json` 的最近提交；选中后用该快照覆盖本地（覆盖前先 `VACUUM INTO` 备份到 `notes-before-restore-*.nbbackup`），并把恢复结果作为新提交推回云端。
+- **token 不在数据库里**：只存 Windows 凭据管理器（target `notes-book:github-token`），不参与备份、导出与同步。
+- OAuth App 的 client_id 不是密钥：仓库已内置便笺自己的 OAuth App（`src-tauri/src/core/github.rs` 的
+  `BUILTIN_CLIENT_ID`，已勾选 Enable Device Flow），普通用户点「登录 GitHub」即可，无需配置；
+  自建 OAuth App 或调试时可在设置页填写，或用环境变量 `NOTES_BOOK_GITHUB_CLIENT_ID` 覆盖。
+  `repo` 权限范围较宽，应用只访问你绑定的那一个私有仓库。
+
 ## 关键设计决定
 
 | 决定 | 理由 |
@@ -246,6 +262,9 @@ WAL 模式。**v0.6.1 起 `notes.db-wal` 会在「关窗到托盘」和「退出
 | 备份失败不阻塞设置保存 | 备份出问题不该连累主题字号这类无关设置 |
 | 前端资源走相对路径 | Tauri 用 `tauri://localhost`，绝对路径 `/assets/x.js` 会 404 白屏 |
 | CSP 收到 `script-src 'self'` | 前提是入口页不再有内联脚本：首帧主题搬进 `src/boot-theme.ts`。`devCsp` 单独放行 HMR 的 ws，正式策略里没有 ws |
+| 同步走 JSON 快照而非 notes.db | 二进制不能合并、WAL 下直接拷不安全、仓库里也不可读 |
+| 便笺 / 配置 LWW + 墓碑 | 每条按 `(modifiedAt, deviceId, 内容)` 取最大，合并幂等可交换；彻底删除留 180 天墓碑防复活 |
+| token 只存凭据管理器 | 设置、备份、导出、同步仓库都可能被看到；token 不进其中任何一处 |
 
 ## 测试
 
@@ -378,15 +397,16 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 783 条（数字由 `npx vitest run --reporter=json` 汇总得出，不是手写；下面各文件的条数会随改动漂移）。
 
-2026-12-14 实测：34 个文件、783 条（在 v0.7.0 的 786 条上，删掉 3 条随死代码一起走的用例，另加 5 条导出与改色、1 条搜索转义 —— 搜索那几条是净增）。
+2026-12-15 实测：35 个文件、816 条（在 v0.7.3 的 783 条上，删掉 2 条随自动备份界面一起走的用例，另加 20 条 SyncSection、15 条 api 契约）。
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
 | `src/lib/csp.test.ts` | 3 | 入口页不许有内联脚本、首帧主题必须走外部模块、`csp` 不能为空且不许放行 `unsafe-inline` |
 | `src/lib/text.test.ts` | 94 | 标题提取、待办解析与时间格式化、搜索高亮、导出文件名、**待办增删改（Ctrl+Enter 插入 / 行尾续写 / 空待办删除 / 行首自动补全）的四类边界** |
 | `src/App.test.tsx` | 79 | 快捷键分发、**Ctrl+Z 在正文框里不抢编辑器撤销**、**Ctrl+N 传 allowEmpty=true**、删除→撤销、搜索后编辑区跟随、托盘事件、关窗前落盘、右键改色、抽屉回滚后刷新、**切走时丢弃空白草稿（恒定行为，无开关）** |
-| `src/components/SettingsDrawer.test.tsx` | 39 | 恢复必二次确认且提示自动备份、快捷键保存失败回填、备份校验失败额外警告、**「关于与更新」只有一个标题且版本号不重复**、字体导入与删除、下拉分组 |
-| `src/lib/api.test.ts` | 53 | 47 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
+| `src/components/SettingsDrawer.test.tsx` | 37 | 恢复必二次确认且提示恢复前自动备份、快捷键保存失败回填、备份校验失败额外警告、**「关于与更新」只有一个标题且版本号不重复**、下拉分组 |
+| `src/components/SyncSection.test.tsx` | 20 | 未配置 client_id 的输入框、等待态由 `status.pending` 驱动（重开设置页可恢复）、后台授权/拒绝/过期/错误事件、选/建私有仓库、立即同步先 flushPending、从云端恢复（列历史版本、确认、先 flushPending、提示备份）、自动同步 switch、错误只显示一处、退出登录 |
+| `src/lib/api.test.ts` | 68 | 60 个命令封装的**跨语言契约**：命令名与参数键必须精确对上后端；`createNote` 的 `allowEmpty` 默认必须是 false、`downloadUpdate` 必须展开成参数而非包一层；新增方法忘了补断言会直接红 |
 | `src/lib/hotkeys.test.ts` | 42 | 快捷键决策的穷举：**批量整理优先于 Del**（整理时按 Del 是删勾选的、不是删当前条）、正文/搜索框里按 Del 绝不删整条、待办抽屉开时 Del 挡住但方向键放行、导航以**焦点行**为基准（搜索框里 ↓ 从第一条开始）、窗口化下不按 DOM 停在边界、contenteditable 里一律不接管 |
 | `src/hooks/useSelection.test.ts` | 14 | 批量整理状态机：进入可带初始选中、范围选择（正反向、锚点失效退化）、全选、**prune 剔除失效 id 且无变化时返回同一引用** |
 | `src/hooks/useCtxMenu.test.ts` | 19 | 右键菜单六个动作**第一次可以单独断言**：置顶后当前便笺要重拉、复制/另存/贴纸的失败原因不许吞成「操作失败」、标题里非法字符替换、空标题给「未命名」、取消对话框不导出 |
@@ -456,7 +476,7 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 > **口径这件事踩过六次**：第一次只统计 5 个文件就报「100%」；第二次把组件加进来报 51.5%；
 > 第三次报 84.5% 但 `include` 里漏了 `App.tsx`；第四次是发布说明把测试条数写错；
-> 第五次是 `version.ts` 只测不统计；第六次是 `api.ts`（47 个命令封装）不在分母里，
+ > 第五次是 `version.ts` 只测不统计；第六次是 `api.ts`（60 个命令封装）不在分母里，
 > 导致「lib 层 100%」从来没有把它算进去过。
 > 每次都是同一个毛病：**只挑好算的报，或者改了代码没回头同步数字**。
 > 现在的核对办法：用 `Get-ChildItem src -Recurse -File` 取出运行时文件（排除 `*.test.*`、
@@ -472,24 +492,27 @@ npm run verify:bundle        # 打包产物校验（6 项）
 
 ### Rust 测试
 
-186 条，分两层（`cargo test --lib -- --list` 汇总）。
+202 条，分两层（`cargo test --lib -- --list` 汇总）。
 
-> **有两条的「通过」可能是空跑，别被 186 这个数字骗了。**
+> **有两条的「通过」可能是空跑，别被 202 这个数字骗了。**
 > `core/update.rs` 的 `check_live_release` 与 `download_live_installer` 要真连 GitHub，
 > 没设 `NOTESBOOK_NET_TEST=1` 时直接 `eprintln! + return` —— 它们**不会失败，也不会
-> 标 ignored**，所以汇总里永远显示 `186 passed, 0 ignored`。
-> 也就是说默认环境下真正验证过的只有 182 条。
+> 标 ignored**，所以汇总里永远显示 `202 passed, 0 ignored`。
+> 也就是说默认环境下真正验证过的只有 200 条。
 > 要真验：`NOTESBOOK_NET_TEST=1 cargo test --lib`（网络不可达时会打印「跳过：网络不可用」）。
 
 | 位置 | 条数 | 覆盖什么 |
 |---|---|---|
 | `core/update.rs` | 54 | 版本比较（多位数字、v 前缀、预发布后缀）、资产挑选不误匹配相邻版本、SHA256 已知向量、**真实 tauri 签名的通过与被篡改拒绝**、pending 缓存的往返/失效/清理、**NSIS 钩子与 `installerHooks` 配置的静态断言（重启逻辑在 .nsh 里，只能靠它守住）**、真实网络检查更新 |
-| `core/db.rs` | 50 | 建库、软删恢复、彻底删除、置顶排序、搜索、版本保留上限、**WAL 未合并时备份仍完整**、设置 JSON 损坏兜底、**空内容按 `allow_empty` 分别处理**、**回收站 30 天清理（含自动执行、失败不挡启动）**、**恢复历史版本后版本表仍守住 5 版上限**、**手动排序（落库、跨筛选缝合、不破坏置顶组、新建插队、老库迁移）**、**空白草稿清理（豁免当前条、不进回收站）**、**贴纸表与配额（回收站里的不占配额）** |
+| `core/db.rs` | 55 | 建库、软删恢复、彻底删除、置顶排序、搜索、**WAL 未合并时备份仍完整**、设置 JSON 损坏兜底、**空内容按 `allow_empty` 分别处理**、**回收站 30 天清理（含自动执行、失败不挡启动）**、**手动排序（落库、跨筛选缝合、不破坏置顶组、新建插队、老库迁移）**、**空白草稿清理（豁免当前条、不进回收站）**、**贴纸表与配额（回收站里的不占配额）**、**v4 迁移保留数据、同步戳与墓碑**、**示例便笺不参与同步（编辑后解除）、恢复快照覆盖、v5 迁移** |
 | `core/text.rs` | 19 | 标题提取（去 Markdown 前缀、跳过空行、截断）、待办计数、摘要多字节处理 |
 | `core/import.rs` | 17 | **编码嗅探三段式（BOM → 严格 UTF-8 → GB18030）**、真实 GBK / UTF-16 文件往返、CRLF 归一、**行首缩进必须保留（缩进是嵌套待办的语义）**、扩展名与大小上限、**批量导入中坏文件不拖累好文件** |
 | `commands_test.rs` | 13 | 命令层的**参数默认值语义**、**`allow_empty` 漏传时维持严格校验**、`list` 空串/纯空格等价于不筛选、错误文案可读性、整库导出的文件名清洗、备份恢复异常路径 |
 | `core/window_policy.rs` | 10 | 关窗分流（主窗隐藏 / 贴纸销毁）、label 编解码往返、只有主窗写窗口状态 |
-| `core/autobackup.rs` | 7 | 到期判定（无备份必须备份、24 小时内不重复）、**按文件名保留最近 7 份**、`latest()` 取 mtime 最新、目录缺失不报错、文件名定长可排序 |
+| `core/github.rs` | 8 | client_id 优先级、设备流开始与轮询各状态、用户与私有仓库解析、空仓库 head=None、401/403 分类、Git Data 提交序列与 `force:false`、blob base64 解码、历史提交列表解析 |
+| `core/sync.rs` | 9 | **合并可交换且幂等**、同时间按设备/正文决胜、**墓碑先胜出后过期**、配置按字段 LWW 与非法值清洗、快照戳/墓碑/设置戳只 bump 变化字段、假 transport 的推送/拉取/401 清登录态 |
+| `core/secret.rs` | 2 | Windows 凭据管理器往返、覆盖、删除、空串与 Unicode（测试用独立 target，不碰真实 token） |
+| `core/clipboard.rs` | 1 | 设备码写入 Windows 剪贴板后能原样读回 |
 | `commands.rs` 内联 `txt_tests` | 6 | `render_txt` 的三个易错判断：**标题是否重复**、**换行归一（CRLF 输入不能变成 `\r\r\n`）**、**BOM 必带**；外加空标题、尾随空白折叠、中文 + emoji 往返 |
 | `core/hotkey.rs` | 4 | 快捷键别名归一（control/option/win）、空串=关闭、拒绝纯修饰键、只认按下不认松开 |
 | `sticker_window.rs` | 4 | 贴纸默认落点：跟随主窗所在显示器（含副屏原点偏移）、错开堆叠不越界、屏幕比贴纸还窄时不产生负偏移 |

@@ -987,14 +987,13 @@ async function main() {
   })()`)
   await new Promise((r) => setTimeout(r, 400))
 
-  // 自动备份：启动后延迟 8 秒才做，而跑完前面这些用例早就超过 8 秒了，
-  // 所以这里不需要额外等待。这条要防的是「函数写好了但没接进启动流程」——
-  // 那一类 bug 单测永远发现不了（cleanup_trash 就是这么烂了一个月的）。
-  const bk = await ipc(cdp, 'backup_status')
+  // GitHub 同步：默认未登录、未绑定仓库。这里只读本地状态，不联网；
+  // 命令没注册或状态结构变了会在这里红。
+  const gs = await ipc(cdp, 'github_status')
   log(
-    bk?.ok && bk.v?.count >= 1,
-    '启动后自动备份了一份',
-    bk?.ok ? `${bk.v.count} 份，最近 ${bk.v.latestName ?? '—'}` : bk?.e,
+    gs?.ok && gs.v?.loggedIn === false && gs.v?.repo === null,
+    'GitHub 同步默认未登录且未绑定仓库',
+    gs?.ok ? `configured=${gs.v.configured} noteCount=${gs.v.noteCount}` : gs?.e,
   )
 
   // ---------- 规模压测（仅 --scale）----------

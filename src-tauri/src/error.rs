@@ -8,6 +8,8 @@ pub enum AppError {
     Io(String),
     NotFound(String),
     Invalid(String),
+    /// 外部服务（GitHub）返回的用户可读错误，文案已经组织好，不再加前缀。
+    External(String),
 }
 
 impl fmt::Display for AppError {
@@ -17,6 +19,7 @@ impl fmt::Display for AppError {
             AppError::Io(m) => write!(f, "文件操作失败：{m}"),
             AppError::NotFound(m) => write!(f, "未找到：{m}"),
             AppError::Invalid(m) => write!(f, "参数不合法：{m}"),
+            AppError::External(m) => write!(f, "{m}"),
         }
     }
 }

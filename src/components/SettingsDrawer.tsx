@@ -6,13 +6,14 @@
 import { useEffect, useState } from 'react'
 import { save as saveDialog, open as openDialog } from '@tauri-apps/plugin-dialog'
 import { api } from '../lib/api'
-import { fmtAge, stampName } from '../lib/text'
-import type { BackupStatus, FontFamily, FontSize, ThemeMode } from '../types'
+import { stampName } from '../lib/text'
+import type { FontFamily, FontSize, ThemeMode } from '../types'
 import { FONT_OPTIONS } from '../lib/fonts'
 import type { Store } from '../hooks/useStore'
 import { Drawer, InfoTip, Row, Seg } from './Overlays'
 import { IconDownload, IconFolder, ICON } from './icons'
 import { UpdateSection } from './UpdateSection'
+import { SyncSection } from './SyncSection'
 
 interface Props {
   store: Store
@@ -36,8 +37,6 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
   const { state, actions } = store
   const { settings, info } = state
   const [busy, setBusy] = useState<string | null>(null)
-  /** 自动备份现状。挂载时读一次，备份/恢复后再刷新。 */
-  const [bk, setBk] = useState<BackupStatus | null>(null)
   /** 全局快捷键输入框的草稿。单独存是为了「没点应用就不生效」：
    *  直接绑 settings 会在每次按键都触发一次注册请求。 */
   const [shortcutDraft, setShortcutDraft] = useState(settings.globalShortcut)
@@ -109,18 +108,6 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
     }
   }
 
-  const refreshBackup = async () => {
-    try {
-      setBk(await api.backupStatus())
-    } catch {
-      /* 读不到就不显示，不是错误：一份备份都没有也算正常 */
-    }
-  }
-
-  useEffect(() => {
-    void refreshBackup()
-  }, [])
-
   const backup = async () => {
     setBusy('backup')
     try {
@@ -138,9 +125,6 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
       if (!r.integrityOk) {
         actions.toast('备份校验失败', '建议重新备份一次')
       }
-      // 手工备份落在用户选的位置，不会进自动备份目录，
-      // 但刷新一次没坏处 —— 万一目录里有自动备份，时间显示是对的。
-      void refreshBackup()
     } catch (e) {
       actions.toast('备份失败', String(e))
     } finally {
@@ -307,21 +291,6 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
         <Row label="便笺条数" desc={info?.dbPath} descMono>
           <span className="val">{info ? `${info.noteCount} 条` : '—'}</span>
         </Row>
-        {/* 自动备份的可见性。
-            静默的后台机制最容易被误认为「根本没在跑」，所以把最近一份的
-            时间与大小摆出来，用户才有办法自己判断数据有没有被照看。
-            一份都没有时不写「未备份」这种吓人的词，而是说明它会在启动后自动做。
-            v0.4.1 起这一行只显示状态，右侧不再挂「用最近备份恢复」：
-            它会拿一份用户没见过的文件覆盖整库，风险大于收益；真要恢复，
-            下面的「从备份恢复」让人先选文件，看得见自己拿的是哪一份。 */}
-        <Row
-          label="自动备份"
-          desc={
-            bk?.latestAt
-              ? `${fmtAge(bk.latestAt)} · ${((bk.latestSize ?? 0) / 1024).toFixed(0)} KB · 共 ${bk.count} 份`
-              : '启动后会自动备份一份，保留最近 7 份'
-          }
-        />
         <div className="act-row">
           <button className="btn" disabled={busy !== null} onClick={() => void exportAll()}>
             <IconDownload size={ICON.sm} />
@@ -340,6 +309,8 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
           </button>
         </div>
       </div>
+
+      <SyncSection store={store} flushPending={flushPending} />
 
       <div className="sec">
         {/* 快捷键是「查一次就记住」的参考信息，不属于每天都改的设置。

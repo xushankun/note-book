@@ -4,8 +4,8 @@
 
 ## 它是什么
 
-Windows 桌面便笺：Tauri v2 + React 19 + SQLite（rusqlite bundled）。数据全在本机，
-不联网（唯一例外是用户主动点「检查更新」）。只支持 Windows。
+Windows 桌面便笺：Tauri v2 + React 19 + SQLite（rusqlite bundled）。数据默认全在本机，
+只有用户主动点「检查更新」或登录并开启 GitHub 同步（私有仓库）时才联网。只支持 Windows。
 
 ## 先跑这些
 
@@ -43,6 +43,15 @@ node .shots/e2e.mjs --exe <exe> # 指定任意带调试端口的产物（release
 - 覆盖率口径：`src/lib/` 十个文件必须 100%（分支 95%），其余只统计不设门槛。
   不要写「前端覆盖率 100%」——那只是 lib 层的数字。
 - 注释与文案写「为什么」，不写「做了什么」；用户可见文案用中文。
+- **GitHub 同步**：OAuth App 的 client_id 不是密钥（已勾选 Enable Device Flow），内置在
+  `src-tauri/src/core/github.rs` 的 `BUILTIN_CLIENT_ID`（普通用户免配置）；设置页填写或
+  环境变量 `NOTES_BOOK_GITHUB_CLIENT_ID` 会覆盖它（自建 App / 调试用）。
+  token 只存 Windows 凭据管理器（target `notes-book:github-token`），**绝不落 SQLite / 设置 / 导出 / 仓库**。
+  同步文件只写仓库的 `notes-book/` 目录；合并规则（LWW + 墓碑）在 `core/sync.rs`，改动必须保持幂等可交换。
+  登录轮询在 Rust 后台线程（`github_login_start` 起线程，终态发 `github://login` 事件），设备码自动写剪贴板并打开浏览器；
+  GitHub 请求走 `ureq` 且启用 `win-system-proxy`（Windows 系统代理），不能退回只读环境变量。
+  示例便笺用 `sync_exclude=1` 排除在同步之外（编辑/改色/置顶后清 0）；「从云端恢复」覆盖本地前必须先 `VACUUM INTO` 备份，
+  并把恢复结果作为新提交推回云端，否则下一次自动同步会把恢复结果改回去。
 - **改完 Rust 跑一次 `npm run lint:rust`**（clippy `-D warnings`）。它不在 CI 里 ——
   发版当天不该被风格问题挡住 —— 所以没人替你喊。v0.7.1 前攒了 11 条。
 - **别信注释里的数字和行号**。这份仓库的注释写得很细，但版本一升，里面的
@@ -51,6 +60,8 @@ node .shots/e2e.mjs --exe <exe> # 指定任意带调试端口的产物（release
 ## 功能预算（v0.6.0 起生效）
 
 **新增一块功能，必须先删掉一块。** 没有这条，砍掉的东西三个月后会被重新填回来。
+
+（v0.8.0：用「自动备份」换来了「GitHub 同步」—— 手动整库备份与恢复仍在。）
 
 这条规则是量出来的代价换来的：项目用 3 天发了 14 个版本，同期「自导入字体」
 长到 872 行源码 + 68 条测试 —— 和贴纸窗（961 行，产品的真正差异化）一个量级，

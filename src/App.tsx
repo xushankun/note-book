@@ -9,6 +9,7 @@ import { perfMark } from './lib/perf'
 import {
   EVENT_NOTE_CHANGED,
   EVENT_OPEN_NOTE,
+  EVENT_SYNC_DONE,
 } from './types'
 import type { ColorKey } from './types'
 import { useStore } from './hooks/useStore'
@@ -210,7 +211,9 @@ export default function App() {
     let alive = true
     const un = listen<{ noteId: string; source: string }>(EVENT_NOTE_CHANGED, (ev) => {
       if (!alive) return
-      if (ev.payload.source === 'main') return
+      // sync 来源由下面的 sync://done 统一处理：一次同步可能改动上百条，
+      // 每条都 reload 一次列表会白做上百次查询。
+      if (ev.payload.source === 'main' || ev.payload.source === 'sync') return
       void actions.reload()
     })
     return () => {
@@ -218,6 +221,70 @@ export default function App() {
       void un.then((f) => f())
     }
   }, [actions])
+
+  /* ---------- 同步完成 → 刷新界面 ----------
+   *
+   * 后端同步会合并远端改动并落库，然后广播 sync://done。
+   * - 设置可能被远端改过（主题/字号），先重拉，setSettings 后 useStore 的
+   *   effect 会自动重新应用外观；
+   * - 列表总是重拉；
+   * - 当前便笺只有在编辑器没有未落盘输入时才重载：有 pending 输入时
+   *   用户刚打的字更新，等自动保存写回后下一次同步会把它们推上去。
+   *
+   * 用 ref 取最新值：监听只订阅一次，不必因为搜索词或当前便笺变化反复解绑重绑。
+   */
+  const latestRef = useRef({ currentId, actions, autosave })
+  latestRef.current = { currentId, actions, autosave }
+  useEffect(() => {
+    let alive = true
+    const un = listen<{ pulled: number; pushed: boolean; settingsChanged: boolean }>(
+      EVENT_SYNC_DONE,
+      (ev) => {
+        if (!alive) return
+        void (async () => {
+          const { currentId: id, actions: act, autosave: save } = latestRef.current
+          try {
+            if (ev.payload.settingsChanged) {
+              const settings = await api.getSettings()
+              if (!alive) return
+              act.setSettings(settings)
+            }
+            await act.reload()
+            if (!alive) return
+            if (id && !save.isDirty()) {
+              const fresh = await api.getNote(id)
+              if (!alive) return
+              act.setCurrent(fresh)
+            }
+          } catch {
+            /* 刷新失败不打断：下一次保存或同步会再刷新 */
+          }
+        })()
+      },
+    )
+    return () => {
+      alive = false
+      void un.then((f) => f())
+    }
+  }, [])
+
+  /* ---------- 自动同步定时器 ----------
+   *
+   * 节流在 Rust 侧（last_attempt_at，至少间隔 5 分钟）；这里每 60 秒问一次，
+   * 启动后 5 秒先问一次（等首屏加载完）。未开启 / 未登录 / 未绑定仓库时
+   * 后端直接返回 null，不会发任何网络请求。
+   */
+  useEffect(() => {
+    const kick = () => {
+      void api.syncMaybe().catch(() => {})
+    }
+    const first = window.setTimeout(kick, 5000)
+    const timer = window.setInterval(kick, 60_000)
+    return () => {
+      window.clearTimeout(first)
+      window.clearInterval(timer)
+    }
+  }, [])
 
   /* ---------- 新建 ----------
    * Ctrl+N 和底部「新建」按钮走同一条路，所以抽成一个函数：
@@ -649,4 +716,3 @@ export default function App() {
     </div>
   )
 }
-

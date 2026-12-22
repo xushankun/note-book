@@ -14,18 +14,21 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::core::text;
 use crate::error::{AppError, AppResult};
 use crate::model::{
-    AppInfo, BackupResult, Note, NoteSummary, RestoreResult, Settings, StickerRow,
-    WindowState,
+    AppInfo, BackupResult, Note, NoteSummary, RestoreResult, Settings, SettingsMeta, Stamp,
+    StickerRow, SyncNote, SyncState, SyncTombstone, WindowState,
 };
 
-/// 3 = 增加 `stickers` 表（桌面贴纸窗）。
-const SCHEMA_VERSION: i64 = 3;
+/// 5 = notes 增加 sync_exclude（示例便笺默认不参与同步）。
+const SCHEMA_VERSION: i64 = 5;
 
 pub(crate) const MAX_CONTENT_CHARS: usize = 200_000;
 
 pub struct Db {
     conn: Connection,
     data_dir: PathBuf,
+    /// 本机设备 id：只生成一次，写进 settings 表 key='device_id'。
+    /// 同步合并时作为同一毫秒冲突的确定性 tie-break。
+    device_id: String,
 }
 
 impl Db {
@@ -51,8 +54,10 @@ impl Db {
                 .parent()
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from(".")),
+            device_id: String::new(),
         };
         db.migrate()?;
+        db.device_id = db.ensure_device_id()?;
 
         // 回收站 30 天自动清理。放在启动时做一次：
         //
@@ -136,6 +141,16 @@ impl Db {
                 always_on_top INTEGER NOT NULL DEFAULT 1,
                 created_at    INTEGER NOT NULL
             );
+
+            /* 已彻底删除便笺的墓碑。
+             *
+             * 没有它，离线设备下次同步会把已删便笺重新带回来（它只知道这条还在）。
+             * 墓碑只增不减地留着会让表慢慢变大，所以合并时清掉 180 天前的条目。 */
+            CREATE TABLE IF NOT EXISTS tombstones (
+                note_id   TEXT PRIMARY KEY,
+                purged_at INTEGER NOT NULL,
+                device_id TEXT NOT NULL DEFAULT ''
+            );
             "#,
         )?;
 
@@ -168,6 +183,42 @@ impl Db {
             if !has_col {
                 self.conn
                     .execute("ALTER TABLE notes ADD COLUMN sort_order INTEGER", [])?;
+            }
+        }
+
+        // v3 → v4：同步字段。
+        //
+        // 老行没有 modified_at：读取快照时用 max(updated_at, deleted_at, created_at) 兜底
+        // （见 sync_notes），这里不批量回填 —— 回填会改动整库，且旧值的语义与
+        // 「哪台设备最后改的」无关，留 NULL 更诚实。
+        if cur_ver < 4 {
+            for col in ["modified_at INTEGER", "device_id TEXT"] {
+                let name = col.split(' ').next().unwrap_or("");
+                let has = self
+                    .conn
+                    .prepare("SELECT COUNT(*) FROM pragma_table_info('notes') WHERE name = ?1")?
+                    .query_row([name], |r| r.get::<_, i64>(0))?
+                    > 0;
+                if !has {
+                    self.conn
+                        .execute(&format!("ALTER TABLE notes ADD COLUMN {col}"), [])?;
+                }
+            }
+        }
+
+        // v4 → v5：示例便笺标记为仅本地（sync_exclude=1），不参与同步。
+        // 用户在便笺上做任何修改（保存/改色/置顶）都会把标记清回 0，从此正常同步。
+        if cur_ver < 5 {
+            let has = self
+                .conn
+                .prepare("SELECT COUNT(*) FROM pragma_table_info('notes') WHERE name = 'sync_exclude'")?
+                .query_row([], |r| r.get::<_, i64>(0))?
+                > 0;
+            if !has {
+                self.conn.execute(
+                    "ALTER TABLE notes ADD COLUMN sync_exclude INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
             }
         }
 
@@ -337,8 +388,8 @@ impl Db {
         // 已死功能动用户数据不值得。旧版本记录继续躺在库里，需要时可用
         // 任意 SQLite 客户端直接读，不必由应用背这条命令。
         self.conn.execute(
-            "UPDATE notes SET content = ?1, updated_at = ?2 WHERE id = ?3",
-            params![content, now, id],
+            "UPDATE notes SET content = ?1, updated_at = ?2, modified_at = ?2, device_id = ?4, sync_exclude = 0 WHERE id = ?3",
+            params![content, now, id, self.device_id],
         )?;
         Ok(true)
     }
@@ -373,9 +424,9 @@ impl Db {
         // 由 updated_at DESC 自然顶上去（与旧版本行为一致）。
         let top = self.next_top_order(false)?;
         self.conn.execute(
-            "INSERT INTO notes(id, content, color, pinned, created_at, updated_at, sort_order)
-             VALUES(?1, ?2, ?3, 0, ?4, ?4, ?5)",
-            params![id, content, color, now, top],
+            "INSERT INTO notes(id, content, color, pinned, created_at, updated_at, sort_order, modified_at, device_id)
+             VALUES(?1, ?2, ?3, 0, ?4, ?4, ?5, ?4, ?6)",
+            params![id, content, color, now, top, self.device_id],
         )?;
         self.get(&id)?
             .ok_or_else(|| AppError::Db("新建后读取失败".into()))
@@ -384,9 +435,9 @@ impl Db {
     pub fn trash(&mut self, id: &str) -> AppResult<()> {
         let now = Utc::now().timestamp_millis();
         let n = self.conn.execute(
-            "UPDATE notes SET deleted_at = ?1, pinned = 0
+            "UPDATE notes SET deleted_at = ?1, pinned = 0, modified_at = ?1, device_id = ?3
              WHERE id = ?2 AND deleted_at IS NULL",
-            params![now, id],
+            params![now, id, self.device_id],
         )?;
         if n == 0 {
             return Err(AppError::NotFound(format!("便笺 {id}")));
@@ -414,12 +465,13 @@ impl Db {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "UPDATE notes SET deleted_at = ?1, pinned = 0
+            "UPDATE notes SET deleted_at = ?1, pinned = 0, modified_at = ?1, device_id = ?2
              WHERE deleted_at IS NULL AND id IN ({placeholders})"
         );
 
         let tx = self.conn.transaction()?;
-        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(now)];
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> =
+            vec![Box::new(now), Box::new(self.device_id.clone())];
         for id in ids {
             params_vec.push(Box::new(id.clone()));
         }
@@ -447,13 +499,18 @@ impl Db {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "UPDATE notes SET color = ?1
+            "UPDATE notes SET color = ?1, modified_at = ?2, device_id = ?3, sync_exclude = 0
              WHERE deleted_at IS NULL AND id IN ({placeholders})"
         );
 
         let tx = self.conn.transaction()?;
-        // 参数顺序：color 在最前，与 SQL 里的 ?1 对应
-        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(color.map(|c| c.to_string()))];
+        let now = Utc::now().timestamp_millis();
+        // 参数顺序：color / now / device_id 在最前，与 SQL 里的 ?1..?3 对应
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(color.map(|c| c.to_string())),
+            Box::new(now),
+            Box::new(self.device_id.clone()),
+        ];
         for id in ids {
             params_vec.push(Box::new(id.clone()));
         }
@@ -466,8 +523,8 @@ impl Db {
     pub fn restore(&mut self, id: &str) -> AppResult<()> {
         let now = Utc::now().timestamp_millis();
         let n = self.conn.execute(
-            "UPDATE notes SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
-            params![now, id],
+            "UPDATE notes SET deleted_at = NULL, updated_at = ?1, modified_at = ?1, device_id = ?3 WHERE id = ?2",
+            params![now, id, self.device_id],
         )?;
         if n == 0 {
             return Err(AppError::NotFound(format!("便笺 {id}")));
@@ -476,7 +533,14 @@ impl Db {
     }
 
     pub fn purge(&mut self, id: &str) -> AppResult<()> {
+        let now = Utc::now().timestamp_millis();
         let tx = self.conn.transaction()?;
+        // 只有真的存在这条便笺才写墓碑：重复 purge 不该把删除时间刷新。
+        tx.execute(
+            "INSERT OR REPLACE INTO tombstones(note_id, purged_at, device_id)
+             SELECT id, ?2, ?3 FROM notes WHERE id = ?1 AND COALESCE(sync_exclude, 0) = 0",
+            params![id, now, self.device_id],
+        )?;
         tx.execute("DELETE FROM versions WHERE note_id = ?1", params![id])?;
         // 贴纸记录一起删：留下的孤儿行会让下次启动去开一个不存在的便笺窗口
         tx.execute("DELETE FROM stickers WHERE note_id = ?1", params![id])?;
@@ -486,6 +550,7 @@ impl Db {
     }
 
     pub fn empty_trash(&mut self) -> AppResult<i64> {
+        let now = Utc::now().timestamp_millis();
         let tx = self.conn.transaction()?;
         let ids: Vec<String> = {
             let mut stmt = tx.prepare("SELECT id FROM notes WHERE deleted_at IS NOT NULL")?;
@@ -497,6 +562,11 @@ impl Db {
             v
         };
         for id in &ids {
+            tx.execute(
+                "INSERT OR REPLACE INTO tombstones(note_id, purged_at, device_id)
+                 SELECT id, ?2, ?3 FROM notes WHERE id = ?1 AND COALESCE(sync_exclude, 0) = 0",
+                params![id, now, self.device_id],
+            )?;
             tx.execute("DELETE FROM versions WHERE note_id = ?1", params![id])?;
             tx.execute("DELETE FROM stickers WHERE note_id = ?1", params![id])?;
         }
@@ -508,6 +578,7 @@ impl Db {
     /// 回收站超过 30 天的自动彻底删除。启动时调一次。
     pub fn cleanup_trash(&mut self) -> AppResult<i64> {
         let cutoff = Utc::now().timestamp_millis() - 30 * 86_400_000;
+        let now = Utc::now().timestamp_millis();
         let tx = self.conn.transaction()?;
         let ids: Vec<String> = {
             let mut stmt =
@@ -520,7 +591,13 @@ impl Db {
             v
         };
         for id in &ids {
+            tx.execute(
+                "INSERT OR REPLACE INTO tombstones(note_id, purged_at, device_id)
+                 SELECT id, ?2, ?3 FROM notes WHERE id = ?1 AND COALESCE(sync_exclude, 0) = 0",
+                params![id, now, self.device_id],
+            )?;
             tx.execute("DELETE FROM versions WHERE note_id = ?1", params![id])?;
+            tx.execute("DELETE FROM stickers WHERE note_id = ?1", params![id])?;
         }
         let n = tx.execute(
             "DELETE FROM notes WHERE deleted_at IS NOT NULL AND deleted_at < ?1",
@@ -534,9 +611,10 @@ impl Db {
     /// 单条改色。与 `set_color_many` 一致：**不动 `updated_at`**，
     /// 否则改色会让便笺在「按最近编辑」排序的列表里跳到最前。
     pub fn set_color(&mut self, id: &str, color: Option<&str>) -> AppResult<()> {
+        let now = Utc::now().timestamp_millis();
         self.conn.execute(
-            "UPDATE notes SET color = ?1 WHERE id = ?2",
-            params![color, id],
+            "UPDATE notes SET color = ?1, modified_at = ?2, device_id = ?3, sync_exclude = 0 WHERE id = ?4",
+            params![color, now, self.device_id, id],
         )?;
         Ok(())
     }
@@ -548,9 +626,10 @@ impl Db {
             .optional()?;
         let cur = cur.ok_or_else(|| AppError::NotFound(format!("便笺 {id}")))?;
         let next = if cur == 0 { 1 } else { 0 };
+        let now = Utc::now().timestamp_millis();
         self.conn.execute(
-            "UPDATE notes SET pinned = ?1 WHERE id = ?2",
-            params![next, id],
+            "UPDATE notes SET pinned = ?1, modified_at = ?2, device_id = ?3, sync_exclude = 0 WHERE id = ?4",
+            params![next, now, self.device_id, id],
         )?;
         Ok(next != 0)
     }
@@ -680,6 +759,11 @@ impl Db {
         }
         let tx = self.conn.transaction()?;
         for id in &ids {
+            tx.execute(
+                "INSERT OR REPLACE INTO tombstones(note_id, purged_at, device_id)
+                 SELECT id, ?2, ?3 FROM notes WHERE id = ?1 AND COALESCE(sync_exclude, 0) = 0",
+                params![id, Utc::now().timestamp_millis(), self.device_id],
+            )?;
             tx.execute("DELETE FROM versions WHERE note_id = ?1", params![id])?;
             tx.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
         }
@@ -702,13 +786,307 @@ impl Db {
             .unwrap_or_default()
     }
 
+    /// 保存设置。四个可同步字段里谁变了，就把谁的修改戳 bump 成 (now, 本机设备 id)。
+    ///
+    /// 只 bump 变化过的字段：否则改快捷键会把主题的修改时间也刷新，
+    /// 下次同步就会用没变过的主题去覆盖另一台设备上刚改的主题。
     pub fn save_settings(&self, s: &Settings) -> AppResult<()> {
+        let old = self.settings();
+        let now = Utc::now().timestamp_millis();
+        let mut st = self.sync_state();
+        let mut touched = false;
+        let mut stamp = |changed: bool, slot: &mut Stamp| {
+            if changed {
+                *slot = Stamp {
+                    modified_at: now,
+                    device_id: self.device_id.clone(),
+                };
+                touched = true;
+            }
+        };
+        stamp(old.theme != s.theme, &mut st.settings_meta.theme);
+        stamp(old.font_size != s.font_size, &mut st.settings_meta.font_size);
+        stamp(old.font_family != s.font_family, &mut st.settings_meta.font_family);
+        stamp(
+            old.sidebar_width != s.sidebar_width,
+            &mut st.settings_meta.sidebar_width,
+        );
+        self.write_settings(s)?;
+        if touched {
+            self.save_sync_state(&st)?;
+        }
+        Ok(())
+    }
+
+    /// 写入设置但不碰修改戳。同步应用远端结果时用：戳由合并决定，
+    /// 不能再被这里变成本机「刚刚改的」。
+    pub fn save_settings_silent(&self, s: &Settings) -> AppResult<()> {
+        self.write_settings(s)
+    }
+
+    fn write_settings(&self, s: &Settings) -> AppResult<()> {
         let json = serde_json::to_string(s)?;
         self.conn.execute(
             "INSERT INTO settings(key, value) VALUES('app', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![json],
         )?;
+        Ok(())
+    }
+
+    // ---------- 同步状态与快照 ----------
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    fn ensure_device_id(&self) -> AppResult<String> {
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = 'device_id'", [], |r| r.get(0))
+            .optional()?;
+        if let Some(v) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(v.to_string());
+        }
+        let id = format!("d{}", new_id());
+        self.write_device_id(&id)?;
+        Ok(id)
+    }
+
+    fn write_device_id(&self, id: &str) -> AppResult<()> {
+        self.conn.execute(
+            "INSERT INTO settings(key, value) VALUES('device_id', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// 本机同步状态（settings 表 key='sync'）。解析失败退回默认值：
+    /// 状态坏了顶多需要重新绑定仓库，不该让应用起不来。
+    pub fn sync_state(&self) -> SyncState {
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = 'sync'", [], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str::<SyncState>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_sync_state(&self, st: &SyncState) -> AppResult<()> {
+        let json = serde_json::to_string(st)?;
+        self.conn.execute(
+            "INSERT INTO settings(key, value) VALUES('sync', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    /// 全量便笺快照（含回收站）。
+    ///
+    /// 老行没有 modified_at / device_id 时在这里兜底成
+    /// `max(updated_at, deleted_at, created_at)` 与空设备 id —— 不回填数据库，
+    /// 因为「哪台设备最后改的」对老数据本来就不存在。
+    pub fn sync_notes(&self) -> AppResult<Vec<SyncNote>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, content, color, pinned, created_at, updated_at, deleted_at,
+                    COALESCE(modified_at, MAX(updated_at, COALESCE(deleted_at, 0), created_at)),
+                    COALESCE(device_id, '')
+             FROM notes
+             WHERE COALESCE(sync_exclude, 0) = 0
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SyncNote {
+                id: r.get(0)?,
+                content: r.get(1)?,
+                color: r.get(2)?,
+                pinned: r.get::<_, i64>(3)? != 0,
+                created_at: r.get(4)?,
+                updated_at: r.get(5)?,
+                deleted_at: r.get(6)?,
+                modified_at: r.get(7)?,
+                device_id: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn sync_tombstones(&self) -> AppResult<Vec<SyncTombstone>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT note_id, purged_at, device_id FROM tombstones ORDER BY note_id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SyncTombstone {
+                id: r.get(0)?,
+                purged_at: r.get(1)?,
+                device_id: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 把合并结果落进本地：**不 bump 修改戳**（戳是合并时选出来的）。
+    ///
+    /// `notes` 是合并后的完整集合：本地有但不在其中的（被远端墓碑赢了）会被删掉。
+    pub fn apply_sync_notes(
+        &mut self,
+        notes: &[SyncNote],
+        tombstones: &[SyncTombstone],
+    ) -> AppResult<SyncApplyStats> {
+        let tx = self.conn.transaction()?;
+        let mut changed = Vec::new();
+        let mut removed = Vec::new();
+        let wanted: std::collections::HashSet<&str> = notes.iter().map(|n| n.id.as_str()).collect();
+
+        // 1) 本地有、合并结果里没有 → 远端墓碑胜出，删掉（版本与贴纸一起）
+        let existing: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM notes")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut v = Vec::new();
+            for row in rows {
+                v.push(row?);
+            }
+            v
+        };
+        for id in existing {
+            if !wanted.contains(id.as_str()) {
+                tx.execute("DELETE FROM versions WHERE note_id = ?1", params![id])?;
+                tx.execute("DELETE FROM stickers WHERE note_id = ?1", params![id])?;
+                tx.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
+                removed.push(id);
+            }
+        }
+
+        // 2) 写入合并后的便笺：字段完全一样就不写，避免无意义刷新
+        for n in notes {
+            let cur: Option<StoredNoteFields> = tx
+                .query_row(
+                    "SELECT content, color, pinned, created_at, updated_at, deleted_at,
+                            COALESCE(modified_at, 0), COALESCE(device_id, '')
+                     FROM notes WHERE id = ?1",
+                    params![n.id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let same = match &cur {
+                Some((content, color, pinned, created_at, updated_at, deleted_at, modified_at, device_id)) => {
+                    content == &n.content
+                        && color == &n.color
+                        && *pinned == n.pinned as i64
+                        && *created_at == n.created_at
+                        && *updated_at == n.updated_at
+                        && *deleted_at == n.deleted_at
+                        && *modified_at == n.modified_at
+                        && device_id == &n.device_id
+                }
+                None => false,
+            };
+            if same {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO notes(id, content, color, pinned, created_at, updated_at, deleted_at, modified_at, device_id)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                    content = excluded.content,
+                    color = excluded.color,
+                    pinned = excluded.pinned,
+                    created_at = excluded.created_at,
+                    updated_at = excluded.updated_at,
+                    deleted_at = excluded.deleted_at,
+                    modified_at = excluded.modified_at,
+                    device_id = excluded.device_id,
+                    sync_exclude = 0",
+                params![
+                    n.id, n.content, n.color, n.pinned as i64, n.created_at, n.updated_at,
+                    n.deleted_at, n.modified_at, n.device_id
+                ],
+            )?;
+            changed.push(n.id.clone());
+        }
+
+        // 3) 墓碑表以合并结果为准：输给新便笺的旧墓碑在这里被清掉
+        tx.execute("DELETE FROM tombstones", [])?;
+        for t in tombstones {
+            tx.execute(
+                "INSERT INTO tombstones(note_id, purged_at, device_id) VALUES(?1, ?2, ?3)",
+                params![t.id, t.purged_at, t.device_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(SyncApplyStats {
+            changed_note_ids: changed,
+            removed_note_ids: removed,
+        })
+    }
+
+    /// 用云端历史快照覆盖本地便笺 / 墓碑 / 配置（不做合并）。
+    ///
+    /// 调用方负责先用 `backup()` 给当前数据留一份；这里在事务里替换便笺与墓碑，
+    /// 再写设置与配置戳。恢复出来的便笺一律视为正式便笺（sync_exclude = 0）。
+    pub fn replace_with_snapshot(
+        &mut self,
+        notes: &[SyncNote],
+        tombstones: &[SyncTombstone],
+        settings: &Settings,
+        meta: &SettingsMeta,
+    ) -> AppResult<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM notes", [])?;
+        tx.execute("DELETE FROM tombstones", [])?;
+        for n in notes {
+            tx.execute(
+                "INSERT INTO notes(id, content, color, pinned, created_at, updated_at, deleted_at, modified_at, device_id, sync_exclude)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
+                params![
+                    n.id, n.content, n.color, n.pinned as i64, n.created_at, n.updated_at,
+                    n.deleted_at, n.modified_at, n.device_id
+                ],
+            )?;
+        }
+        for t in tombstones {
+            tx.execute(
+                "INSERT INTO tombstones(note_id, purged_at, device_id) VALUES(?1, ?2, ?3)",
+                params![t.id, t.purged_at, t.device_id],
+            )?;
+        }
+        // 清掉指向已不存在便笺的贴纸与历史版本行，避免孤儿记录
+        tx.execute(
+            "DELETE FROM stickers WHERE note_id NOT IN (SELECT id FROM notes)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM versions WHERE note_id NOT IN (SELECT id FROM notes)",
+            [],
+        )?;
+        tx.commit()?;
+        self.save_settings_silent(settings)?;
+        let mut st = self.sync_state();
+        st.settings_meta = meta.clone();
+        self.save_sync_state(&st)?;
         Ok(())
     }
 
@@ -953,9 +1331,9 @@ impl Db {
         for (content, color, pinned, ago) in seeds {
             let ts = now - ago;
             tx.execute(
-                "INSERT INTO notes(id, content, color, pinned, created_at, updated_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?5)",
-                params![new_id(), content, color, pinned, ts],
+                "INSERT INTO notes(id, content, color, pinned, created_at, updated_at, modified_at, device_id, sync_exclude)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, 1)",
+                params![new_id(), content, color, pinned, ts, self.device_id],
             )?;
         }
         tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('seeded', '1')", [])?;
@@ -1002,6 +1380,9 @@ impl Db {
     /// 之所以必须关连接：Windows 上被占用的文件无法替换，
     /// 而 SQLite 连接持有 notes.db 句柄，不关就 rename 不了。
     pub fn restore_backup(&mut self, src: &Path) -> AppResult<RestoreResult> {
+        // 恢复会把整库换成备份里的内容（含旧设备 id）。本机设备 id 必须保留：
+        // 两台设备恢复同一份备份后若共享 id，同毫秒冲突的 tie-break 会失效。
+        let my_device = self.device_id.clone();
         let tmp_dir = std::env::temp_dir().join(format!("notesbook-rs-{}", new_id()));
         fs::create_dir_all(&tmp_dir)?;
 
@@ -1089,6 +1470,8 @@ impl Db {
             Ok(()) => {
                 // 低版本备份补齐新表/索引
                 self.migrate()?;
+                self.write_device_id(&my_device)?;
+                self.device_id = my_device;
                 let info = self.app_info()?;
                 Ok(RestoreResult {
                     note_count: info.note_count,
@@ -1242,6 +1625,16 @@ impl Db {
 /// 转义 LIKE 通配符，避免用户搜 `%` 时命中全部。
 fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// apply_sync_notes 里逐条比较用的本地行字段（content..device_id）。
+type StoredNoteFields = (String, Option<String>, i64, i64, i64, Option<i64>, i64, String);
+
+/// apply_sync_notes 的结果：哪些便笺变了、哪些被删了（供命令层刷新窗口与贴纸）。
+#[derive(Debug, Clone, Default)]
+pub struct SyncApplyStats {
+    pub changed_note_ids: Vec<String>,
+    pub removed_note_ids: Vec<String>,
 }
 
 /// 生成短 id：时间戳 + 随机后缀，可读性优于 UUID 且足够唯一。
@@ -2361,8 +2754,115 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(v, "3");
+        assert_eq!(v, SCHEMA_VERSION.to_string());
 
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn seeded_notes_stay_local_until_touched() {
+        let mut db = tmp_db();
+        assert!(db.seed_if_empty().unwrap());
+        assert!(
+            db.sync_notes().unwrap().is_empty(),
+            "示例便笺不该进入同步快照"
+        );
+        let ids: Vec<String> = db
+            .list("", None, false)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        // 改了内容：变成正式便笺，从此参与同步
+        db.save(&ids[0], "改过的示例").unwrap();
+        let synced = db.sync_notes().unwrap();
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].id, ids[0]);
+        // 改色也算「用户碰过」
+        db.set_color(&ids[1], Some("blue")).unwrap();
+        assert_eq!(db.sync_notes().unwrap().len(), 2);
+        // 没动过的示例被彻底删除时不写墓碑（它从没上过云端）
+        db.purge(&ids[2]).unwrap();
+        assert!(db.sync_tombstones().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replace_with_snapshot_overwrites_local_and_tombstones() {
+        let mut db = tmp_db();
+        let old = db.create("恢复前的本地便笺", None, false).unwrap();
+        let snapshot_notes = vec![SyncNote {
+            id: "restored1".into(),
+            content: "从历史版本恢复".into(),
+            color: Some("yellow".into()),
+            pinned: false,
+            created_at: 10,
+            updated_at: 20,
+            deleted_at: None,
+            modified_at: 20,
+            device_id: "old-device".into(),
+        }];
+        let snapshot_tombs = vec![SyncTombstone {
+            id: "gone".into(),
+            purged_at: 30,
+            device_id: "old-device".into(),
+        }];
+        let settings = Settings {
+            theme: "dark".into(),
+            font_size: "lg".into(),
+            font_family: "kaiti".into(),
+            sidebar_width: 300,
+            close_to_tray_hint_shown: false,
+            global_shortcut: "Ctrl+Alt+M".into(),
+        };
+        let meta = SettingsMeta::default();
+        db.replace_with_snapshot(&snapshot_notes, &snapshot_tombs, &settings, &meta)
+            .unwrap();
+        assert!(db.get(&old.id).unwrap().is_none(), "恢复覆盖后旧便笺应消失");
+        let restored = db.get("restored1").unwrap().unwrap();
+        assert_eq!(restored.content, "从历史版本恢复");
+        let synced = db.sync_notes().unwrap();
+        assert_eq!(synced.len(), 1, "恢复的便笺应参与后续同步");
+        assert_eq!(db.sync_tombstones().unwrap().len(), 1);
+        let s = db.settings();
+        assert_eq!(s.theme, "dark");
+        assert_eq!(s.global_shortcut, "Ctrl+Alt+M");
+    }
+
+    #[test]
+    fn migrate_v4_to_v5_adds_sync_exclude_and_keeps_notes() {
+        let p = std::env::temp_dir().join(format!("nb-mig-v5-{}.db", new_id()));
+        let keep_id;
+        {
+            let mut db = Db::open(&p).unwrap();
+            let n = db.create("v4 就有的便笺", None, false).unwrap();
+            keep_id = n.id;
+            db.conn
+                .execute_batch(
+                    "ALTER TABLE notes DROP COLUMN sync_exclude;
+                     UPDATE meta SET value = '4' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+        }
+        let db = Db::open(&p).unwrap();
+        assert!(db.get(&keep_id).unwrap().is_some(), "v5 迁移不能丢便笺");
+        let has: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('notes') WHERE name = 'sync_exclude'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has, 1);
+        let v: String = db
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION.to_string());
+        // 迁移后老便笺默认可同步
+        assert_eq!(db.sync_notes().unwrap().len(), 1);
         let _ = fs::remove_file(&p);
     }
 }

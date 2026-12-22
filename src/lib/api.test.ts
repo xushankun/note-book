@@ -73,7 +73,6 @@ const cases: Case[] = [
   { name: 'exportNoteTxt', args: ['n1', 'D:/out/a.txt'], cmd: 'export_note_txt', params: { id: 'n1', path: 'D:/out/a.txt' } },
   { name: 'importFiles', args: [['a.txt', 'b.md']], cmd: 'import_files', params: { paths: ['a.txt', 'b.md'] } },
   { name: 'backupDatabase', args: ['D:/out/x.nbbackup'], cmd: 'backup_database', params: { path: 'D:/out/x.nbbackup' } },
-  { name: 'backupStatus', args: [], cmd: 'backup_status', params: null },
   { name: 'restoreBackup', args: ['D:/out/x.nbbackup'], cmd: 'restore_backup', params: { path: 'D:/out/x.nbbackup' } },
   { name: 'revealDataDir', args: [], cmd: 'reveal_data_dir', params: null },
   { name: 'appInfo', args: [], cmd: 'app_info', params: null },
@@ -128,6 +127,24 @@ const cases: Case[] = [
     params: { noteId: 'n1', lineIndex: 3, lineText: '买牛奶' },
   },
   { name: 'showNoteInMain', args: ['n1'], cmd: 'show_note_in_main', params: { noteId: 'n1' } },
+
+  // ---------- GitHub 登录与同步 ----------
+  { name: 'githubLoginStart', args: [], cmd: 'github_login_start', params: null },
+  { name: 'githubOpenLoginPage', args: [], cmd: 'github_open_login_page', params: null },
+  { name: 'githubLoginCancel', args: [], cmd: 'github_login_cancel', params: null },
+  { name: 'githubStatus', args: [], cmd: 'github_status', params: null },
+  { name: 'githubLogout', args: [], cmd: 'github_logout', params: null },
+  { name: 'syncSetClientId', args: ['Iv1.abc'], cmd: 'sync_set_client_id', params: { clientId: 'Iv1.abc' } },
+  { name: 'syncSetClientId', args: [null], cmd: 'sync_set_client_id', params: { clientId: null } },
+  { name: 'syncListRepos', args: [], cmd: 'sync_list_repos', params: null },
+  { name: 'syncCreateRepo', args: ['notes-book-sync'], cmd: 'sync_create_repo', params: { name: 'notes-book-sync' } },
+  { name: 'syncBindRepo', args: ['alice', 'notes'], cmd: 'sync_bind_repo', params: { owner: 'alice', name: 'notes' } },
+  { name: 'syncSetAuto', args: [true], cmd: 'sync_set_auto', params: { on: true } },
+  { name: 'syncSetAuto', args: [false], cmd: 'sync_set_auto', params: { on: false } },
+  { name: 'syncNow', args: [], cmd: 'sync_now', params: null },
+  { name: 'syncMaybe', args: [], cmd: 'sync_maybe', params: null },
+  { name: 'syncListSnapshots', args: [], cmd: 'sync_list_snapshots', params: null },
+  { name: 'syncRestoreSnapshot', args: ['abc1234'], cmd: 'sync_restore_snapshot', params: { sha: 'abc1234' } },
 ]
 
 describe('api 命令契约', () => {

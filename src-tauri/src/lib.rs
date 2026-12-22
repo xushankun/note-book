@@ -65,6 +65,11 @@ pub struct AppState {
     ///
     /// 放在内存而不是数据库：这是「此刻谁在看什么」，进程退出就该忘掉。
     pub active_note: Mutex<Option<String>>,
+    /// 进行中的 GitHub 设备流登录（device_code / interval / 过期时间）。
+    /// 只活一次登录：取消、过期或成功后立刻清空。
+    pub pending_auth: Mutex<Option<crate::core::github::PendingAuth>>,
+    /// 同一时刻只允许一次同步：并发同步会互相覆盖远端提交。
+    pub sync_running: std::sync::atomic::AtomicBool,
 }
 
 /// 单实例 + 托盘 + 关窗隐藏 + 窗口尺寸持久化。
@@ -114,6 +119,8 @@ pub fn run() {
                 sticker_flush: Mutex::new(std::collections::HashMap::new()),
                 main_flush: Mutex::new(None),
                 active_note: Mutex::new(None),
+                pending_auth: Mutex::new(None),
+                sync_running: std::sync::atomic::AtomicBool::new(false),
             });
 
             // 清掉「已经装过」的更新缓存。
@@ -133,24 +140,6 @@ pub fn run() {
                 if let Ok(db) = state.db.lock() {
                     let _ = db.seed_if_empty();
                 }
-            }
-
-            // 自动备份：延迟几秒再做，避开首屏渲染与首次列表加载。
-            //
-            // 放在后台线程里是因为 `backup()` 要 VACUUM 整个库 —— 大库上几百毫秒，
-            // 挂在启动路径上就是"打开变慢"。锁只在真正开始备份时持有。
-            // 失败只打一行日志：备份失败不该影响用户记便笺（同意 `cleanup_trash`
-            // 与 `cleanup_stale_pending` 的处理方式）。
-            {
-                let bg = handle.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(crate::core::autobackup::START_DELAY);
-                    let Some(state) = bg.try_state::<AppState>() else { return };
-                    let Ok(db) = state.db.lock() else { return };
-                    if let Some(msg) = crate::core::autobackup::run_if_due(&db) {
-                        eprintln!("[notes-book] 自动备份：{msg}");
-                    }
-                });
             }
 
             tray::setup_tray(&handle)?;
@@ -268,7 +257,6 @@ pub fn run() {
             commands::export_note_txt,
             commands::import_files,
             commands::backup_database,
-            commands::backup_status,
             commands::restore_backup,
             commands::checkpoint_wal,
             commands::reveal_data_dir,
@@ -299,6 +287,21 @@ pub fn run() {
             commands::exit_app,
             commands::delete_notes,
             commands::set_color_many,
+            // GitHub 登录与同步
+            commands::github_login_start,
+            commands::github_open_login_page,
+            commands::github_login_cancel,
+            commands::github_status,
+            commands::github_logout,
+            commands::sync_list_repos,
+            commands::sync_create_repo,
+            commands::sync_bind_repo,
+            commands::sync_now,
+            commands::sync_maybe,
+            commands::sync_list_snapshots,
+            commands::sync_restore_snapshot,
+            commands::sync_set_auto,
+            commands::sync_set_client_id,
         ])
         .run(tauri::generate_context!())
         .expect("便笺启动失败");

@@ -1,6 +1,6 @@
 [package]
 name = "notes-book"
-version = "0.7.3"
+version = "0.8.0"
 description = "便笺 · 随手记，随时找"
 authors = ["notes-book"]
 edition = "2021"
@@ -27,7 +27,7 @@ open = "5"
 # 应用更新：HTTP + 哈希 + 签名校验
 # ureq 而非 reqwest：只需要同步请求，不需要 tokio 运行时；
 # 体积小一个数量级，且 ureq 3 自带 rustls，不依赖系统 OpenSSL。
-ureq = { version = "3", features = ["json"] }
+ureq = { version = "3", features = ["json", "win-system-proxy"] }
 sha2 = "0.10"
 minisign-verify = "0.3"
 tauri-plugin-global-shortcut = "2"
@@ -36,6 +36,9 @@ encoding_rs = "0.8.35"
 # 直接写注册表，绕开 reg.exe（会被安全软件/组策略拦截）
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+# GitHub token 存 Windows 凭据管理器（CredWriteW / CredReadW / CredDeleteW）。
+# 直接用 windows-sys 而不引 keyring：后者会拖进一串额外依赖，而这里只需要三个 API。
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_DataExchange", "Win32_System_Memory"] }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

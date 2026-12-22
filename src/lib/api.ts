@@ -4,16 +4,21 @@ import { invoke } from '@tauri-apps/api/core'
 import type {
   AppInfo,
   BackupResult,
-  BackupStatus,
   ColorKey,
+  DeviceLogin,
   ImportReport,
   Note,
   NoteSummary,
   PendingUpdate,
+  RepoRef,
   RestoreResult,
+  RestoreSnapshotResult,
   Settings,
+  SnapshotInfo,
   StickerRow,
   StickerToggle,
+  SyncResult,
+  SyncStatus,
   UpdateCheck,
 } from '../types'
 
@@ -111,9 +116,6 @@ export const api = {
   importFiles: (paths: string[]) => invoke<ImportReport>('import_files', { paths }),
 
   backupDatabase: (path: string) => invoke<BackupResult>('backup_database', { path }),
-
-  /** 自动备份现状（最近一份在哪、多大、什么时候）。只读，不触发备份。 */
-  backupStatus: () => invoke<BackupStatus>('backup_status'),
 
   restoreBackup: (path: string) => invoke<RestoreResult>('restore_backup', { path }),
 
@@ -224,4 +226,46 @@ export const api = {
 
   /** 贴纸窗「在主窗打开这条」：抬起主窗并切过去。 */
   showNoteInMain: (noteId: string) => invoke<void>('show_note_in_main', { noteId }),
+
+  // ---------- GitHub 登录与同步 ----------
+
+  /** 开始设备流登录：返回一次性码，后端同时会尝试打开浏览器。 */
+  githubLoginStart: () => invoke<DeviceLogin>('github_login_start'),
+
+  /** 重新复制设备码并在默认浏览器打开 GitHub 设备页。 */
+  githubOpenLoginPage: () => invoke<void>('github_open_login_page'),
+
+  githubLoginCancel: () => invoke<void>('github_login_cancel'),
+
+  /** 登录态、绑定仓库、上次同步结果。 */
+  githubStatus: () => invoke<SyncStatus>('github_status'),
+
+  githubLogout: () => invoke<void>('github_logout'),
+
+  /** 保存用户填写的 OAuth App client_id（传 null 清空）。 */
+  syncSetClientId: (clientId: string | null) => invoke<void>('sync_set_client_id', { clientId }),
+
+  syncListRepos: () => invoke<RepoRef[]>('sync_list_repos'),
+
+  /** 新建私有仓库并直接绑定。 */
+  syncCreateRepo: (name: string) => invoke<RepoRef>('sync_create_repo', { name }),
+
+  /** 绑定已有私有仓库（后端会核对 private）。 */
+  syncBindRepo: (owner: string, name: string) =>
+    invoke<RepoRef>('sync_bind_repo', { owner, name }),
+
+  syncSetAuto: (on: boolean) => invoke<void>('sync_set_auto', { on }),
+
+  /** 手动立即同步。调用前先 flushPending()。 */
+  syncNow: () => invoke<SyncResult>('sync_now'),
+
+  /** 自动同步入口：未开启/未绑定/未到间隔时返回 null。 */
+  syncMaybe: () => invoke<SyncResult | null>('sync_maybe'),
+
+  /** 列出 notes-book/notes.json 的最近历史提交（从云端恢复用）。 */
+  syncListSnapshots: () => invoke<SnapshotInfo[]>('sync_list_snapshots'),
+
+  /** 用选中的历史版本覆盖本地并推回云端（调用前前端已 flushPending）。 */
+  syncRestoreSnapshot: (sha: string) =>
+    invoke<RestoreSnapshotResult>('sync_restore_snapshot', { sha }),
 }

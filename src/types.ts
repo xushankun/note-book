@@ -81,20 +81,6 @@ export interface BackupResult {
   integrityOk: boolean
 }
 
-/** 自动备份现状。与 Rust 的 `BackupStatus` 一一对应。 */
-export interface BackupStatus {
-  /** 备份目录（绝对路径） */
-  dir: string
-  /** 目录里的备份份数 */
-  count: number
-  /** 最新一份的绝对路径；一份都没有时为 null */
-  latestPath: string | null
-  latestName: string | null
-  latestSize: number | null
-  /** 文件修改时间（毫秒时间戳） */
-  latestAt: number | null
-}
-
 export interface RestoreResult {
   noteCount: number
   /** 恢复前自动生成的备份路径，出事能退回 */
@@ -201,3 +187,96 @@ export const EVENT_MAIN_HIDDEN = 'app://main-hidden'
 
 /** 贴纸要求在主窗打开某条。由后端 `show_note_in_main` 定向发给主窗。 */
 export const EVENT_OPEN_NOTE = 'app://open-note'
+
+/** ---------- GitHub 登录与同步 ---------- */
+
+export interface GithubUser {
+  login: string
+  id: number
+  name: string | null
+}
+
+export interface RepoRef {
+  owner: string
+  name: string
+  defaultBranch: string
+}
+
+export interface DeviceLogin {
+  userCode: string
+  verificationUri: string
+  expiresIn: number
+  interval: number
+}
+
+/** 正在等待浏览器授权的设备码（后端内存里保存，重开设置页可恢复等待界面）。 */
+export interface PendingLogin {
+  userCode: string
+  verificationUri: string
+  /** UTC 毫秒时间戳 */
+  expiresAt: number
+}
+
+export interface SyncStatus {
+  configured: boolean
+  clientIdFromConfig: boolean
+  loggedIn: boolean
+  user: GithubUser | null
+  repo: RepoRef | null
+  auto: boolean
+  syncing: boolean
+  lastSyncAt: number | null
+  lastResult: 'ok' | 'error' | null
+  lastError: string | null
+  lastMessage: string | null
+  pending: PendingLogin | null
+  noteCount: number
+}
+
+export interface SyncResult {
+  pulled: number
+  pushed: boolean
+  totalNotes: number
+  commit: string | null
+  message: string
+}
+
+/** 一次同步完成后广播给窗口的事件载荷。 */
+export interface SyncDone {
+  pulled: number
+  pushed: boolean
+  settingsChanged: boolean
+  message: string
+}
+
+/** 同步完成事件（主窗据此刷新列表/设置/当前便笺）。 */
+export const EVENT_SYNC_DONE = 'sync://done'
+
+/** 同步状态变化（含失败、绑定仓库），设置页据此刷新。 */
+export const EVENT_SYNC_STATUS = 'sync://status'
+
+/** GitHub 后台设备流登录的终态事件。 */
+export type GithubLoginEvent =
+  | { status: 'authorized'; user: GithubUser }
+  | { status: 'expired' }
+  | { status: 'denied' }
+  | { status: 'error'; message: string }
+
+export const EVENT_GITHUB_LOGIN = 'github://login'
+
+/** 一次涉及 notes-book/notes.json 的历史提交（从云端恢复用）。 */
+export interface SnapshotInfo {
+  sha: string
+  shortSha: string
+  message: string
+  dateMs: number
+}
+
+/** 从云端历史版本恢复的结果。 */
+export interface RestoreSnapshotResult {
+  /** 恢复前本地数据的自动备份路径 */
+  backupPath: string
+  noteCount: number
+  commit: string | null
+  message: string
+}

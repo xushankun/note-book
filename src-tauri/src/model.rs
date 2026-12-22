@@ -173,3 +173,188 @@ pub struct RestoreResult {
     /// 备份文件里原本的条数，用于和 note_count 对照
     pub source_count: i64,
 }
+
+/// 已登录的 GitHub 用户（只保留展示需要的字段；token 单独放凭据管理器）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubUser {
+    pub login: String,
+    pub id: i64,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// 绑定的私有同步仓库。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoRef {
+    pub owner: String,
+    pub name: String,
+    pub default_branch: String,
+}
+
+impl RepoRef {
+    pub fn full_name(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
+}
+
+/// 单个可同步配置字段的修改戳。合并时比较 (modified_at, device_id)。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Stamp {
+    #[serde(default)]
+    pub modified_at: i64,
+    #[serde(default)]
+    pub device_id: String,
+}
+
+/// 四个可同步配置字段各自的修改戳。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SettingsMeta {
+    pub theme: Stamp,
+    pub font_size: Stamp,
+    pub font_family: Stamp,
+    pub sidebar_width: Stamp,
+}
+
+/// 本机同步状态（存在 settings 表 key='sync'，不参与同步）。
+///
+/// 所有字段都带 serde default：老版本没有这个键、或以后加字段，
+/// 都不能让整份状态解析失败 —— 失败会退回默认值，等于把用户绑定的仓库忘掉。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SyncState {
+    /// 用户在设置页填的 OAuth App client_id（可选，本地状态）。
+    pub client_id: Option<String>,
+    pub user: Option<GithubUser>,
+    pub repo: Option<RepoRef>,
+    pub auto: bool,
+    pub last_sync_at: Option<i64>,
+    /// 最近一次尝试同步的时间（成功或失败都算），自动同步按它节流。
+    pub last_attempt_at: Option<i64>,
+    pub last_commit: Option<String>,
+    /// "ok" | "error"
+    pub last_result: Option<String>,
+    pub last_error: Option<String>,
+    /// 上次成功同步的结果文案（显示在设置页状态行）
+    pub last_message: Option<String>,
+    pub settings_meta: SettingsMeta,
+}
+
+impl Default for SyncState {
+    fn default() -> Self {
+        Self {
+            client_id: None,
+            user: None,
+            repo: None,
+            auto: true,
+            last_sync_at: None,
+            last_attempt_at: None,
+            last_commit: None,
+            last_result: None,
+            last_error: None,
+            last_message: None,
+            settings_meta: SettingsMeta::default(),
+        }
+    }
+}
+
+/// 设备流登录开始后返回给前端的码。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceLogin {
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: i64,
+    pub interval: i64,
+}
+
+/// 正在等待授权的设备码登录（重新打开设置页时据此恢复等待界面）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingLogin {
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_at: i64,
+}
+
+/// 设置页显示的同步状态。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStatus {
+    /// 是否已经有可用的 client_id（内置 / 环境变量 / 设置页填写）。
+    pub configured: bool,
+    /// client_id 是否来自构建或环境变量（是的话设置页不再显示输入框）。
+    pub client_id_from_config: bool,
+    pub logged_in: bool,
+    pub user: Option<GithubUser>,
+    pub repo: Option<RepoRef>,
+    pub auto: bool,
+    pub syncing: bool,
+    pub last_sync_at: Option<i64>,
+    pub last_result: Option<String>,
+    pub last_error: Option<String>,
+    /// 上次成功同步的结果文案
+    pub last_message: Option<String>,
+    /// 正在等待浏览器授权的设备码；null 表示当前没有进行中的登录
+    pub pending: Option<PendingLogin>,
+    pub note_count: i64,
+}
+
+/// 一次同步的结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResult {
+    /// 从远端合并进本地的便笺条数（新增 / 更新 / 删除）。
+    pub pulled: usize,
+    /// 是否向远端产生了新提交。
+    pub pushed: bool,
+    pub total_notes: usize,
+    pub commit: Option<String>,
+    pub message: String,
+}
+
+/// 同步快照里的一条便笺（含回收站状态与同步戳）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncNote {
+    pub id: String,
+    pub content: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+    /// 同步用的最后修改时间：任何会被同步的字段变更都会 bump 它。
+    #[serde(default)]
+    pub modified_at: i64,
+    /// 最后修改来自哪台设备（同一毫秒冲突时的确定性 tie-break）。
+    #[serde(default)]
+    pub device_id: String,
+}
+
+/// 已彻底删除便笺的墓碑：防止离线设备把已删便笺复活。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncTombstone {
+    pub id: String,
+    pub purged_at: i64,
+    #[serde(default)]
+    pub device_id: String,
+}
+
+/// 从云端历史版本恢复的结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSnapshotResult {
+    /// 恢复前本地数据的自动备份路径（.nbbackup）
+    pub backup_path: String,
+    pub note_count: usize,
+    pub commit: Option<String>,
+    pub message: String,
+}

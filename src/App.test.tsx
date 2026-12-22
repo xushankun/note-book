@@ -83,6 +83,29 @@ const api = vi.hoisted(() => ({
   // 批量整理（右键「多选」进入、底部操作条触发）
   deleteNotes: vi.fn(async () => 0),
   setColorMany: vi.fn(async () => 0),
+  // GitHub 同步：App 挂载后定时调 syncMaybe；设置抽屉里的 SyncSection 挂载时读状态。
+  syncMaybe: vi.fn(async () => null),
+  syncListSnapshots: vi.fn(async () => []),
+  syncRestoreSnapshot: vi.fn(),
+  githubStatus: vi.fn(async () => ({
+    configured: true,
+    clientIdFromConfig: false,
+    loggedIn: false,
+    user: null,
+    repo: null,
+    auto: true,
+    syncing: false,
+    lastSyncAt: null,
+    lastResult: null,
+    lastError: null,
+    lastMessage: null,
+    pending: null,
+    noteCount: 0,
+  })),
+  githubLoginStart: vi.fn(),
+  githubOpenLoginPage: vi.fn(),
+  githubLoginCancel: vi.fn(),
+  githubLogout: vi.fn(),
 }))
 vi.mock('./lib/api', () => ({ api }))
 

@@ -1252,6 +1252,125 @@ body.reordering .item { cursor: grabbing; }
 .text-input:focus { border-color: var(--accent); outline: none; }
 .text-input::placeholder { color: var(--text-3); }
 
+/* GitHub 同步区。只用现有令牌：错误提示沿用 --danger，列表行沿用面板底色。 */
+.sync-err {
+  margin: 6px 0 2px;
+  padding: 6px 9px;
+  border-radius: var(--r-2);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+/* 设备码需要被选中复制，用等宽 + 拉开字距；user-select: all 让一次点击选中整串 */
+.sync-code {
+  font-family: var(--font-mono, ui-monospace, 'Cascadia Code', Consolas, monospace);
+  font-size: 14px;
+  letter-spacing: 0.08em;
+  user-select: all;
+}
+
+.sync-note {
+  padding: 7px 10px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.6;
+  word-break: break-all;
+}
+
+.sync-repos {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.sync-repo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--dur-2) var(--ease-std);
+}
+
+.sync-repo:hover { border-color: var(--accent); }
+.sync-repo:disabled { opacity: 0.6; cursor: default; }
+
+/* 等待浏览器授权：设备码是大号等宽字，用户要照着它输入或粘贴 */
+.sync-wait {
+  padding: 10px 12px;
+  border-radius: var(--r-3);
+  background: var(--panel-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: center;
+  text-align: center;
+}
+
+.sync-wait-hint { font-size: 12px; color: var(--text-2); line-height: 1.5; }
+
+.sync-wait-code {
+  font-family: var(--font-mono, ui-monospace, 'Cascadia Code', Consolas, monospace);
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  color: var(--text);
+  user-select: all;
+  line-height: 1.3;
+}
+
+.sync-wait-meta { font-size: 12px; color: var(--text-2); }
+
+.sync-wait-tip { font-size: 11.5px; color: var(--text-3); line-height: 1.55; word-break: break-all; }
+
+/* 自动同步开关。只动 transform（见 README 视觉规范：可动画属性只允许 transform/opacity） */
+.switch {
+  position: relative;
+  width: 38px;
+  height: 22px;
+  flex: 0 0 auto;
+  padding: 0;
+  border: 1px solid var(--border-2);
+  border-radius: var(--r-pill);
+  background: var(--panel-2);
+  transition: background var(--dur-2) var(--ease-std), border-color var(--dur-2) var(--ease-std);
+}
+
+.switch.on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.switch:disabled { opacity: 0.6; }
+
+.switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--panel);
+  box-shadow: var(--shadow-sm);
+  transition: transform var(--dur-2) var(--ease-std);
+}
+
+.switch.on .switch-knob { transform: translateX(16px); }
+
 .seg { display: flex; gap: 1px; background: var(--panel-2); border-radius: var(--r-2); padding: 2px; }
 
 .seg button {
@@ -2090,4 +2209,3 @@ body.sticker-page {
 .foot-btn.danger:disabled { color: var(--text-3); }
 
 /* ---------- 使用统计 ---------- */
-

@@ -22,9 +22,23 @@ const api = vi.hoisted(() => ({
   exportAll: vi.fn(),
   backupDatabase: vi.fn(),
   restoreBackup: vi.fn(),
-  backupStatus: vi.fn(),
   appInfo: vi.fn(),
   revealDataDir: vi.fn(),
+  // GitHub 同步区挂载时会读状态
+  githubStatus: vi.fn(),
+  githubLoginStart: vi.fn(),
+  githubOpenLoginPage: vi.fn(),
+  githubLoginCancel: vi.fn(),
+  githubLogout: vi.fn(),
+  syncSetClientId: vi.fn(),
+  syncListRepos: vi.fn(),
+  syncCreateRepo: vi.fn(),
+  syncBindRepo: vi.fn(),
+  syncSetAuto: vi.fn(),
+  syncNow: vi.fn(),
+  syncMaybe: vi.fn(),
+  syncListSnapshots: vi.fn(),
+  syncRestoreSnapshot: vi.fn(),
   // 自导入字体
   listFonts: vi.fn(),
   importFont: vi.fn(),
@@ -140,13 +154,20 @@ beforeEach(() => {
   api.exportAll.mockReset().mockResolvedValue(12)
   api.backupDatabase.mockReset().mockResolvedValue({ path: 'D:/b.nbbackup', noteCount: 12, sizeBytes: 24 * 1024, integrityOk: true })
   api.restoreBackup.mockReset().mockResolvedValue({ noteCount: 12, autoBackup: 'D:/data/pre-restore.nbbackup' })
-  api.backupStatus.mockReset().mockResolvedValue({
-    dir: 'D:/data/backups',
-    count: 0,
-    latestPath: null,
-    latestName: null,
-    latestSize: null,
-    latestAt: null,
+  api.githubStatus.mockReset().mockResolvedValue({
+    configured: true,
+    clientIdFromConfig: false,
+    loggedIn: false,
+    user: null,
+    repo: null,
+    auto: true,
+    syncing: false,
+    lastSyncAt: null,
+    lastResult: null,
+    lastError: null,
+    lastMessage: null,
+    pending: null,
+    noteCount: 12,
   })
   api.appInfo.mockReset().mockResolvedValue(info())
   api.revealDataDir.mockReset().mockResolvedValue(undefined)
@@ -242,32 +263,6 @@ describe('SettingsDrawer 导出', () => {
   })
 })
 
-describe('SettingsDrawer 自动备份可见性', () => {
-  const withLatest = {
-    dir: 'D:/data/backups',
-    count: 3,
-    latestPath: 'D:/data/backups/notes-20261208-090000.nbbackup',
-    latestName: 'notes-20261208-090000.nbbackup',
-    latestSize: 20480,
-    latestAt: Date.now() - 2 * 3_600_000,
-  }
-
-  it('没有任何备份时说明它会自动做，不吓唬用户', async () => {
-    renderSettings()
-    await waitFor(() => expect(api.backupStatus).toHaveBeenCalled())
-    expect(screen.getByText(/启动后会自动备份一份/)).toBeTruthy()
-  })
-
-  /* v0.4.1 撤掉了「用最近备份恢复」。一条理由：它拿的是用户从没见过的
-     一份文件，点一下就把整库换掉，连文件名都看不清。真要恢复，下面
-     「从备份恢复」会让人自己选文件 —— 看得见拿的是哪一份。 */
-  it('有备份时只显示「多久以前 · 体积 · 份数」，不再提供一键恢复', async () => {
-    api.backupStatus.mockResolvedValue(withLatest)
-    renderSettings()
-    await waitFor(() => expect(screen.getByText(/2 小时前 · 20 KB · 共 3 份/)).toBeTruthy())
-    expect(screen.queryByText('用最近备份恢复')).toBeNull()
-  })
-})
 describe('SettingsDrawer 整库备份', () => {
   it('默认文件名带时间戳与 .nbbackup 后缀', async () => {
     renderSettings()
