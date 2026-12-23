@@ -47,7 +47,7 @@ export interface ActiveNoteSyncOptions {
   /** 主窗当前正在看的便笺。null = 没选中任何一条。 */
   currentId: string | null
   /** 把未落盘的正文立刻写回库。由 useAutosave 提供。 */
-  flush: () => Promise<void>
+  flush: () => Promise<boolean>
   /** 编辑器里此刻的正文。用来判断是否需要重载，**不是**用来落盘的。 */
   getDraft: () => string
   /** 库里的正文与编辑器不一致时回调（主窗隐藏期间被贴纸改过）。 */
@@ -123,8 +123,9 @@ export function useActiveNoteSync({
         // 先落盘，再放开写入权。顺序反了就是一个新的覆盖窗口。
         //
         // 落盘失败也必须继续解锁：`useAutosave.flush` 自己会重试并把任务
-        // 放回队列，而这里若因为一次异常就跳过解锁，那张贴纸会被永久锁死
-        // （后端虽有 2 秒兜底，但不该把正确性押在兜底上）。
+        // 放回队列（现在它以 `false` 报告失败，不再抛异常；这里的 catch 是
+        // 给旧调用方/意外异常留的退路）。若因为一次失败就跳过解锁，那张贴纸
+        // 会被永久锁死（后端虽有 2 秒兜底，但不该把正确性押在兜底上）。
         // 捕获而不外抛还有第二个理由：未处理的 rejection 会让整个测试进程
         // 变成「全绿 + 1 个 error」—— 那是最容易被忽略的失败形态。
         try {

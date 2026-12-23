@@ -44,7 +44,7 @@ interface Props {
    * 卡住会留下一个正在覆盖 exe 的半成品状态，比丢最后几百毫秒更糟。
    * 与托盘「退出应用」的处理不同：那条路失败时是要拦住退出的（见 App.tsx）。
    */
-  flushPending: () => Promise<void>
+  flushPending: () => Promise<boolean>
 }
 
 type Phase =
@@ -276,6 +276,8 @@ export function UpdateSection({ store, currentVersion, flushPending }: Props) {
 
           // 退出前先落盘。安装器已经在跑，这里失败也照退（原因见 Props 注释）。
           try {
+            // 返回值是 false（重试耗尽）也不拦：安装器已经在覆盖 exe，
+            // 卡住会留下半成品。与托盘退出的闸门不同，这条路径按既有设计放行。
             await flushPending()
           } catch {
             /* 落盘失败不影响退出：安装器正在覆盖 exe，卡住更糟 */

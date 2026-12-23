@@ -22,15 +22,19 @@ interface Props {
   /**
    * 把防抖队列里还没落盘的内容冲出去。**所有会丢数据的动作前都要调它。**
    *
-   * 目前两处：
+   * 目前三处：
    *  1. 恢复备份（`restore_backup` 是整个 notes.db 文件替换、不做合并，
    *     防抖未到点的那段文字连「恢复前自动备份」都不包含，丢了找不回来）；
-   *  2. 安装更新后退出进程（`exit_app` 直接结束，内存里的内容随之消失）。
+   *  2. 安装更新后退出进程（`exit_app` 直接结束，内存里的内容随之消失）；
+   *  3. 同步区（立即同步 / 从云端恢复）。
+   *
+   * 返回 `false` 表示重试耗尽、内容仍留在 pending 里 —— 会覆盖本地数据的
+   * 调用方必须中止并向用户说明原因，不能当没看见继续。
    *
    * 由 App 注入（autosave 在 App 里创建，不在 store 里），
    * 测试传一个 spy 就能验证它确实在这些动作**之前**被调用过。
    */
-  flushPending: () => Promise<void>
+  flushPending: () => Promise<boolean>
 }
 
 export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Props) {
@@ -158,7 +162,12 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
 
       // 必须在 restoreBackup 之前：它一执行就把整个库换掉了。
       // 放在确认之后、覆盖之前 —— 取消时不必打扰落盘队列。
-      await flushPending()
+      // flushPending 返回 false = 重试耗尽、内容还留在队列里；此时继续就是
+      // 拿旧库覆盖掉用户刚写的字（连自动备份都不包含它），必须中止并告知。
+      if (!(await flushPending())) {
+        actions.toast('恢复已取消', '当前内容还没写进磁盘，请稍后重试')
+        return
+      }
 
       const r = await api.restoreBackup(path)
       const info = await api.appInfo()
@@ -310,7 +319,15 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
         </div>
       </div>
 
-      <SyncSection store={store} flushPending={flushPending} />
+      {/* SyncSection 的参数契约仍是 Promise<void>（它用 run() 的 catch 展示错误）。
+          这里把 flush 的 false 翻成异常，让「立即同步 / 从云端恢复」在未落盘时
+          同样中止并显示原因 —— 尤其云端恢复会覆盖本地库，不能继续。 */}
+      <SyncSection
+        store={store}
+        flushPending={async () => {
+          if (!(await flushPending())) throw new Error('当前内容还没写进磁盘，请稍后重试')
+        }}
+      />
 
       <div className="sec">
         {/* 快捷键是「查一次就记住」的参考信息，不属于每天都改的设置。

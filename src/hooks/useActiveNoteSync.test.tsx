@@ -70,8 +70,8 @@ function fire(event: string, payload: unknown = undefined) {
 
 /** 把 flush 做成手动控制的 Promise，用来制造「隐藏还在落盘时又显示」的竞态。 */
 function deferred() {
-  let resolve!: () => void
-  const promise = new Promise<void>((r) => {
+  let resolve!: (saved: boolean) => void
+  const promise = new Promise<boolean>((r) => {
     resolve = r
   })
   return { promise, resolve }
@@ -79,7 +79,7 @@ function deferred() {
 
 const opts = (over: Partial<Parameters<typeof useActiveNoteSync>[0]> = {}) => ({
   currentId: 'n1',
-  flush: vi.fn(async () => {}),
+  flush: vi.fn(async () => true),
   getDraft: () => '- [ ] 买牛奶',
   onExternalChange: vi.fn(),
   ...over,
@@ -122,6 +122,7 @@ describe('useActiveNoteSync 主窗隐藏', () => {
     const calls: string[] = []
     const flush = vi.fn(async () => {
       calls.push('flush')
+      return true
     })
     // mockImplementation 的形参类型必须与 vi.fn 的推断一致（这里是无参签名），
     // 所以用 unknown 接住再转窄 —— 断言的是运行时收到的值，不是类型。
@@ -141,7 +142,20 @@ describe('useActiveNoteSync 主窗隐藏', () => {
     expect(calls).toEqual(['flush', 'active:null'])
   })
 
-  it('落盘失败也要解锁（宁可放开，不能锁死）', async () => {
+  it('flush 返回 false（重试耗尽）也要解锁（宁可放开，不能锁死）', async () => {
+    const flush = vi.fn(async () => false)
+    renderHook(() => useActiveNoteSync(opts({ flush })))
+    await waitFor(() => expect(api.setActiveNote).toHaveBeenCalledWith('n1'))
+    api.setActiveNote.mockClear()
+
+    fire('app://main-hidden')
+
+    // 关键：异常不能把解锁一起吞掉。锁死的贴纸比一次读不到的便笺难受得多。
+    await waitFor(() => expect(api.setActiveNote).toHaveBeenCalledWith(null))
+    expect(flush).toHaveBeenCalled()
+  })
+
+  it('flush 抛异常（旧调用方/意外）也照样解锁，不能让贴纸锁死', async () => {
     const flush = vi.fn(async () => {
       throw new Error('写盘失败')
     })
@@ -151,7 +165,6 @@ describe('useActiveNoteSync 主窗隐藏', () => {
 
     fire('app://main-hidden')
 
-    // 关键：异常不能把解锁一起吞掉。锁死的贴纸比一次读不到的便笺难受得多。
     await waitFor(() => expect(api.setActiveNote).toHaveBeenCalledWith(null))
     expect(flush).toHaveBeenCalled()
   })
@@ -174,7 +187,7 @@ describe('useActiveNoteSync 主窗隐藏', () => {
 
     // 现在那次迟到的 flush 才结束 —— 它必须**放弃**解锁
     await act(async () => {
-      gate.resolve()
+      gate.resolve(true)
       await gate.promise
     })
 

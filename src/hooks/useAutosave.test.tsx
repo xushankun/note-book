@@ -196,10 +196,12 @@ describe('useAutosave', () => {
     const { result } = renderHook(() => useAutosave(store, 'n1'))
 
     act(() => result.current.onChange('马上要走'))
+    let ok: boolean | undefined
     await act(async () => {
-      await result.current.flush()
+      ok = await result.current.flush()
     })
 
+    expect(ok).toBe(true)
     expect(saveNote).toHaveBeenCalledWith('n1', '马上要走')
   })
 
@@ -207,10 +209,64 @@ describe('useAutosave', () => {
     const { store } = fakeStore()
     const { result } = renderHook(() => useAutosave(store, 'n1'))
 
+    let ok: boolean | undefined
     await act(async () => {
-      await result.current.flush()
+      ok = await result.current.flush()
     })
     expect(saveNote).not.toHaveBeenCalled()
+    // 本来就没有待写内容 —— 调用方可以放心继续
+    expect(ok).toBe(true)
+  })
+
+  it('保存失败重试耗尽后 flush() 返回 false，内容仍在 pending，恢复后能再落盘', async () => {
+    const { store, calls } = fakeStore()
+    saveNote.mockRejectedValue(new Error('磁盘满'))
+    const { result } = renderHook(() => useAutosave(store, 'n1'))
+
+    act(() => result.current.onChange('不能丢的字'))
+
+    let ok: boolean | undefined
+    await act(async () => {
+      const flushing = result.current.flush()
+      // flush 会立即发起第一次尝试，之后两次重试靠 300ms / 600ms 退避
+      await vi.advanceTimersByTimeAsync(1000)
+      ok = await flushing
+    })
+
+    expect(ok).toBe(false)
+    expect(calls.saveState.at(-1)?.[0]).toBe('fail')
+    expect(result.current.isDirty()).toBe(true)
+    // 三次尝试都是同一份内容，没有因失败被清空
+    expect(saveNote).toHaveBeenCalledTimes(3)
+    expect(saveNote).toHaveBeenLastCalledWith('n1', '不能丢的字')
+
+    // 磁盘恢复后不用等自动重试计时器：再 flush 一次就能把原内容落盘
+    saveNote.mockReset().mockResolvedValue(true)
+    let ok2: boolean | undefined
+    await act(async () => {
+      ok2 = await result.current.flush()
+    })
+    expect(ok2).toBe(true)
+    expect(saveNote).toHaveBeenCalledWith('n1', '不能丢的字')
+    expect(result.current.isDirty()).toBe(false)
+  })
+
+  it('保存进行中再调 flush：两个调用都等同一轮，失败时都返回 false', async () => {
+    const { store } = fakeStore()
+    saveNote.mockRejectedValue(new Error('磁盘满'))
+    const { result } = renderHook(() => useAutosave(store, 'n1'))
+
+    act(() => result.current.onChange('重要内容'))
+
+    await act(async () => {
+      const first = result.current.flush()
+      const second = result.current.flush()
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(await first).toBe(false)
+      expect(await second).toBe(false)
+    })
+    expect(result.current.isDirty()).toBe(true)
+    expect(saveNote).toHaveBeenCalledTimes(3)
   })
 
   it('保存期间继续输入的内容不会被丢弃，同一轮循环里补写', async () => {

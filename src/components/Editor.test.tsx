@@ -46,7 +46,7 @@ function fakeStore(current: Note | null): Store {
 function fakeAutosave(): Autosave & { onChange: ReturnType<typeof vi.fn>; flush: ReturnType<typeof vi.fn> } {
   return {
     onChange: vi.fn(),
-    flush: vi.fn().mockResolvedValue(undefined),
+    flush: vi.fn().mockResolvedValue(true),
     isDirty: () => false,
   } as unknown as Autosave & { onChange: ReturnType<typeof vi.fn>; flush: ReturnType<typeof vi.fn> }
 }

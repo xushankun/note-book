@@ -103,7 +103,19 @@ export default function App() {
     if (state.loading || state.fatal) return
     const list = state.notes
     if (list.length === 0) {
-      if (state.current) actions.setCurrent(null)
+      if (!state.current) return
+      // 清空编辑区也是一次「切走」：pending 还在就清掉正文，用户会以为内容没了。
+      void (async () => {
+        try {
+          if (!(await autosave.flush())) {
+            actions.toast('切换已取消', '当前内容还没写进磁盘，请稍后重试')
+            return
+          }
+          actions.setCurrent(null)
+        } catch {
+          /* 切换失败不打断搜索 */
+        }
+      })()
       return
     }
     const stillThere = state.current && list.some((n) => n.id === state.current?.id)
@@ -112,7 +124,11 @@ export default function App() {
     if (!first) return
     void (async () => {
       try {
-        await autosave.flush()
+        // 自动跟随列表切换同样会丢未落盘内容：flush 失败就停在原地并提示。
+        if (!(await autosave.flush())) {
+          actions.toast('切换已取消', '当前内容还没写进磁盘，请稍后重试')
+          return
+        }
         const note = await api.getNote(first.id)
         actions.setCurrent(note)
       } catch {
@@ -128,7 +144,12 @@ export default function App() {
     async (id: string) => {
       if (id === currentId) return
       perfMark('switch:start')
-      await autosave.flush()
+      // 没落盘就切走，等于把刚打的字留在旧便笺的 pending 里、界面却已换了一条。
+      // flush 报 false（重试耗尽）必须中止切换，而不是继续。
+      if (!(await autosave.flush())) {
+        actions.toast('切换已取消', '当前内容还没写进磁盘，请稍后重试')
+        return
+      }
 
       // 切走前把「开了白纸但一个字没写」的草稿清掉。
       //
@@ -292,6 +313,11 @@ export default function App() {
    */
   const createNew = useCallback(async () => {
     try {
+      // 新建会立刻切到新便笺；与 select 同一条底线：先确认旧内容已经落盘。
+      if (!(await autosave.flush())) {
+        actions.toast('新建已取消', '当前内容还没写进磁盘，请稍后重试')
+        return
+      }
       // allowEmpty: 新建就是要一条空白便笺 —— 不给 true 的话后端会
       // 以「内容为空」拒绝，这个快捷键从上线起一直是坏的。
       const n = await api.createNote('', null, true)
@@ -302,7 +328,7 @@ export default function App() {
     } catch (err) {
       actions.toast('新建失败', String(err))
     }
-  }, [actions])
+  }, [actions, autosave])
 
   /* ---------- 删除 / 撤销 ---------- */
   const { doDelete, undoDelete } = useNoteDeletion(store, autosave.flush, currentId, select)
@@ -351,7 +377,11 @@ export default function App() {
     const ids = pickedIds()
     if (ids.length === 0) return
     try {
-      await autosave.flush()
+      // flush 失败还继续删，等于把没落盘的最后一段直接送进回收站（历史版本也没有它）。
+      if (!(await autosave.flush())) {
+        actions.toast('批量删除已取消', '当前内容还没写进磁盘，请稍后重试')
+        return
+      }
       const moved = await api.deleteNotes(ids)
       selection.exit()
       // 当前正在看的那条被删了，右侧要清空 —— 否则用户对着一张已进回收站的
@@ -488,7 +518,7 @@ export default function App() {
   /* ---------- 托盘事件 ---------- */
   // 退出前落盘、失败则取消退出；「记一条」打开浮层。逻辑在 useTrayEvents（有单测）。
   const openCapture = useCallback(() => setCapture(true), [])
-  useTrayEvents(store, autosave.flush, openCapture)
+  useTrayEvents(store, autosave, openCapture)
 
   /* ---------- 关窗前落盘 ----------
    * 窗口位置/尺寸的持久化由 Rust 侧 on_window_event 负责（客户区口径），
@@ -497,7 +527,12 @@ export default function App() {
     const win = getCurrentWindow()
     const un = win.onCloseRequested(async (e) => {
       e.preventDefault()
-      await autosave.flush()
+      // 收进托盘前没落盘：别让窗口消失，那会让用户以为已经安全保存。
+      // 磁盘满这类问题应当当场看见；托盘退出那条路另有自己的闸门。
+      if (!(await autosave.flush())) {
+        actions.toast('已取消关闭', '当前内容还没写进磁盘，请稍后重试')
+        return
+      }
       // 走命令而不是 win.hide()：隐藏之后要让贴纸知道「主窗不在了」。
       // 直接 hide 的话，WebView2 不会触发 visibilitychange，
       // 贴纸会永远停在「主窗正在编辑」的只读态。见 api.hideMainWindow 的注释。
@@ -506,7 +541,7 @@ export default function App() {
     return () => {
       void un.then((f) => f())
     }
-  }, [autosave])
+  }, [actions, autosave])
 
   /* ---------- 渲染 ---------- */
   if (state.fatal) {

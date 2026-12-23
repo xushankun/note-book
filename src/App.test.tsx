@@ -21,7 +21,7 @@ const h = vi.hoisted(() => ({
   store: null as unknown,
   autosave: {
     onChange: vi.fn(),
-    flush: vi.fn().mockResolvedValue(undefined),
+    flush: vi.fn().mockResolvedValue(true),
     isDirty: vi.fn(() => false),
   },
 }))
@@ -292,8 +292,9 @@ function setStore(o: StoreOpts = {}) {
 }
 
 beforeEach(() => {
-  h.autosave.flush.mockReset().mockResolvedValue(undefined)
+  h.autosave.flush.mockReset().mockResolvedValue(true)
   h.autosave.onChange.mockReset()
+  h.autosave.isDirty.mockReset().mockReturnValue(false)
   tauri.captured = null
   tauri.handlers = {}
   tauri.closeHandler = null
@@ -305,6 +306,8 @@ beforeEach(() => {
   tauri.listen.mockReset().mockResolvedValue(() => {})
   tauri.onCloseRequested.mockReset().mockResolvedValue(() => {})
   tauri.hide.mockReset().mockResolvedValue(undefined)
+  tauri.show.mockReset().mockResolvedValue(undefined)
+  tauri.setFocus.mockReset().mockResolvedValue(undefined)
   tauri.isMaximized.mockReset().mockResolvedValue(false)
   tauri.onResized.mockReset().mockReturnValue(Promise.resolve(() => {}))
 
@@ -331,6 +334,10 @@ beforeEach(() => {
   api.importFiles.mockReset().mockResolvedValue({ imported: [], errors: [] })
   api.restoreBackup.mockReset().mockResolvedValue({ noteCount: 3, autoBackup: 'D:/data/pre.nbbackup' })
   api.exitApp.mockReset().mockResolvedValue(undefined)
+  // 这两个在用例之间会残留调用记录：断言 not.toHaveBeenCalled 时必须从零开始
+  api.hideMainWindow.mockReset().mockResolvedValue(undefined)
+  api.deleteNotes.mockReset().mockResolvedValue(0)
+  api.setColorMany.mockReset().mockResolvedValue(0)
   // 保存框默认返回"用户取消"。不 reset 的话上一个用例
   // mockResolvedValue 的路径会漏到下一个用例里。
   dialog.save.mockReset().mockResolvedValue(undefined)
@@ -409,6 +416,18 @@ describe('App 快捷键', () => {
     // 漏传就会退回后端的「内容为空，不创建便笺」。曾因此坏过一个版本。
     await waitFor(() => expect(api.createNote).toHaveBeenCalledWith('', null, true))
     await waitFor(() => expect(actions.setCurrent).toHaveBeenCalled())
+  })
+
+  it('Ctrl+N 前 flush 返回 false 时取消新建并提示，不创建空白便笺', async () => {
+    h.autosave.flush.mockResolvedValue(false)
+    const { actions } = setStore({ notes: [summary('n1')], current: note('n1') })
+    render(<App />)
+
+    fireEvent.keyDown(window, { key: 'n', ctrlKey: true })
+
+    await waitFor(() => expect(actions.toast).toHaveBeenCalledWith('新建已取消', expect.any(String)))
+    expect(api.createNote).not.toHaveBeenCalled()
+    expect(actions.setCurrent).not.toHaveBeenCalled()
   })
 
   it('Ctrl+N 失败要 toast「新建失败」', async () => {
@@ -758,6 +777,7 @@ describe('App 删除与撤销', () => {
     const order: string[] = []
     h.autosave.flush.mockImplementation(async () => {
       order.push('flush')
+      return true
     })
     api.deleteNote.mockImplementation(async () => {
       order.push('delete')
@@ -853,6 +873,23 @@ describe('App 选中与搜索跟随', () => {
     expect(actions.setSwitching).toHaveBeenCalledWith(false)
   })
 
+  it('flush 返回 false 时中止切换并提示，不加载目标便笺', async () => {
+    // 真实 useAutosave.flush 失败时返回 false 而不是抛异常：若 select 不看
+    // 返回值，就会把没落盘的内容留在旧便笺的 pending 里、界面却换了一条。
+    h.autosave.flush.mockResolvedValue(false)
+    const { actions } = setStore({
+      current: note('n1'),
+      notes: [summary('n1', { title: '甲' }), summary('n2', { title: '乙' })],
+    })
+    render(<App />)
+
+    fireEvent.click(screen.getByText('乙'))
+
+    await waitFor(() => expect(actions.toast).toHaveBeenCalledWith('切换已取消', expect.any(String)))
+    expect(api.getNote).not.toHaveBeenCalledWith('n2')
+    expect(actions.setSwitching).not.toHaveBeenCalledWith(true)
+  })
+
   it('点当前这条不重复加载', async () => {
     setStore({ current: note('n1'), notes: [summary('n1', { title: '甲' })] })
     render(<App />)
@@ -893,6 +930,15 @@ describe('App 选中与搜索跟随', () => {
     await waitFor(() => expect(actions.setCurrent).toHaveBeenCalledWith(null))
   })
 
+  it('搜索结果为空但 flush 返回 false 时不清空编辑区，并提示原因', async () => {
+    h.autosave.flush.mockResolvedValue(false)
+    const { actions } = setStore({ current: note('n1'), notes: [], query: '找不到' })
+    render(<App />)
+
+    await waitFor(() => expect(actions.toast).toHaveBeenCalledWith('切换已取消', expect.any(String)))
+    expect(actions.setCurrent).not.toHaveBeenCalled()
+  })
+
   it('当前便笺仍在结果里时不动（用户点选后别被强行拉回）', () => {
     const { actions } = setStore({
       current: note('n1'),
@@ -926,6 +972,16 @@ describe('App 选中与搜索跟随', () => {
 
     await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('fresh'))
     expect(actions.setCurrent).toHaveBeenCalled()
+  })
+
+  it('列表变化触发自动跟随切换时，flush 失败也中止并提示', async () => {
+    h.autosave.flush.mockResolvedValue(false)
+    const { actions } = setStore({ notes: [summary('n1')], current: note('n9') })
+    render(<App />)
+
+    await waitFor(() => expect(actions.toast).toHaveBeenCalledWith('切换已取消', expect.any(String)))
+    expect(api.getNote).not.toHaveBeenCalled()
+    expect(actions.setCurrent).not.toHaveBeenCalled()
   })
 
   it('只是内容变了、id 没变时不动（避免打字过程中被重置）', async () => {
@@ -1111,6 +1167,7 @@ describe('App 右键菜单与抽屉', () => {
     const order: string[] = []
     h.autosave.flush.mockImplementation(async () => {
       order.push('flush')
+      return true
     })
     api.restoreBackup.mockImplementation(async () => {
       order.push('restore')
@@ -1136,6 +1193,21 @@ describe('App 右键菜单与抽屉', () => {
     yes.mockRestore()
   })
 
+  it('「从备份恢复」时 flush 返回 false 则不调 restoreBackup 并提示', async () => {
+    h.autosave.flush.mockResolvedValue(false)
+    const yes = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    dialog.open.mockResolvedValue('D:/data/x.nbbackup')
+    const { actions } = setStore({ notes: [summary('n1')], current: note('n1') })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('设置'))
+    fireEvent.click(await screen.findByText('从备份恢复'))
+
+    await waitFor(() => expect(actions.toast).toHaveBeenCalledWith('恢复已取消', expect.any(String)))
+    expect(api.restoreBackup).not.toHaveBeenCalled()
+    yes.mockRestore()
+  })
+
   it('点回收站能打开回收站抽屉', async () => {
     setStore({ notes: [summary('n1')] })
     render(<App />)
@@ -1153,6 +1225,7 @@ describe('App 托盘与关窗', () => {
     const order: string[] = []
     h.autosave.flush.mockImplementation(async () => {
       order.push('flush')
+      return true
     })
     api.exitApp.mockImplementation(async () => {
       order.push('exit')
@@ -1167,10 +1240,11 @@ describe('App 托盘与关窗', () => {
     expect(order).toEqual(['flush', 'exit'])
   })
 
-  it('落盘失败时不退出，把窗口叫回来并提示', async () => {
-    // PRD FR-13.6：落盘失败要阻止退出。宁可让用户再点一次，
-    // 也不能在他不知情的情况下把内容丢掉。
-    h.autosave.flush.mockRejectedValue(new Error('磁盘已满'))
+  it('flush 返回 false（保存失败重试耗尽）时不退出，把窗口叫回来并提示', async () => {
+    // PRD FR-13.6：落盘失败要阻止退出。真实 useAutosave.flush 失败时不是抛异常，
+    // 而是返回 false —— 只靠 catch 的旧写法在这里会照样 exitApp，把内容一起带走。
+    h.autosave.flush.mockResolvedValue(false)
+    h.autosave.isDirty.mockReturnValue(true)
     const { actions } = setStore()
     render(<App />)
 
@@ -1181,6 +1255,19 @@ describe('App 托盘与关窗', () => {
     expect(api.exitApp).not.toHaveBeenCalled()
     expect(tauri.show).toHaveBeenCalled()
     expect(tauri.setFocus).toHaveBeenCalled()
+  })
+
+  it('flush 抛异常的旧语义也仍取消退出（保留 catch 路径）', async () => {
+    h.autosave.flush.mockRejectedValue(new Error('磁盘已满'))
+    const { actions } = setStore()
+    render(<App />)
+
+    await waitFor(() => expect(tauri.handlers['tray://quit-requested']).toBeTypeOf('function'))
+    act(() => tauri.handlers['tray://quit-requested']?.())
+
+    await waitFor(() => expect(actions.toast).toHaveBeenCalledWith(expect.stringContaining('已取消退出'), expect.anything()))
+    expect(api.exitApp).not.toHaveBeenCalled()
+    expect(tauri.show).toHaveBeenCalled()
   })
 
   it('托盘「记一条」事件会打开快速记录浮层', async () => {
@@ -1209,6 +1296,21 @@ describe('App 托盘与关窗', () => {
     // 只有它能通知贴纸解锁。这条是「贴纸永远只读」那个 bug 的回归钉子。
     expect(api.hideMainWindow).toHaveBeenCalled()
     expect(tauri.hide).not.toHaveBeenCalled()
+  })
+
+  it('关窗收进托盘前 flush 返回 false 则不隐藏窗口，并提示原因', async () => {
+    h.autosave.flush.mockResolvedValue(false)
+    const { actions } = setStore()
+    render(<App />)
+
+    const prevented = vi.fn()
+    await act(async () => {
+      await tauri.closeHandler?.({ preventDefault: prevented })
+    })
+
+    expect(prevented).toHaveBeenCalled()
+    expect(api.hideMainWindow).not.toHaveBeenCalled()
+    expect(actions.toast).toHaveBeenCalledWith('已取消关闭', expect.any(String))
   })
 })
 
@@ -1475,5 +1577,24 @@ describe('App 批量整理', () => {
 
     // 出现的是批量确认，单条删除的 confirmDel 不应该被触发
     await waitFor(() => expect(screen.getByText(/删除选中的/)).toBeTruthy())
+  })
+
+  it('批量删除前 flush 返回 false 时中止，不发 deleteNotes 也不退出选择模式', async () => {
+    h.autosave.flush.mockResolvedValue(false)
+    api.deleteNotes.mockResolvedValue(2)
+    const { actions } = setStore({ notes: [summary('n1'), summary('n2')], current: note('n1') })
+    const { container } = render(<App />)
+
+    await enterSelection(container, '标题')
+    fireEvent.click(screen.getByText('全选'))
+    fireEvent.click(screen.getByTitle('移到回收站（可恢复）'))
+    await waitFor(() => expect(screen.getByText(/删除选中的 2 条/)).toBeTruthy())
+
+    const confirm = container.querySelector('.confirm') as HTMLElement
+    fireEvent.click(within(confirm).getByText('删除'))
+
+    await waitFor(() => expect(actions.toast).toHaveBeenCalledWith('批量删除已取消', expect.any(String)))
+    expect(api.deleteNotes).not.toHaveBeenCalled()
+    expect(screen.getByText('已选 2 条')).toBeTruthy()
   })
 })

@@ -74,7 +74,7 @@ const pending = (over: Partial<PendingUpdate> = {}): PendingUpdate => ({
 
 function renderSection(
   current = '0.1.1',
-  flushPending: () => Promise<void> = vi.fn().mockResolvedValue(undefined),
+  flushPending: () => Promise<boolean> = vi.fn().mockResolvedValue(true),
 ) {
   const { store, toasts } = fakeStore()
   const r = render(
@@ -343,6 +343,7 @@ describe('UpdateSection 待安装', () => {
     const order: string[] = []
     const flushPending = vi.fn().mockImplementation(async () => {
       order.push('flush')
+      return true
     })
     api.pendingUpdate.mockResolvedValue(pending())
     renderSection('0.1.1', flushPending)
@@ -362,6 +363,20 @@ describe('UpdateSection 待安装', () => {
 
   it('落盘失败也照样退出 —— 安装器已在覆盖 exe，卡住更糟', async () => {
     const flushPending = vi.fn().mockRejectedValue(new Error('磁盘已满'))
+    api.pendingUpdate.mockResolvedValue(pending())
+    renderSection('0.1.1', flushPending)
+    await waitFor(() => expect(screen.getByText('立即更新')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('立即更新'))
+
+    await waitFor(() => expect(api.quitForUpdate).toHaveBeenCalled(), {
+      timeout: QUIT_DELAY_MS + 1500,
+    })
+    expect(flushPending).toHaveBeenCalled()
+  })
+
+  it('flush 返回 false（重试耗尽）也照样退出 —— 安装器已在覆盖 exe，不能卡住', async () => {
+    const flushPending = vi.fn().mockResolvedValue(false)
     api.pendingUpdate.mockResolvedValue(pending())
     renderSection('0.1.1', flushPending)
     await waitFor(() => expect(screen.getByText('立即更新')).toBeTruthy())
@@ -516,7 +531,7 @@ describe('UpdateSection 边界', () => {
       <UpdateSection
         store={store}
         currentVersion={null}
-        flushPending={vi.fn().mockResolvedValue(undefined)}
+        flushPending={vi.fn().mockResolvedValue(true)}
       />,
     )
     expect(screen.getByText('—')).toBeTruthy()

@@ -65,6 +65,7 @@ describe('useNoteDeletion', () => {
     const seq: string[] = []
     const flush = async () => {
       seq.push('flush')
+      return true
     }
     deleteNote.mockImplementation(async () => {
       seq.push('delete')
@@ -79,7 +80,7 @@ describe('useNoteDeletion', () => {
 
   it('删掉正在看的那条时，自动切到下一条', async () => {
     const { store, calls } = fakeStore({ notes: [row('n1'), row('n2')], undo: null })
-    const { result } = renderHook(() => useNoteDeletion(store, async () => {}, 'n1', async () => {}))
+    const { result } = renderHook(() => useNoteDeletion(store, async () => true, 'n1', async () => {}))
 
     await act(() => result.current.doDelete('n1', '第一条'))
 
@@ -90,7 +91,7 @@ describe('useNoteDeletion', () => {
 
   it('删掉最后一条时清空编辑区，而不是留着旧 id', async () => {
     const { store, calls } = fakeStore({ notes: [row('n1')], undo: null })
-    const { result } = renderHook(() => useNoteDeletion(store, async () => {}, 'n1', async () => {}))
+    const { result } = renderHook(() => useNoteDeletion(store, async () => true, 'n1', async () => {}))
 
     await act(() => result.current.doDelete('n1', '唯一一条'))
 
@@ -101,17 +102,44 @@ describe('useNoteDeletion', () => {
   it('删除失败只提示，不把异常抛给调用方', async () => {
     deleteNote.mockRejectedValue(new Error('文件被锁'))
     const { store, calls } = fakeStore({ notes: [row('n1')], undo: null })
-    const { result } = renderHook(() => useNoteDeletion(store, async () => {}, 'n1', async () => {}))
+    const { result } = renderHook(() => useNoteDeletion(store, async () => true, 'n1', async () => {}))
 
     await act(() => result.current.doDelete('n1', '第一条'))
 
     expect(calls.toasts[0]?.[0]).toBe('删除失败')
   })
 
+  it('flush 返回 false 时中止删除，不把没落盘的内容送进回收站', async () => {
+    const { store, calls } = fakeStore({ notes: [row('n1'), row('n2')], undo: null })
+    const flush = vi.fn(async () => false)
+    const { result } = renderHook(() => useNoteDeletion(store, flush, 'n2', async () => {}))
+
+    await act(() => result.current.doDelete('n1', '第一条'))
+
+    expect(flush).toHaveBeenCalled()
+    expect(deleteNote).not.toHaveBeenCalled()
+    expect(calls.undo).toHaveLength(0)
+    expect(calls.reload).toBe(0)
+    expect(String(calls.toasts[0]?.[0])).toContain('删除已取消')
+  })
+
+  it('flush 抛异常时也不继续删除（旧语义），走删除失败提示', async () => {
+    const { store, calls } = fakeStore({ notes: [row('n1')], undo: null })
+    const flush = vi.fn(async () => {
+      throw new Error('磁盘已满')
+    })
+    const { result } = renderHook(() => useNoteDeletion(store, flush, 'n1', async () => {}))
+
+    await act(() => result.current.doDelete('n1', '第一条'))
+
+    expect(deleteNote).not.toHaveBeenCalled()
+    expect(calls.toasts[0]?.[0]).toBe('删除失败')
+  })
+
   it('撤销会恢复、刷新并重新选中那一条', async () => {
     const select = vi.fn().mockResolvedValue(undefined)
     const { store, calls } = fakeStore({ notes: [], undo: { id: 'n1', title: '第一条' } })
-    const { result } = renderHook(() => useNoteDeletion(store, async () => {}, null, select))
+    const { result } = renderHook(() => useNoteDeletion(store, async () => true, null, select))
 
     await act(() => result.current.undoDelete())
 
@@ -123,7 +151,7 @@ describe('useNoteDeletion', () => {
 
   it('没有可撤销的东西时什么都不做', async () => {
     const { store } = fakeStore({ notes: [], undo: null })
-    const { result } = renderHook(() => useNoteDeletion(store, async () => {}, null, async () => {}))
+    const { result } = renderHook(() => useNoteDeletion(store, async () => true, null, async () => {}))
 
     await act(() => result.current.undoDelete())
 

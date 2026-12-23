@@ -17,7 +17,7 @@ import type { Store } from './useStore'
 
 export function useNoteDeletion(
   store: Store,
-  flush: () => Promise<void>,
+  flush: () => Promise<boolean>,
   currentId: string | null,
   select: (id: string) => Promise<void>,
 ) {
@@ -26,7 +26,13 @@ export function useNoteDeletion(
   const doDelete = useCallback(
     async (id: string, title: string) => {
       try {
-        await flush()
+        // 没把最关键的几百毫秒写进库就删，回收站里恢复出来的内容会少一截。
+        // flush 返回 false 表示重试耗尽、内容仍在队列里 —— 这一条不能删。
+        const saved = await flush()
+        if (!saved) {
+          actions.toast('删除已取消', '当前内容还没写进磁盘，请稍后重试')
+          return
+        }
         await api.deleteNote(id)
         actions.setUndo({ id, title })
         await actions.reload()

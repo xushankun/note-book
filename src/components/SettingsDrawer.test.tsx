@@ -131,7 +131,7 @@ function fakeStore(s: Settings = settings(), fontOpts: FontOpts = {}) {
 
 function renderSettings(
   s: Settings = settings(),
-  flushPending: () => Promise<void> = vi.fn().mockResolvedValue(undefined),
+  flushPending: () => Promise<boolean> = vi.fn().mockResolvedValue(true),
   fontOpts: FontOpts = {},
 ) {
   const { store, toasts, setSettings, setInfo } = fakeStore(s, fontOpts)
@@ -384,6 +384,7 @@ describe('SettingsDrawer 从备份恢复', () => {
     const order: string[] = []
     const flushPending = vi.fn().mockImplementation(async () => {
       order.push('flush')
+      return true
     })
     api.restoreBackup.mockImplementation(async () => {
       order.push('restore')
@@ -400,7 +401,7 @@ describe('SettingsDrawer 从备份恢复', () => {
 
   it('用户取消确认时不 flush（不打扰落盘队列）', async () => {
     vi.spyOn(window, 'confirm').mockReturnValue(false)
-    const flushPending = vi.fn().mockResolvedValue(undefined)
+    const flushPending = vi.fn().mockResolvedValue(true)
     renderSettings(settings(), flushPending)
 
     fireEvent.click(screen.getByText('从备份恢复'))
@@ -412,7 +413,7 @@ describe('SettingsDrawer 从备份恢复', () => {
 
   it('没选文件时不 flush', async () => {
     dlg.open.mockResolvedValue(null)
-    const flushPending = vi.fn().mockResolvedValue(undefined)
+    const flushPending = vi.fn().mockResolvedValue(true)
     renderSettings(settings(), flushPending)
 
     fireEvent.click(screen.getByText('从备份恢复'))
@@ -431,6 +432,46 @@ describe('SettingsDrawer 从备份恢复', () => {
 
     await waitFor(() => expect(String(toasts.at(-1)?.[0])).toContain('恢复失败'))
     expect(api.restoreBackup).not.toHaveBeenCalled()
+  })
+
+  it('flush 返回 false（重试耗尽）时中止恢复并说明原因，不覆盖数据库', async () => {
+    // 真实 useAutosave.flush 失败时不再抛异常，而是返回 false；
+    // 这条守的是恢复路径真的会看这个返回值，而不是把它当成功继续。
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const flushPending = vi.fn().mockResolvedValue(false)
+    const { toasts, onRestored } = renderSettings(settings(), flushPending)
+
+    fireEvent.click(screen.getByText('从备份恢复'))
+
+    await waitFor(() => expect(String(toasts.at(-1)?.[0])).toContain('恢复已取消'))
+    expect(api.restoreBackup).not.toHaveBeenCalled()
+    expect(onRestored).not.toHaveBeenCalled()
+  })
+
+  it('同步前 flush 返回 false 时中止同步，并在同步区显示原因', async () => {
+    api.githubStatus.mockResolvedValue({
+      configured: true,
+      clientIdFromConfig: false,
+      loggedIn: true,
+      user: { login: 'someone', id: 1, name: null },
+      repo: { owner: 'me', name: 'notes', defaultBranch: 'main' },
+      auto: true,
+      syncing: false,
+      lastSyncAt: null,
+      lastResult: null,
+      lastError: null,
+      lastMessage: null,
+      pending: null,
+      noteCount: 12,
+    })
+    const flushPending = vi.fn().mockResolvedValue(false)
+    renderSettings(settings(), flushPending)
+
+    fireEvent.click(await screen.findByText('立即同步'))
+
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('当前内容还没写进磁盘'))
+    expect(flushPending).toHaveBeenCalled()
+    expect(api.syncNow).not.toHaveBeenCalled()
   })
 })
 

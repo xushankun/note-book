@@ -20,8 +20,16 @@ import type { Store } from './useStore'
 export interface Autosave {
   /** 正文变化时调用 */
   onChange: (content: string) => void
-  /** 立即落盘（切便笺/失焦/隐藏前调用） */
-  flush: () => Promise<void>
+  /**
+   * 立即落盘（切便笺/失焦/隐藏前调用）。
+   *
+   * 返回值是给「会丢数据」的调用方看的：`true` 仅表示调用这一刻队列里的内容
+   * 都已成功落盘（或本来就没有待写），可以继续切条 / 删除 / 退出；`false`
+   * 表示重试耗尽、内容仍留在 pending 里，调用方必须中止危险操作。
+   * 本函数不会 reject —— 失败只以 `false` 报告，避免调用方用 `.catch(() => {})`
+   * 把失败又吞回去。
+   */
+  flush: () => Promise<boolean>
   /** 是否有未落盘的修改 */
   isDirty: () => boolean
 }
@@ -34,7 +42,7 @@ export function useAutosave(store: Store, noteId: string | null): Autosave {
   const pending = useRef(new PendingQueue())
   const saving = useRef(false)
   /** 正在飞行的那一轮保存，供并发调用者等待 */
-  const running = useRef<Promise<void> | null>(null)
+  const running = useRef<Promise<boolean> | null>(null)
   const idRef = useRef<string | null>(noteId)
   idRef.current = noteId
 
@@ -45,15 +53,21 @@ export function useAutosave(store: Store, noteId: string | null): Autosave {
     }
   }
 
-  const doSave = useCallback(async (): Promise<void> => {
+  const doSave = useCallback(async (): Promise<boolean> => {
     // 已有一轮在跑：等它结束。那一轮的 while 循环会顺带处理新入队的内容。
     if (saving.current) {
-      if (running.current) await running.current
-      return
+      const inflight = running.current
+      // 理论上 saving 为真时 running 必有值；万一没有，宁可报失败也不替它担保。
+      if (!inflight) return false
+      const ok = await inflight
+      // 那一轮结束时若又有新内容入队，它的成功不代表「现在已全部落盘」：
+      // 成功就接着写一轮，失败就把失败原样交给调用方（重试计时器会负责再试）。
+      if (pending.current.has() || dirty.current) return ok ? doSave() : false
+      return ok
     }
 
     saving.current = true
-    const round = (async () => {
+    const round = (async (): Promise<boolean> => {
       try {
         // 队列式消费：保存期间用户继续输入的内容不会被丢弃
         while (pending.current.has()) {
@@ -76,35 +90,43 @@ export function useAutosave(store: Store, noteId: string | null): Autosave {
               break
             } catch (e) {
               if (!shouldRetry(attempt)) {
-                actions.saveState('fail', String(e))
                 // 若失败期间用户又输入了新内容，以新内容为准；否则把失败的任务放回队列
                 if (!pending.current.has()) {
                   pending.current.restore(job)
                   dirty.current = true
                 }
+                actions.saveState('fail', String(e))
                 break
               }
               await new Promise((r) => setTimeout(r, retryDelay(attempt)))
             }
           }
 
-          // 失败就退出循环，挂一个延迟重试，避免死循环也避免默默放弃
+          // 失败就退出循环，挂一个延迟重试，避免死循环也避免默默放弃。
+          // 返回 false 是给 flush() 的调用方看的：内容还没落盘，危险操作必须中止。
           if (!ok) {
             clearTimer()
             timer.current = window.setTimeout(() => {
               void doSave().catch(() => {})
             }, RETRY_DELAY_MS)
-            return
+            return false
           }
         }
+        // 队列清空且没有残留 dirty 才算真的落盘；否则宁可报失败，
+        // 也不能让调用方以为可以放心继续。
+        return !pending.current.has() && !dirty.current
       } finally {
         saving.current = false
-        running.current = null
       }
     })()
 
     running.current = round
-    await round
+    try {
+      return await round
+    } finally {
+      // 只在还是自己这一轮时清掉：空队列的轮次可能在 await 恢复前就被下一轮覆盖
+      if (running.current === round) running.current = null
+    }
   }, [actions])
 
   const onChange = useCallback(
@@ -120,10 +142,21 @@ export function useAutosave(store: Store, noteId: string | null): Autosave {
     [actions, doSave],
   )
 
-  const flush = useCallback(async () => {
+  const flush = useCallback(async (): Promise<boolean> => {
     clearTimer()
-    if (!dirty.current && !pending.current.has()) return
-    await doSave().catch(() => {})
+    // 还要看 saving：正在飞行的保存已经 take 走了 job、清了 dirty，
+    // 此时若直接报「没有待写」会替一轮注定失败的保存背书。
+    if (!saving.current && !dirty.current && !pending.current.has()) return true
+    try {
+      const ok = await doSave()
+      // 只有此刻队列真的空了、没有残留 dirty 才报成功。期间又到的输入
+      // 要么已被 doSave 接着写掉，要么在这之后才入队 —— 后者不能替它担保。
+      return ok && !pending.current.has() && !dirty.current
+    } catch {
+      // saveNote 的错误已在 doSave 里按失败处理；这里兜住其他意外异常，
+      // 让 flush 的契约是「永不 reject，只用 boolean 报告结果」。
+      return false
+    }
   }, [doSave])
 
   const isDirty = useCallback(() => dirty.current || pending.current.has(), [])

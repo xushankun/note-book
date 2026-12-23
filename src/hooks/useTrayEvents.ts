@@ -18,28 +18,43 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { api } from '../lib/api'
 import { EVENT_CAPTURE, EVENT_QUIT_REQUESTED } from '../types'
 import type { Store } from './useStore'
+import type { Autosave } from './useAutosave'
 
 export function useTrayEvents(
   store: Store,
-  flush: () => Promise<void>,
+  autosave: Pick<Autosave, 'flush' | 'isDirty'>,
   onCapture: () => void,
 ): void {
   const { actions } = store
+  const { flush, isDirty } = autosave
 
   useEffect(() => {
     let alive = true
+    /** 退出被拦下时的统一收尾：提示原因并把窗口叫回前台。 */
+    const cancelQuit = async (detail: string) => {
+      if (!alive) return
+      actions.toast('内容还没写进磁盘，已取消退出', detail)
+      const w = getCurrentWindow()
+      await w.show()
+      await w.setFocus()
+    }
+
     const un = listen(EVENT_QUIT_REQUESTED, () => {
       if (!alive) return
       void (async () => {
         try {
-          await flush()
+          // flush() 返回 false = 重试耗尽、内容还在 pending 里；即使它报成功，
+          // 也再问一次 isDirty —— 退出不可逆，只有确认没有待写内容才走 exitApp。
+          const saved = await flush()
+          if (!alive) return
+          if (!saved || isDirty()) {
+            await cancelQuit('当前内容还没写进磁盘，请稍后重试')
+            return
+          }
           await api.exitApp()
         } catch (e) {
-          if (!alive) return
-          actions.toast('内容还没写进磁盘，已取消退出', String(e))
-          const w = getCurrentWindow()
-          await w.show()
-          await w.setFocus()
+          // 保留异常路径：flush（旧调用方）或 exitApp 抛错时同样取消退出。
+          await cancelQuit(String(e))
         }
       })()
     })
@@ -47,7 +62,7 @@ export function useTrayEvents(
       alive = false
       void un.then((f) => f())
     }
-  }, [actions, flush])
+  }, [actions, flush, isDirty])
 
   useEffect(() => {
     let alive = true
