@@ -1099,14 +1099,15 @@ mod tests {
     /// CI 上不打包就没有样本，不能因此让整个测试套件红。
     /// 本地发版前应该跑一次，见 docs/RELEASING.md。
     fn sig_sample() -> Option<(PathBuf, PathBuf)> {
-        let exe = std::env::var("NOTESBOOK_SIG_SAMPLE").ok().map(PathBuf::from)?;
-        if !exe.exists() {
-            return None;
-        }
+        let exe = match std::env::var("NOTESBOOK_SIG_SAMPLE") {
+            Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
+            _ => return None,
+        };
+        // 设了环境变量就是明确要求「必须用这份样本验签」：路径写错要红，
+        // 不能悄悄跳过之后还让流水线报绿。
+        assert!(exe.exists(), "NOTESBOOK_SIG_SAMPLE 指向的文件不存在：{}", exe.display());
         let sig = PathBuf::from(format!("{}.sig", exe.display()));
-        if !sig.exists() {
-            return None;
-        }
+        assert!(sig.exists(), "找不到与样本同名的 .sig：{}", sig.display());
         Some((exe, sig))
     }
 
@@ -1594,7 +1595,10 @@ mod tests {
     /// GitHub API 的返回能被我们的结构体正确解析、资产能被挑出来。
     ///
     /// 不设 NOTESBOOK_NET_TEST=1 时跳过：CI 与离线环境不该依赖外网。
+    /// 默认标 ignored，避免把「没跑」记成 passed。手工跑：
+    /// `$env:NOTESBOOK_NET_TEST='1'; cargo test check_live_release -- --ignored --nocapture`。
     #[test]
+    #[ignore = "需要真实网络；设 NOTESBOOK_NET_TEST=1 后加 --ignored 手工跑"]
     fn check_live_release() {
         if std::env::var("NOTESBOOK_NET_TEST").ok().as_deref() != Some("1") {
             eprintln!("跳过：未设置 NOTESBOOK_NET_TEST=1");
@@ -1630,7 +1634,9 @@ mod tests {
     /// 注意这里不调 `verify_signature`：现有已发布的 v0.1.1 没有 .sig
     /// （签名是这次才接的），所以跳过签名那一步，只验证到「拿到签名文本」。
     /// 签名的真实性由 verify_real_* 两条用本地打包产物覆盖。
+    /// 默认标 ignored；手工跑：设 NOTESBOOK_NET_TEST=1 后加 --ignored。
     #[test]
+    #[ignore = "需要真实网络；设 NOTESBOOK_NET_TEST=1 后加 --ignored 手工跑"]
     fn download_live_installer() {
         if std::env::var("NOTESBOOK_NET_TEST").ok().as_deref() != Some("1") {
             eprintln!("跳过：未设置 NOTESBOOK_NET_TEST=1");
@@ -1695,26 +1701,28 @@ mod tests {
     /// 能否被这个库正确接受。两者格式一旦不兼容，线上表现是
     /// 「所有用户都装不上更新」，而单测全绿。
     ///
-    /// 样本不存在时跳过（CI 上没打包就没这个文件），但本地发版前必须跑过：
-    /// `$env:NOTESBOOK_SIG_SAMPLE = "<exe路径>,<sig路径>"`。
+    /// 默认标 ignored：正常 `cargo test` 会把它算作 ignored，而不是假 passed。
+    /// 发布流水线打包后设 `NOTESBOOK_SIG_SAMPLE=<安装包 exe 路径>` 并加 `--ignored` 真跑。
+    /// 手工复现：`$env:NOTESBOOK_SIG_SAMPLE = '<exe路径>'; cargo test verify_real_ -- --ignored --nocapture`。
     ///
     /// 这条注释原先挂在 `// ---------- 安装参数 ----------` 上方，下面并没有
     /// 对应的测试 —— 真正的实现在这里，中间隔了 280 行。clippy 报「doc comment
     /// 后有空行」正是在指这件事：文档注释悬空挂在了下一个无关的 item 上。
     #[test]
+    #[ignore = "需要打包产物；设 NOTESBOOK_SIG_SAMPLE 后加 --ignored 跑"]
     fn verify_real_tauri_signature() {
         let Some((exe, sigf)) = sig_sample() else {
             eprintln!("跳过：未提供 NOTESBOOK_SIG_SAMPLE（先在本地 tauri build 并指向产物）");
             return;
         };
         let sig = fs::read_to_string(sigf).unwrap();
-        let pubkey = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIxQjkwOEZBRjVGMENCMkIKUldRcnkvRDErZ2k1c2NnU1Bpby9mOENDSDBGNWI2MWdobHQ0SHUwcVZxRnhYV0NWRVFsQjNNRy8K";
-        verify_signature(&exe, &sig, pubkey).expect("真实签名必须通过");
+        verify_signature(&exe, &sig, crate::commands::UPDATE_PUBKEY).expect("真实签名必须通过");
     }
 
     /// 同一份文件改一个字节，签名必须失败。
     /// 这条守的是「签名真的在校验内容，而不是只看格式对不对」。
     #[test]
+    #[ignore = "需要打包产物；设 NOTESBOOK_SIG_SAMPLE 后加 --ignored 跑"]
     fn verify_real_signature_rejects_tampered() {
         let Some((src, sigf)) = sig_sample() else {
             eprintln!("跳过：未提供 NOTESBOOK_SIG_SAMPLE");
@@ -1729,10 +1737,26 @@ mod tests {
         fs::write(&copy, &data).unwrap();
 
         let sig = fs::read_to_string(sigf).unwrap();
-        let pubkey = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIxQjkwOEZBRjVGMENCMkIKUldRcnkvRDErZ2k1c2NnU1Bpby9mOENDSDBGNWI2MWdobHQ0SHUwcVZxRnhYV0NWRVFsQjNNRy8K";
-        let e = verify_signature(&copy, &sig, pubkey).unwrap_err();
+        let e = verify_signature(&copy, &sig, crate::commands::UPDATE_PUBKEY).unwrap_err();
         assert!(e.to_string().contains("签名校验未通过"), "实际：{e}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 信任根有两处副本：编译期常量（客户端真正用来验签的值）和 tauri.conf.json
+    /// 里的 updater.pubkey（打包/生态工具读取的值）。两处不一致时，官方工具链
+    /// 可能正常而自定义更新器全拒，所以用一条默认运行的测试把它们钉在一起。
+    #[test]
+    fn conf_pubkey_matches_embedded_root() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
+        let from_conf = conf["plugins"]["updater"]["pubkey"]
+            .as_str()
+            .expect("tauri.conf.json 缺少 plugins.updater.pubkey");
+        assert_eq!(
+            from_conf,
+            crate::commands::UPDATE_PUBKEY,
+            "tauri.conf.json 与客户端内置的更新公钥不一致；两处必须同时更新"
+        );
     }
 
     /// 下载逻辑的离线验证：把一段字节当成"已下载的文件"，
