@@ -421,9 +421,17 @@ jobs:
             throw "公开 Release 失败（退出码 $LASTEXITCODE）；请检查该 tag 的 Release 是否仍为 draft。"
           }
 
-          $raw = & gh release view $tag --repo $repo --json isDraft,isLatest,url
+          # gh release view 的 --json 不支持 isLatest（那是 release list 的字段）；
+          # 用它回读会让「已经公开成功」的发布最后一步假失败。draft 状态用 view，
+          # latest 指向单独读 REST 的 /releases/latest。
+          $raw = & gh release view $tag --repo $repo --json isDraft,url
           if ($LASTEXITCODE -ne 0) { throw "公开后回读失败（退出码 $LASTEXITCODE）" }
           $rel = ($raw -join "`n") | ConvertFrom-Json
           if ($rel.isDraft -ne $false) { throw '公开后回读仍是 draft，公开没有生效' }
-          Write-Output "已公开：$tag  $($rel.url)"
+
+          $latestRaw = & gh api "repos/$repo/releases/latest" --jq .tag_name
+          if ($LASTEXITCODE -ne 0) { throw "公开后读取 latest 失败（退出码 $LASTEXITCODE）" }
+          $latestTag = ([string]($latestRaw -join "`n")).Trim()
+          if ($latestTag -ne $tag) { throw "公开后 latest 指向 '$latestTag'，期望 $tag" }
+          Write-Output "已公开：$tag  $($rel.url)（latest）"
           Write-Output '发布后不再修改任何资产或 tag；如需变更请 bump version 发新版本。'
