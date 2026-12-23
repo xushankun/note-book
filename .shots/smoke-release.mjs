@@ -204,6 +204,7 @@ function ownTree(all, rootPid) {
 }
 
 const results = []
+let activeChild = null
 const log = (ok, name, detail) => {
   results.push({ ok })
   console.log(`[${ok ? 'PASS' : 'FAIL'}] ${name}${detail ? '  -> ' + detail : ''}`)
@@ -260,6 +261,7 @@ async function main() {
   }
 
   const child = spawn(EXE, [], { stdio: 'ignore', detached: false })
+  activeChild = child
   const startedAt = Date.now()
   let treeInfo = ''
   /** 最后一次量到的有效窗口信息；渲染成功就提前跳出，保留它。 */
@@ -346,14 +348,17 @@ async function main() {
   return done(child.pid)
 }
 
-function done(rootPid) {
-  killTree(rootPid)
+function done(rootPid, forceFail = false) {
+  killTree(rootPid ?? activeChild?.pid)
+  activeChild = null
   const passed = results.filter((r) => r.ok).length
   console.log(`\n${passed}/${results.length} 通过`)
-  process.exit(passed === results.length ? 0 : 1)
+  // 异常退出时一条断言都可能没跑：0/0 不能因为 0===0 就返回成功。
+  const ok = !forceFail && results.length > 0 && passed === results.length
+  process.exit(ok ? 0 : 1)
 }
 
 main().catch((e) => {
   console.error('FATAL', e)
-  done()
+  done(null, true)
 })

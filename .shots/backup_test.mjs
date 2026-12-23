@@ -281,16 +281,18 @@ async function main() {
   return finish()
 }
 
-function finish() {
+function finish(forceFail = false) {
   killTestApp()
   console.log('\n===== 汇总 =====')
   const passed = results.filter((r) => r.ok).length
   console.log(`${passed}/${results.length} 通过`)
   for (const r of results) if (!r.ok) console.log(`  FAIL: ${r.name}  ${r.detail || ''}`)
-  process.exit(passed === results.length ? 0 : 1)
+  // 异常退出时一条断言都可能没跑：0/0 不能因为 0===0 就返回成功。
+  const ok = !forceFail && results.length > 0 && passed === results.length
+  process.exit(ok ? 0 : 1)
 }
 
 main().catch((e) => {
   console.error('FATAL', e)
-  finish()
+  finish(true)
 })
