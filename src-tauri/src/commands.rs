@@ -723,9 +723,10 @@ fn data_dir_of(state: &State<'_, AppState>) -> Result<std::path::PathBuf, String
 /// 内置公钥。与 tauri.conf.json 里的一致，用于校验安装包签名。
 ///
 /// 这里再写一份而不从配置读：配置是运行时文件，理论上可被替换；
-/// 编译期常量才是「改不了」的信任根。两处都改才生效，改错一处签名就过不了，
-/// 属于「失败得响亮」而不是「悄悄放宽」。
-const UPDATE_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIxQjkwOEZBRjVGMENCMkIKUldRcnkvRDErZ2k1c2NnU1Bpby9mOENDSDBGNWI2MWdobHQ0SHUwcVZxRnhYV0NWRVFsQjNNRy8K";
+/// 编译期常量才是「改不了」的信任根。tauri.conf.json 的那份是给生态/打包工具看的，
+/// 两处必须逐字一致 —— `core::update::tests::conf_pubkey_matches_embedded_root` 会在
+/// 每次 cargo test 时比对；发版流水线再用这份常量对实际 `.sig` 做真实验签。
+pub(crate) const UPDATE_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIxQjkwOEZBRjVGMENCMkIKUldRcnkvRDErZ2k1c2NnU1Bpby9mOENDSDBGNWI2MWdobHQ0SHUwcVZxRnhYV0NWRVFsQjNNRy8K";
 
 /// 检查更新。`available` 决定前端显示「已是最新」还是「发现新版本」。
 #[tauri::command]
@@ -1148,6 +1149,12 @@ fn poll_login_blocking(app: AppHandle, pending: crate::core::github::PendingAuth
 /// 任何一步失败都不影响已登录状态，设置页会回到可手动选的界面。
 fn bootstrap_after_login(app: &AppHandle, token: &str, login: &str) {
     let state = app.state::<AppState>();
+    // 拿同一把同步单飞锁：登录后的首次同步不能与手动 / 自动同步或云端恢复并发。
+    // 拿不到说明已有同步在跑，交给那一次即可；提前返回也不会卡住标志。
+    let Some(_guard) = crate::core::sync::SyncRunGuard::try_acquire(&state.sync_running) else {
+        let _ = app.emit(EVENT_SYNC_STATUS, serde_json::json!({}));
+        return;
+    };
     let need_repo = {
         let Ok(db) = state.db.lock() else {
             return;
@@ -1395,8 +1402,8 @@ pub async fn sync_list_snapshots(
     .map_err(|e| e.to_string())
 }
 
-/// 从云端某个历史版本恢复：先备份当前本地库，再用该快照覆盖本地，
-/// 最后把恢复结果作为一个新提交推回云端（否则下一次自动同步会把恢复结果改回去）。
+/// 从云端某个历史版本恢复：重算恢复载荷 → 先推回云端 → 成功后才覆盖本地。
+/// 备份、重盖章、补墓碑、冲突重试都在 core::sync::restore_snapshot_with 里。
 #[tauri::command]
 pub async fn sync_restore_snapshot(
     app: AppHandle,
@@ -1418,155 +1425,29 @@ pub async fn sync_restore_snapshot(
     }
 }
 
+/// 阻塞体：先拿同步单飞锁（与手动 / 自动同步、登录后首次同步共用同一把锁），
+/// 再调用 core 的恢复编排。守卫随作用域 Drop 释放，任何错误 / 提前返回都不会卡住标志。
 fn restore_snapshot_blocking(
     app: &AppHandle,
     token: &str,
     sha: &str,
 ) -> Result<(crate::model::RestoreSnapshotResult, crate::core::sync::RunOutcome), String> {
-    use crate::core::github::{GhError, Github};
+    use crate::core::github::Github;
     use crate::core::sync;
 
     let state = app.state::<AppState>();
-    let repo = {
-        let db = state.db.lock().map_err(db_lock_err)?;
-        db.sync_state()
-            .repo
-            .ok_or_else(|| "还没有绑定同步仓库".to_string())?
-    };
-    let client = Github::new();
-    let snapshot = sync::fetch_at(&client, token, &repo, sha).map_err(|e| e.to_string())?;
-    if snapshot.notes_text.is_none() {
-        return Err("这个历史版本里没有 notes-book/notes.json".into());
-    }
-    let notes_file = snapshot.notes_file.clone();
-    let settings_file = snapshot.settings_file.clone();
-    let notes_text = sync::pretty(&notes_file).map_err(|e| e.to_string())?;
-    let settings_text = sync::pretty(&settings_file).map_err(|e| e.to_string())?;
-
-    // 1) 覆盖前先给当前本地库留一份 .nbbackup（出问题能退回去）
-    let (before_ids, backup_path) = {
-        let db = state.db.lock().map_err(db_lock_err)?;
-        let before: Vec<String> = db
-            .sync_notes()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|n| n.id)
-            .collect();
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let path = db
-            .data_dir()
-            .join(format!("notes-before-restore-{stamp}.nbbackup"));
-        db.backup(&path).map_err(|e| e.to_string())?;
-        (before, path)
-    };
-
-    // 2) 用快照覆盖本地便笺 / 墓碑 / 可同步配置（本地专属字段不动）
-    {
-        let mut db = state.db.lock().map_err(db_lock_err)?;
-        let cur = db.settings();
-        let m = &settings_file.settings;
-        let next_settings = crate::model::Settings {
-            theme: m
-                .theme
-                .as_ref()
-                .map(|x| x.value.clone())
-                .unwrap_or_else(|| cur.theme.clone()),
-            font_size: m
-                .font_size
-                .as_ref()
-                .map(|x| x.value.clone())
-                .unwrap_or_else(|| cur.font_size.clone()),
-            font_family: m
-                .font_family
-                .as_ref()
-                .map(|x| x.value.clone())
-                .unwrap_or_else(|| cur.font_family.clone()),
-            sidebar_width: m
-                .sidebar_width
-                .as_ref()
-                .map(|x| x.value)
-                .unwrap_or(cur.sidebar_width),
-            close_to_tray_hint_shown: cur.close_to_tray_hint_shown,
-            global_shortcut: cur.global_shortcut.clone(),
-        };
-        let meta = sync::settings_meta_of(&settings_file);
-        db.replace_with_snapshot(
-            &notes_file.notes,
-            &notes_file.tombstones,
-            &next_settings,
-            &meta,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-
-    // 3) 把恢复结果推回云端：新提交覆盖当前最新状态；冲突时重拉当前 head 再试
-    let short: String = sha.chars().take(7).collect();
-    let active = notes_file
-        .notes
-        .iter()
-        .filter(|n| n.deleted_at.is_none())
-        .count();
-    let mut commit: Option<String> = None;
-    let mut last_err: Option<String> = None;
-    for attempt in 0..3 {
-        let remote = sync::fetch_remote(&client, token, &repo).map_err(|e| e.to_string())?;
-        let message = format!("从历史版本恢复：{short}（{active} 条）");
-        match sync::push_remote(&client, token, &repo, &remote, &notes_text, &settings_text, &message)
-        {
-            Ok(sha) => {
-                commit = Some(sha);
-                break;
-            }
-            Err(GhError::Conflict) if attempt < 2 => {
-                last_err = Some("远端在恢复期间发生变化，正在重试".into());
-                continue;
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    let Some(commit) = commit else {
-        return Err(last_err.unwrap_or_else(|| "恢复推送冲突，请稍后再试".into()));
-    };
-
+    let _guard = sync::SyncRunGuard::try_acquire(&state.sync_running)
+        .ok_or_else(|| "正在同步，请稍候".to_string())?;
     let now = chrono::Utc::now().timestamp_millis();
-    let message = format!("已从历史版本恢复：{active} 条便笺（{short}）");
-    {
-        let db = state.db.lock().map_err(db_lock_err)?;
-        let mut st = db.sync_state();
-        st.last_sync_at = Some(now);
-        st.last_attempt_at = Some(now);
-        st.last_commit = Some(commit.clone());
-        st.last_result = Some("ok".into());
-        st.last_error = None;
-        st.last_message = Some(message.clone());
-        db.save_sync_state(&st).map_err(|e| e.to_string())?;
-    }
-
-    let restored_ids: Vec<String> = notes_file.notes.iter().map(|n| n.id.clone()).collect();
-    let removed: Vec<String> = before_ids
-        .into_iter()
-        .filter(|id| !restored_ids.contains(id))
-        .collect();
-    let result = crate::model::SyncResult {
-        pulled: restored_ids.len(),
-        pushed: true,
-        total_notes: active,
-        commit: Some(commit.clone()),
-        message: message.clone(),
-    };
-    let out = crate::core::sync::RunOutcome {
-        result,
-        changed_note_ids: restored_ids,
-        removed_note_ids: removed,
-        settings_changed: true,
-    };
+    let out = sync::restore_snapshot_with(&Github::new(), &state.db, token, sha, now)
+        .map_err(|e| e.to_string())?;
     let restore = crate::model::RestoreSnapshotResult {
-        backup_path: backup_path.display().to_string(),
-        note_count: active,
-        commit: Some(commit),
-        message,
+        backup_path: out.backup_path.display().to_string(),
+        note_count: out.note_count,
+        commit: out.commit,
+        message: out.message,
     };
-    Ok((restore, out))
+    Ok((restore, out.run))
 }
 
 /// 同步完成后通知各窗口：主窗重拉列表/设置/当前便笺，贴纸窗按单条事件刷新。
@@ -1575,22 +1456,15 @@ async fn run_sync(
     token: String,
     now: i64,
 ) -> Result<crate::model::SyncResult, String> {
-    let state = app.state::<AppState>();
-    if state
-        .sync_running
-        .swap(true, std::sync::atomic::Ordering::SeqCst)
-    {
-        return Err("正在同步，请稍候".into());
-    }
     let handle = app.clone();
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let st = handle.state::<AppState>();
+        // 单飞锁与云端恢复、登录后首同步共用；守卫随阻塞任务作用域 Drop 复位。
+        let _guard = crate::core::sync::SyncRunGuard::try_acquire(&st.sync_running)
+            .ok_or_else(|| crate::error::AppError::External("正在同步，请稍候".into()))?;
         crate::core::sync::run(&st.db, &token, now)
     })
     .await;
-    app.state::<AppState>()
-        .sync_running
-        .store(false, std::sync::atomic::Ordering::SeqCst);
     let out = match joined {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => {

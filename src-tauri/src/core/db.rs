@@ -950,9 +950,14 @@ impl Db {
         let mut removed = Vec::new();
         let wanted: std::collections::HashSet<&str> = notes.iter().map(|n| n.id.as_str()).collect();
 
-        // 1) 本地有、合并结果里没有 → 远端墓碑胜出，删掉（版本与贴纸一起）
+        // 1) 本地**可同步**的便笺里、合并结果没有的 → 远端墓碑胜出，删掉（版本与贴纸一起）。
+        //    必须与 sync_notes 同一口径排除 sync_exclude=1：示例便笺从不参与合并，
+        //    合并结果里自然没有它们；若不排除，任何一次远端新增 / 墓碑都会把示例
+        //    便笺连同贴纸、历史版本一起误删。
         let existing: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT id FROM notes")?;
+            let mut stmt = tx.prepare(
+                "SELECT id FROM notes WHERE COALESCE(sync_exclude, 0) = 0",
+            )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             let mut v = Vec::new();
             for row in rows {
@@ -2784,6 +2789,119 @@ mod tests {
         // 没动过的示例被彻底删除时不写墓碑（它从没上过云端）
         db.purge(&ids[2]).unwrap();
         assert!(db.sync_tombstones().unwrap().is_empty());
+    }
+
+    /// 回归：sync_notes 不含未编辑的示例便笺，合并结果里自然也没有它们；
+    /// apply_sync_notes 的清理名单必须同样排除 sync_exclude=1，否则远端一有新增 / 墓碑，
+    /// 6 条示例便笺就连同贴纸、历史版本被一起误删。
+    #[test]
+    fn apply_sync_notes_keeps_sync_excluded_seed_notes() {
+        let mut db = tmp_db();
+        assert!(db.seed_if_empty().unwrap());
+        let seeds = db.list("", None, false).unwrap();
+        assert_eq!(seeds.len(), 6, "应灌入 6 条示例便笺");
+        let seed_with_children = &seeds[0].id;
+        db.add_sticker(seed_with_children, Some(10), Some(20), 260, 300)
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
+                params![seed_with_children, "示例便笺的旧版本", 1],
+            )
+            .unwrap();
+
+        let remote = SyncNote {
+            id: "remote-new".into(),
+            content: "远端新增便笺".into(),
+            color: Some("blue".into()),
+            pinned: false,
+            created_at: 100,
+            updated_at: 200,
+            deleted_at: None,
+            modified_at: 200,
+            device_id: "other-device".into(),
+        };
+        let stats = db.apply_sync_notes(&[remote], &[]).unwrap();
+
+        assert!(stats.removed_note_ids.is_empty(), "示例便笺不能被算作已删除");
+        assert_eq!(stats.changed_note_ids, vec!["remote-new".to_string()]);
+        assert_eq!(db.list("", None, false).unwrap().len(), 7);
+        for s in &seeds {
+            assert!(db.get(&s.id).unwrap().is_some(), "示例便笺 {} 被同步误删", s.id);
+        }
+        assert_eq!(db.count_stickers().unwrap(), 1, "示例便笺的贴纸不能被连带清掉");
+        let versions: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM versions WHERE note_id = ?1",
+                params![seed_with_children],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(versions, 1, "示例便笺的历史版本不能被连带清掉");
+        assert_eq!(db.sync_notes().unwrap().len(), 1, "同步快照里仍只有正式便笺");
+    }
+
+    /// 相邻防线：真正被合并结果删掉的同步便笺，贴纸与历史版本必须连坐清掉；
+    /// 但同在库里的未编辑示例便笺不能受影响。
+    #[test]
+    fn apply_sync_notes_cleans_children_only_for_really_removed_notes() {
+        let mut db = tmp_db();
+        assert!(db.seed_if_empty().unwrap());
+        let mk = |id: &str| SyncNote {
+            id: id.into(),
+            content: "可同步便笺".into(),
+            color: None,
+            pinned: false,
+            created_at: 1,
+            updated_at: 10,
+            deleted_at: None,
+            modified_at: 10,
+            device_id: "other".into(),
+        };
+        db.apply_sync_notes(&[mk("sync-alive"), mk("sync-gone")], &[])
+            .unwrap();
+        db.add_sticker("sync-gone", Some(0), Some(0), 260, 300)
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO versions(note_id, content, created_at) VALUES(?1, ?2, ?3)",
+                params!["sync-gone", "旧版本", 1],
+            )
+            .unwrap();
+
+        let stats = db
+            .apply_sync_notes(
+                &[mk("sync-alive")],
+                &[SyncTombstone {
+                    id: "sync-gone".into(),
+                    purged_at: 500,
+                    device_id: "other".into(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(stats.removed_note_ids, vec!["sync-gone".to_string()]);
+        assert!(db.get("sync-gone").unwrap().is_none());
+        assert!(db.get("sync-alive").unwrap().is_some());
+        let sticker_rows: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM stickers WHERE note_id = 'sync-gone'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sticker_rows, 0, "真正删除的便笺要清掉贴纸");
+        let version_rows: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM versions WHERE note_id = 'sync-gone'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version_rows, 0, "真正删除的便笺要清掉历史版本");
+        assert_eq!(db.list("", None, false).unwrap().len(), 7, "6 条示例 + 1 条存活");
     }
 
     #[test]

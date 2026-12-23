@@ -4,7 +4,9 @@
 //! 合并规则：每条便笺 / 每个墓碑 / 每个配置字段各有一个 (时间, 设备 id, ...) 排序键，
 //! 大者胜（LWW）。规则幂等且可交换，所以两台设备不管谁先同步都会收敛到同一结果。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -506,6 +508,32 @@ pub struct RunOutcome {
     pub settings_changed: bool,
 }
 
+/// 同步单飞守卫：把 `sync_running` 从 false 原子地抢到 true，Drop 时一定清零。
+///
+/// 手动/自动同步、云端恢复、登录后的首次同步共用这一把锁。拿到守卫的路径
+/// 无论正常返回、出错提前返回还是 panic 展开，都会在离开作用域时复位标志。
+/// `swap` 返回 true 说明锁原本就被别人持有 —— 此时绝不能复位，否则等于替
+/// 持有者放锁，两个同步就会同时跑起来。
+pub struct SyncRunGuard<'a> {
+    running: &'a AtomicBool,
+}
+
+impl<'a> SyncRunGuard<'a> {
+    pub fn try_acquire(running: &'a AtomicBool) -> Option<Self> {
+        if running.swap(true, Ordering::SeqCst) {
+            None
+        } else {
+            Some(Self { running })
+        }
+    }
+}
+
+impl Drop for SyncRunGuard<'_> {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
+}
+
 fn map_gh(db_lock: &Mutex<Db>, e: GhError) -> AppError {
     if matches!(e, GhError::Auth) {
         // token 失效：删掉凭据并清掉登录态，设置页会回到「登录 GitHub」。
@@ -648,6 +676,408 @@ fn run_inner(
     Err(last_err.unwrap_or_else(|| {
         AppError::External("同步冲突：远端在同步期间连续变化，请稍后再试".into())
     }))
+}
+
+
+// ---------- 从云端历史版本恢复 ----------
+
+/// 恢复重算后的完整载荷：所有便笺 / 墓碑 / 设置字段都重新盖成同一组 (时间, 设备)。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestorePayload {
+    pub notes_file: NotesFile,
+    pub settings_file: SettingsFile,
+    pub meta: SettingsMeta,
+}
+
+/// 计算恢复盖戳时间：不早于 `now`，并严格晚于恢复快照 / 本地 / 远端里的已知最大戳。
+///
+/// 正常就是 `now`；冲突窗口里远端若出现不早于 now 的戳（或时钟略快），顺延到最大戳 + 1。
+/// 必须严格更晚：同毫秒时 LWW 还要比 device_id，而本机 device_id 未必最大。
+fn restore_stamp(
+    restored: &NotesFile,
+    restored_settings: &SettingsFile,
+    local: &NotesFile,
+    local_settings: &SettingsFile,
+    remote: &NotesFile,
+    remote_settings: &SettingsFile,
+    now: i64,
+) -> i64 {
+    let mut latest = i64::MIN;
+    let mut consider = |t: i64| latest = latest.max(t);
+    for f in [restored, local, remote] {
+        for n in &f.notes {
+            consider(n.modified_at);
+        }
+        for t in &f.tombstones {
+            consider(t.purged_at);
+        }
+    }
+    for f in [
+        &restored_settings.settings,
+        &local_settings.settings,
+        &remote_settings.settings,
+    ] {
+        for s in [&f.theme, &f.font_size, &f.font_family]
+            .into_iter()
+            .flatten()
+        {
+            consider(s.modified_at);
+        }
+        if let Some(w) = &f.sidebar_width {
+            consider(w.modified_at);
+        }
+    }
+    now.max(latest.saturating_add(1))
+}
+
+/// 把恢复快照重新盖上「现在 + 本机」的戳，并补齐墓碑，得到可直接推送 / 落地的载荷。
+///
+/// 只把快照原样写回是不行的：快照里便笺的 modified_at 往往早于其他设备的更新，
+/// 下一次 LWW 合并就会被改回去；快照里没有的便笺（快照之后的远端新增）则会因为
+/// 本地 / 远端都还有它而「复活」。所以：
+///
+/// 1. 恢复快照中的所有便笺、墓碑、设置字段，时间戳统一改成 `now`、设备改成 `device_id`；
+/// 2. 当前本地 + 当前远端已知、但恢复快照里既无便笺也无墓碑的 id，补一条同戳墓碑；
+/// 3. 与恢复便笺同 id 的旧墓碑一律丢掉（便笺必须赢），恢复快照里的墓碑优先于已删便笺；
+/// 4. `now` 由调用方（`restore_snapshot_with` 的 `restore_stamp`）保证严格晚于已知
+///    最大戳：正常就是当前时间；冲突窗口里远端若出现更晚的戳，会顺延到最大戳 + 1，
+///    确保 LWW 必胜。
+///
+/// 设置字段在恢复快照里缺失（或值非法）时保留当前本地值，同样重盖成新戳。
+pub fn build_restore_payload(
+    restored: &NotesFile,
+    restored_settings: &SettingsFile,
+    local: &NotesFile,
+    local_settings: &SettingsFile,
+    remote: &NotesFile,
+    now: i64,
+    device_id: &str,
+) -> RestorePayload {
+    let restored_remote = sanitize_settings(restored_settings.settings.clone());
+    let stamp = now;
+
+    let mut note_map: BTreeMap<String, SyncNote> = BTreeMap::new();
+    for n in &restored.notes {
+        let mut n = n.clone();
+        n.modified_at = stamp;
+        n.device_id = device_id.to_string();
+        note_map.insert(n.id.clone(), n);
+    }
+    let restored_note_ids: BTreeSet<String> = note_map.keys().cloned().collect();
+
+    let mut tomb_map: BTreeMap<String, SyncTombstone> = BTreeMap::new();
+    for t in &restored.tombstones {
+        // 与恢复便笺同 id 的旧墓碑不能留下：恢复出来的便笺要赢。
+        if restored_note_ids.contains(&t.id) {
+            continue;
+        }
+        tomb_map.insert(
+            t.id.clone(),
+            SyncTombstone {
+                id: t.id.clone(),
+                purged_at: stamp,
+                device_id: device_id.to_string(),
+            },
+        );
+    }
+
+    let known_ids: BTreeSet<&str> = local
+        .notes
+        .iter()
+        .map(|n| n.id.as_str())
+        .chain(local.tombstones.iter().map(|t| t.id.as_str()))
+        .chain(remote.notes.iter().map(|n| n.id.as_str()))
+        .chain(remote.tombstones.iter().map(|t| t.id.as_str()))
+        .collect();
+    for id in known_ids {
+        if restored_note_ids.contains(id) || tomb_map.contains_key(id) {
+            continue;
+        }
+        tomb_map.insert(
+            id.to_string(),
+            SyncTombstone {
+                id: id.to_string(),
+                purged_at: stamp,
+                device_id: device_id.to_string(),
+            },
+        );
+    }
+
+    let ls = &local_settings.settings;
+    let rs = &restored_remote;
+    let settings = SettingsFile {
+        format: FORMAT,
+        settings: RemoteSettings {
+            theme: restamp_setting(rs.theme.as_ref(), ls.theme.as_ref(), stamp, device_id),
+            font_size: restamp_setting(rs.font_size.as_ref(), ls.font_size.as_ref(), stamp, device_id),
+            font_family: restamp_setting(rs.font_family.as_ref(), ls.font_family.as_ref(), stamp, device_id),
+            sidebar_width: restamp_setting(
+                rs.sidebar_width.as_ref(),
+                ls.sidebar_width.as_ref(),
+                stamp,
+                device_id,
+            ),
+        },
+    };
+    let meta = settings_meta_of(&settings);
+    RestorePayload {
+        notes_file: NotesFile {
+            format: FORMAT,
+            notes: note_map.into_values().collect(),
+            tombstones: tomb_map.into_values().collect(),
+        },
+        settings_file: settings,
+        meta,
+    }
+}
+
+fn restamp_setting<T: Clone>(
+    restored: Option<&Stamped<T>>,
+    local: Option<&Stamped<T>>,
+    stamp: i64,
+    device_id: &str,
+) -> Option<Stamped<T>> {
+    let value = restored
+        .map(|x| x.value.clone())
+        .or_else(|| local.map(|x| x.value.clone()))?;
+    Some(Stamped {
+        value,
+        modified_at: stamp,
+        device_id: device_id.to_string(),
+    })
+}
+
+/// 一次云端历史版本恢复的结果。
+#[derive(Debug)]
+pub struct RestoreOutcome {
+    pub backup_path: PathBuf,
+    pub note_count: usize,
+    pub commit: Option<String>,
+    pub message: String,
+    pub run: RunOutcome,
+}
+
+/// 用当前本地非同步设置拼出要落库的完整 `Settings`（本地专属字段原样保留）。
+fn restore_settings(payload: &SettingsFile, current: &Settings) -> Settings {
+    let m = &payload.settings;
+    Settings {
+        theme: m
+            .theme
+            .as_ref()
+            .map(|x| x.value.clone())
+            .unwrap_or_else(|| current.theme.clone()),
+        font_size: m
+            .font_size
+            .as_ref()
+            .map(|x| x.value.clone())
+            .unwrap_or_else(|| current.font_size.clone()),
+        font_family: m
+            .font_family
+            .as_ref()
+            .map(|x| x.value.clone())
+            .unwrap_or_else(|| current.font_family.clone()),
+        sidebar_width: m
+            .sidebar_width
+            .as_ref()
+            .map(|x| x.value)
+            .unwrap_or(current.sidebar_width),
+        close_to_tray_hint_shown: current.close_to_tray_hint_shown,
+        global_shortcut: current.global_shortcut.clone(),
+    }
+}
+
+/// 从云端指定历史版本恢复：**先推远端、成功后才覆盖本地**。
+/// 给恢复前的本地库挑一个不重名的 .nbbackup 路径（同一秒内多次恢复不能互相覆盖）。
+fn next_restore_backup_path(db: &Db) -> PathBuf {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let base = format!("notes-before-restore-{stamp}");
+    let mut path = db.data_dir().join(format!("{base}.nbbackup"));
+    let mut seq = 2;
+    while path.exists() {
+        path = db.data_dir().join(format!("{base}-{seq}.nbbackup"));
+        seq += 1;
+    }
+    path
+}
+
+
+///
+/// 顺序（任何一步失败本地都保持原样）：
+/// 1. 取快照、当前远端、当前本地，算出重盖章 + 补墓碑的载荷（见 `build_restore_payload`）；
+/// 2. 先把当前本地库 `VACUUM INTO` 成 .nbbackup（在任何本地改动之前）；
+/// 3. 推送载荷；冲突时重新拉取最新远端、重读本地，重算载荷后重试，最多 3 次；
+/// 4. 推送成功后才覆盖本地（`replace_with_snapshot`），再写同步状态。
+pub fn restore_snapshot_with(
+    client: &Github,
+    db_lock: &Mutex<Db>,
+    token: &str,
+    sha: &str,
+    now: i64,
+) -> AppResult<RestoreOutcome> {
+    let lock_err = |e: std::sync::PoisonError<std::sync::MutexGuard<'_, Db>>| {
+        AppError::Db(format!("数据库锁不可用：{e}"))
+    };
+    let repo = {
+        let db = db_lock.lock().map_err(lock_err)?;
+        db.sync_state()
+            .repo
+            .ok_or_else(|| AppError::External("还没有绑定同步仓库".into()))?
+    };
+
+    let restored = fetch_at(client, token, &repo, sha).map_err(|e| map_gh(db_lock, e))?;
+    if restored.notes_text.is_none() {
+        return Err(AppError::External(
+            "这个历史版本里没有 notes-book/notes.json".into(),
+        ));
+    }
+
+    // 备份必须在任何本地破坏之前完成；也放在推送之前，这样推送失败时当时的数据也还在。
+    let mut backup_path = {
+        let db = db_lock.lock().map_err(lock_err)?;
+        let path = next_restore_backup_path(&db);
+        db.backup(&path)?;
+        path
+    };
+
+    let short: String = sha.chars().take(7).collect();
+    // 连「算载荷时看到的本地快照」一起存：推送成功后若本地又被改过，覆盖前要再备份一次。
+    let mut chosen: Option<(RestorePayload, String, usize, NotesFile, SettingsFile)> = None;
+    for attempt in 0..3 {
+        // 每次尝试都重新拉取「当前」远端、重读本地：冲突窗口里别的设备可能刚新增
+        // 便笺 / 墓碑，只有把它们算进已知 id，恢复载荷才会补上对应墓碑，否则下次
+        // 合并会把它们带回来。恢复源快照（sha）本身不变。
+        let remote = fetch_remote(client, token, &repo).map_err(|e| map_gh(db_lock, e))?;
+        let (local_notes, local_settings, device_id) = {
+            let db = db_lock.lock().map_err(lock_err)?;
+            (
+                local_notes_file(&db)?,
+                local_settings_file(&db)?,
+                db.device_id().to_string(),
+            )
+        };
+        let stamp = restore_stamp(
+            &restored.notes_file,
+            &restored.settings_file,
+            &local_notes,
+            &local_settings,
+            &remote.notes_file,
+            &remote.settings_file,
+            now,
+        );
+        let payload = build_restore_payload(
+            &restored.notes_file,
+            &restored.settings_file,
+            &local_notes,
+            &local_settings,
+            &remote.notes_file,
+            stamp,
+            &device_id,
+        );
+        let active = payload
+            .notes_file
+            .notes
+            .iter()
+            .filter(|n| n.deleted_at.is_none())
+            .count();
+        let message = format!("从历史版本恢复：{short}（{active} 条）");
+        let notes_text = pretty(&payload.notes_file)?;
+        let settings_text = pretty(&payload.settings_file)?;
+        match push_remote(
+            client,
+            token,
+            &repo,
+            &remote,
+            &notes_text,
+            &settings_text,
+            &message,
+        ) {
+            Ok(commit) => {
+                chosen = Some((payload, commit, active, local_notes, local_settings));
+                break;
+            }
+            Err(GhError::Conflict) => {
+                if attempt < 2 {
+                    continue;
+                }
+                return Err(AppError::External(
+                    "恢复推送冲突：远端在恢复期间连续变化，请稍后再试".into(),
+                ));
+            }
+            Err(e) => return Err(map_gh(db_lock, e)),
+        }
+    }
+    let Some((payload, commit, active, payload_local_notes, payload_local_settings)) = chosen
+    else {
+        return Err(AppError::External("恢复推送冲突，请稍后再试".into()));
+    };
+
+    let restored_ids: Vec<String> = payload
+        .notes_file
+        .notes
+        .iter()
+        .map(|n| n.id.clone())
+        .collect();
+    let restored_set: std::collections::HashSet<&str> =
+        restored_ids.iter().map(String::as_str).collect();
+    let message = format!("已从历史版本恢复：{active} 条便笺（{short}）");
+
+    // 只有推送成功了才动本地：把便笺 / 墓碑 / 配置换成刚推上去的那一份。
+    let (removed_note_ids, settings_changed) = {
+        let mut db = db_lock.lock().map_err(lock_err)?;
+        let before = local_notes_file(&db)?;
+        let before_settings = local_settings_file(&db)?;
+        // 推送重试可能耗时好几秒；若这期间用户又改过本地，第一份备份里没有这些改动。
+        // 覆盖前再留一份最新备份（失败就中止，不能破坏任何没备份过的数据）。
+        if before != payload_local_notes || before_settings != payload_local_settings {
+            let path = next_restore_backup_path(&db);
+            db.backup(&path)?;
+            backup_path = path;
+        }
+        let removed: Vec<String> = before
+            .notes
+            .iter()
+            .filter(|n| !restored_set.contains(n.id.as_str()))
+            .map(|n| n.id.clone())
+            .collect();
+        let settings_changed = pretty(&before_settings)? != pretty(&payload.settings_file)?;
+        let next_settings = restore_settings(&payload.settings_file, &db.settings());
+        db.replace_with_snapshot(
+            &payload.notes_file.notes,
+            &payload.notes_file.tombstones,
+            &next_settings,
+            &payload.meta,
+        )?;
+        let mut st = db.sync_state();
+        st.last_sync_at = Some(now);
+        st.last_attempt_at = Some(now);
+        st.last_commit = Some(commit.clone());
+        st.last_result = Some("ok".into());
+        st.last_error = None;
+        st.last_message = Some(message.clone());
+        db.save_sync_state(&st)?;
+        (removed, settings_changed)
+    };
+
+    let result = SyncResult {
+        pulled: restored_ids.len(),
+        pushed: true,
+        total_notes: active,
+        commit: Some(commit.clone()),
+        message: message.clone(),
+    };
+    let run = RunOutcome {
+        result,
+        changed_note_ids: restored_ids,
+        removed_note_ids,
+        settings_changed,
+    };
+    Ok(RestoreOutcome {
+        backup_path,
+        note_count: active,
+        commit: Some(commit),
+        message,
+        run,
+    })
 }
 
 /// 供命令层构造 `SyncState` 默认值时的辅助（测试也用）。
@@ -1059,6 +1489,958 @@ mod tests {
         assert!(st.user.is_none(), "401 后应清掉登录态");
         assert_eq!(st.last_result.as_deref(), Some("error"));
         assert!(st.last_error.as_deref().unwrap().contains("登录已失效"));
+        drop(db);
+        let _ = std::fs::remove_file(p);
+    }
+
+    // ----- 同步单飞守卫 -----
+
+    #[test]
+    fn sync_run_guard_is_raii_and_never_clears_another_holders_lock() {
+        let running = AtomicBool::new(false);
+        {
+            let first = SyncRunGuard::try_acquire(&running).expect("首个应拿到锁");
+            assert!(running.load(Ordering::SeqCst));
+            assert!(
+                SyncRunGuard::try_acquire(&running).is_none(),
+                "锁被占用时不能拿到"
+            );
+            assert!(
+                running.load(Ordering::SeqCst),
+                "抢锁失败的 swap 不能把别人的锁清掉"
+            );
+            drop(first);
+            assert!(!running.load(Ordering::SeqCst), "Drop 后必须复位");
+        }
+        // 提前返回 / panic 展开：守卫也要随作用域释放
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = SyncRunGuard::try_acquire(&running).unwrap();
+            panic!("模拟同步中途失败");
+        }));
+        assert!(panicked.is_err());
+        assert!(!running.load(Ordering::SeqCst), "panic 后标志不能卡在 true");
+        let again = SyncRunGuard::try_acquire(&running).expect("释放后应能再次获取");
+        assert!(running.load(Ordering::SeqCst));
+        drop(again);
+        assert!(!running.load(Ordering::SeqCst));
+    }
+
+    // ----- 从云端恢复：重盖章 / 补墓碑的纯函数 -----
+
+    fn settings_of(theme: &str, t: i64, dev: &str) -> SettingsFile {
+        SettingsFile {
+            format: FORMAT,
+            settings: RemoteSettings {
+                theme: Some(stamped(theme.into(), t, dev)),
+                font_size: Some(stamped("md".into(), t, dev)),
+                font_family: Some(stamped("system".into(), t, dev)),
+                sidebar_width: Some(stamped(258, t, dev)),
+            },
+        }
+    }
+
+    /// 多设备恢复夹具：恢复快照是旧的；本地和远端都已有快照之后的修改 / 新增 / 墓碑。
+    fn restore_inputs() -> (NotesFile, SettingsFile, NotesFile, SettingsFile, NotesFile) {
+        let restored = notes_file(
+            vec![
+                note("r-live", "快照里的便笺", 100, "old-device"),
+                SyncNote {
+                    deleted_at: Some(120),
+                    ..note("r-trash", "快照里的回收站便笺", 110, "old-device")
+                },
+            ],
+            vec![
+                tomb("t-snap", 120, "old-device"),
+                // 与恢复便笺同 id 的旧墓碑必须被丢掉
+                tomb("r-live", 200, "old-device"),
+            ],
+        );
+        let restored_settings = SettingsFile {
+            format: FORMAT,
+            settings: RemoteSettings {
+                theme: Some(stamped("dark".into(), 100, "old-device")),
+                font_size: Some(stamped("lg".into(), 110, "old-device")),
+                // 非法值应回退到当前本地值
+                font_family: Some(stamped("不存在的字体".into(), 999, "old-device")),
+                sidebar_width: Some(stamped(300, 120, "old-device")),
+            },
+        };
+        let local = notes_file(
+            vec![
+                note("l-new", "本地在快照后新增", 300, "dev-b"),
+                note("r-live", "本地改过的 r-live", 350, "dev-b"),
+            ],
+            vec![tomb("l-gone", 250, "dev-b"), tomb("r-live", 400, "dev-b")],
+        );
+        let remote = notes_file(
+            vec![
+                note("rem-new", "远端在快照后新增", 320, "dev-c"),
+                note("r-live", "远端改过的 r-live", 360, "dev-c"),
+                note("t-snap", "远端把已删的 t-snap 又带回来了", 370, "dev-c"),
+            ],
+            vec![tomb("rem-gone", 340, "dev-c")],
+        );
+        let local_settings = settings_of("light", 500, "dev-b");
+        (restored, restored_settings, local, local_settings, remote)
+    }
+
+    #[test]
+    fn build_restore_payload_restamps_everything_and_tombstones_unknown_ids() {
+        let (restored, restored_settings, local, local_settings, remote) = restore_inputs();
+        let payload = build_restore_payload(
+            &restored,
+            &restored_settings,
+            &local,
+            &local_settings,
+            &remote,
+            1000,
+            "me",
+        );
+
+        let note_ids: BTreeSet<&str> = payload
+            .notes_file
+            .notes
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(
+            note_ids,
+            BTreeSet::from(["r-live", "r-trash"]),
+            "恢复后便笺集合必须正好是快照里的那些；快照外的新便笺只能靠墓碑删除"
+        );
+        let by_id: BTreeMap<&str, &SyncNote> = payload
+            .notes_file
+            .notes
+            .iter()
+            .map(|n| (n.id.as_str(), n))
+            .collect();
+        assert_eq!(
+            by_id["r-live"].content, "快照里的便笺",
+            "恢复必须回到快照里的内容"
+        );
+        assert_eq!(
+            by_id["r-trash"].deleted_at,
+            Some(120),
+            "回收站状态也要按快照恢复"
+        );
+        for n in &payload.notes_file.notes {
+            assert_eq!(n.modified_at, 1000, "{} 的恢复戳必须是 now", n.id);
+            assert_eq!(n.device_id, "me", "{} 要盖本机 device_id", n.id);
+        }
+
+        let tomb_ids: BTreeSet<&str> = payload
+            .notes_file
+            .tombstones
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(
+            tomb_ids,
+            BTreeSet::from(["l-gone", "l-new", "rem-gone", "rem-new", "t-snap"]),
+            "本地 / 远端已知但不在恢复快照里的 id 都要补墓碑"
+        );
+        assert!(
+            !tomb_ids.contains("r-live"),
+            "与恢复便笺同 id 的旧墓碑（本地 `r-live`、快照 `r-live`）必须去掉"
+        );
+        assert!(!tomb_ids.contains("r-trash"), "恢复的便笺不能同时有墓碑");
+        for t in &payload.notes_file.tombstones {
+            assert_eq!(t.purged_at, 1000, "{} 的墓碑戳必须是 now", t.id);
+            assert_eq!(t.device_id, "me", "{} 的墓碑要盖本机 device_id", t.id);
+        }
+
+        let s = &payload.settings_file.settings;
+        assert_eq!(s.theme.as_ref().unwrap().value, "dark");
+        assert_eq!(s.font_size.as_ref().unwrap().value, "lg");
+        assert_eq!(
+            s.font_family.as_ref().unwrap().value,
+            "system",
+            "快照里的非法字体应回退当前本地值"
+        );
+        assert_eq!(s.sidebar_width.as_ref().unwrap().value, 300);
+        for (name, meta) in [
+            ("theme", &payload.meta.theme),
+            ("font_size", &payload.meta.font_size),
+            ("font_family", &payload.meta.font_family),
+            ("sidebar_width", &payload.meta.sidebar_width),
+        ] {
+            assert_eq!(meta.modified_at, 1000, "{name} 的配置戳要盖 now");
+            assert_eq!(meta.device_id, "me", "{name} 的配置戳要盖本机设备");
+        }
+        assert_eq!(payload.meta, settings_meta_of(&payload.settings_file));
+    }
+
+    #[test]
+    fn build_restore_payload_is_idempotent_and_beats_later_device_changes() {
+        let (restored, restored_settings, local, local_settings, remote) = restore_inputs();
+        let payload = build_restore_payload(
+            &restored,
+            &restored_settings,
+            &local,
+            &local_settings,
+            &remote,
+            1000,
+            "me",
+        );
+
+        let same = build_restore_payload(
+            &restored,
+            &restored_settings,
+            &local,
+            &local_settings,
+            &remote,
+            1000,
+            "me",
+        );
+        assert_eq!(same, payload, "同一组输入重算必须完全一致");
+
+        // 幂等：把产物当作本地 / 远端、同一个 now 再算一遍，逐字节不变，
+        // 墓碑不会越补越多、时间戳不会无限上涨。
+        let again = build_restore_payload(
+            &restored,
+            &restored_settings,
+            &payload.notes_file,
+            &payload.settings_file,
+            &payload.notes_file,
+            1000,
+            "me",
+        );
+        assert_eq!(again, payload, "对恢复结果再恢复一次必须稳定");
+
+        // 多设备：其他设备在快照之后的修改 / 新增，与恢复载荷 LWW 合并后，
+        // 恢复结果必须全部胜出（旧时间戳不能把它们带回来）。
+        assert_eq!(
+            merge_notes(&local, &payload.notes_file, 1000),
+            payload.notes_file,
+            "本地旧状态与恢复载荷合并后必须等于恢复载荷"
+        );
+        assert_eq!(
+            merge_notes(&remote, &payload.notes_file, 1000),
+            payload.notes_file,
+            "其他设备的最新状态与恢复载荷合并后必须等于恢复载荷"
+        );
+        assert_eq!(
+            merge_notes(&payload.notes_file, &payload.notes_file, 1000),
+            payload.notes_file
+        );
+        assert_eq!(
+            merge_settings(&local_settings, &payload.settings_file),
+            payload.settings_file,
+            "其他设备更新的设置也必须被恢复结果压住"
+        );
+    }
+
+    #[test]
+    fn restore_stamp_is_strictly_newer_than_known_timestamps() {
+        let restored = notes_file(vec![note("r1", "旧快照", 100, "old")], vec![]);
+        let settings = settings_of("light", 100, "old");
+        let local = notes_file(vec![], vec![]);
+        let remote = notes_file(
+            vec![
+                note("r1", "远端在 now 之后还改过", 1500, "zzz"),
+                note("late", "冲突窗口新增", 1600, "zzz"),
+            ],
+            vec![tomb("rt", 1700, "zzz")],
+        );
+
+        let stamp = restore_stamp(
+            &restored, &settings, &local, &settings, &remote, &settings, 1000,
+        );
+        assert_eq!(
+            stamp, 1701,
+            "必须严格晚于已知最大戳，否则同毫秒 / 更晚的远端修改会赢"
+        );
+        let payload =
+            build_restore_payload(&restored, &settings, &local, &settings, &remote, stamp, "me");
+        assert_eq!(
+            merge_notes(&remote, &payload.notes_file, stamp),
+            payload.notes_file,
+            "即便远端戳晚于传入的 now，恢复结果合并后仍必须胜出"
+        );
+        let r1 = payload
+            .notes_file
+            .notes
+            .iter()
+            .find(|n| n.id == "r1")
+            .unwrap();
+        assert_eq!(r1.content, "旧快照");
+        assert_eq!(r1.modified_at, 1701);
+    }
+
+    // ----- 从云端恢复：内存里的假 GitHub + 恢复编排 -----
+
+    #[derive(Default)]
+    struct GitState {
+        head: Option<String>,
+        commits: std::collections::HashMap<String, String>,
+        trees: std::collections::HashMap<String, BTreeMap<String, String>>,
+        blobs: std::collections::HashMap<String, String>,
+        next: u64,
+        seen: Vec<HttpRequest>,
+        /// 下一次 PATCH 分支时模拟「远端已被别的设备推进」：把 HEAD 切到该提交并返回 409。
+        conflict_heads: std::collections::VecDeque<String>,
+        /// 非 None 时 POST /git/blobs 直接返回该状态码，用来模拟推送失败。
+        fail_blob_status: Option<u16>,
+    }
+
+    #[derive(Clone)]
+    struct FakeGit {
+        inner: Arc<Mutex<GitState>>,
+    }
+
+    impl FakeGit {
+        fn new() -> Self {
+            Self {
+                inner: Arc::new(Mutex::new(GitState::default())),
+            }
+        }
+
+        fn new_blob(s: &mut GitState, text: &str) -> String {
+            let sha = format!("blob{}", s.next);
+            s.next += 1;
+            s.blobs.insert(sha.clone(), text.to_string());
+            sha
+        }
+
+        /// 只造根 tree + notes-book 子树两层，够 fetch_at / fetch_remote / push_remote 用。
+        fn new_tree_from_blobs(
+            s: &mut GitState,
+            notes: Option<&str>,
+            settings: Option<&str>,
+        ) -> String {
+            let mut root: BTreeMap<String, String> = BTreeMap::new();
+            let mut dir: BTreeMap<String, String> = BTreeMap::new();
+            if let Some(n) = notes {
+                dir.insert("notes.json".to_string(), Self::new_blob(s, n));
+            }
+            if let Some(st) = settings {
+                dir.insert("settings.json".to_string(), Self::new_blob(s, st));
+            }
+            if !dir.is_empty() {
+                let dir_sha = format!("tree{}", s.next);
+                s.next += 1;
+                s.trees.insert(dir_sha.clone(), dir);
+                root.insert("notes-book".to_string(), dir_sha);
+            } else {
+                let other = Self::new_blob(s, "readme");
+                root.insert("README.md".to_string(), other);
+            }
+            let root_sha = format!("tree{}", s.next);
+            s.next += 1;
+            s.trees.insert(root_sha.clone(), root);
+            root_sha
+        }
+
+        /// 造一个提交但不移动 HEAD（用于准备冲突窗口里远端要推进到的状态）。
+        fn make_commit(&self, notes: Option<&NotesFile>, settings: Option<&SettingsFile>) -> String {
+            let mut s = self.inner.lock().unwrap();
+            let notes_text = notes.map(|n| pretty(n).unwrap());
+            let settings_text = settings.map(|st| pretty(st).unwrap());
+            let tree = Self::new_tree_from_blobs(
+                &mut s,
+                notes_text.as_deref(),
+                settings_text.as_deref(),
+            );
+            let sha = format!("commit{}", s.next);
+            s.next += 1;
+            s.commits.insert(sha.clone(), tree);
+            sha
+        }
+
+        fn set_head(&self, sha: &str) {
+            self.inner.lock().unwrap().head = Some(sha.to_string());
+        }
+
+        fn head(&self) -> Option<String> {
+            self.inner.lock().unwrap().head.clone()
+        }
+
+        /// 造提交并直接设成当前 HEAD。
+        fn set_remote(&self, notes: &NotesFile, settings: &SettingsFile) -> String {
+            let sha = self.make_commit(Some(notes), Some(settings));
+            self.set_head(&sha);
+            sha
+        }
+
+        fn current_file(&self, name: &str) -> Option<String> {
+            let s = self.inner.lock().unwrap();
+            let root = s.commits.get(s.head.as_ref()?)?;
+            let dir = s.trees.get(root)?.get("notes-book")?;
+            let blob = s.trees.get(dir)?.get(name)?;
+            s.blobs.get(blob).cloned()
+        }
+
+        fn current_notes(&self) -> Option<NotesFile> {
+            self.current_file("notes.json")
+                .map(|t| serde_json::from_str(&t).expect("假远端的 notes.json 应可解析"))
+        }
+
+        fn current_settings(&self) -> Option<SettingsFile> {
+            self.current_file("settings.json")
+                .map(|t| serde_json::from_str(&t).expect("假远端的 settings.json 应可解析"))
+        }
+
+        fn conflict_on_next_patch(&self, new_head: String) {
+            self.inner.lock().unwrap().conflict_heads.push_back(new_head);
+        }
+
+        fn fail_blobs(&self, status: u16) {
+            self.inner.lock().unwrap().fail_blob_status = Some(status);
+        }
+
+        fn seen(&self) -> Vec<HttpRequest> {
+            self.inner.lock().unwrap().seen.clone()
+        }
+    }
+
+    impl Transport for FakeGit {
+        fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+            let mut s = self.inner.lock().unwrap();
+            s.seen.push(req.clone());
+            let u = req.url.as_str();
+            let m = req.method.as_str();
+            let body_json = || -> serde_json::Value {
+                serde_json::from_str(req.body.as_deref().unwrap_or("null"))
+                    .unwrap_or(serde_json::Value::Null)
+            };
+
+            let (status, body) = if m == "GET" && u.ends_with("/git/ref/heads/main") {
+                match &s.head {
+                    Some(h) => (200, serde_json::json!({"object": {"sha": h}}).to_string()),
+                    None => (409, "{\"message\":\"Git Repository is empty.\"}".to_string()),
+                }
+            } else if m == "GET" && u.contains("/git/commits/") {
+                let sha = u.rsplit('/').next().unwrap_or("");
+                match s.commits.get(sha) {
+                    Some(tree) => {
+                        (200, serde_json::json!({"tree": {"sha": tree}}).to_string())
+                    }
+                    None => (404, "{\"message\":\"Not Found\"}".to_string()),
+                }
+            } else if m == "GET" && u.contains("/git/trees/") {
+                let sha = u.rsplit('/').next().unwrap_or("");
+                match s.trees.get(sha) {
+                    Some(entries) => {
+                        let tree: Vec<serde_json::Value> = entries
+                            .iter()
+                            .map(|(path, sha)| {
+                                let is_tree = s.trees.contains_key(sha);
+                                serde_json::json!({
+                                    "path": path,
+                                    "mode": if is_tree { "040000" } else { "100644" },
+                                    "type": if is_tree { "tree" } else { "blob" },
+                                    "sha": sha,
+                                })
+                            })
+                            .collect();
+                        (200, serde_json::json!({"tree": tree}).to_string())
+                    }
+                    None => (404, "{\"message\":\"Not Found\"}".to_string()),
+                }
+            } else if m == "GET" && u.contains("/git/blobs/") {
+                let sha = u.rsplit('/').next().unwrap_or("");
+                match s.blobs.get(sha) {
+                    Some(text) => (
+                        200,
+                        serde_json::json!({"content": b64(text), "encoding": "base64"})
+                            .to_string(),
+                    ),
+                    None => (404, "{\"message\":\"Not Found\"}".to_string()),
+                }
+            } else if m == "POST" && u.ends_with("/git/blobs") {
+                if let Some(code) = s.fail_blob_status {
+                    (code, "{\"message\":\"boom\"}".to_string())
+                } else {
+                    let v = body_json();
+                    let text = v["content"].as_str().unwrap_or("").to_string();
+                    let sha = Self::new_blob(&mut s, &text);
+                    (201, serde_json::json!({"sha": sha}).to_string())
+                }
+            } else if m == "POST" && u.ends_with("/git/trees") {
+                let v = body_json();
+                // 模拟 GitHub 的 base_tree：从 base 根 tree 出发，新建 notes-book 子树（不原地改旧 tree）。
+                let base_root = match v.get("base_tree").and_then(|x| x.as_str()) {
+                    Some(base) => s.trees.get(base).cloned().unwrap_or_default(),
+                    None => BTreeMap::new(),
+                };
+                let mut root = base_root.clone();
+                let mut dir = base_root
+                    .get("notes-book")
+                    .and_then(|d| s.trees.get(d))
+                    .cloned()
+                    .unwrap_or_default();
+                let mut dir_touched = false;
+                for e in v["tree"].as_array().cloned().unwrap_or_default() {
+                    let path = e["path"].as_str().unwrap_or("");
+                    let sha = e["sha"].as_str().unwrap_or("");
+                    if let Some(name) = path.strip_prefix("notes-book/") {
+                        dir.insert(name.to_string(), sha.to_string());
+                        dir_touched = true;
+                    } else {
+                        root.insert(path.to_string(), sha.to_string());
+                    }
+                }
+                if dir_touched {
+                    let dir_sha = format!("tree{}", s.next);
+                    s.next += 1;
+                    s.trees.insert(dir_sha.clone(), dir);
+                    root.insert("notes-book".to_string(), dir_sha);
+                }
+                let tree_sha = format!("tree{}", s.next);
+                s.next += 1;
+                s.trees.insert(tree_sha.clone(), root);
+                (201, serde_json::json!({"sha": tree_sha}).to_string())
+            } else if m == "POST" && u.ends_with("/git/commits") {
+                let v = body_json();
+                let tree = v["tree"].as_str().unwrap_or("").to_string();
+                let sha = format!("commit{}", s.next);
+                s.next += 1;
+                s.commits.insert(sha.clone(), tree);
+                (201, serde_json::json!({"sha": sha}).to_string())
+            } else if m == "PATCH" && u.contains("/git/refs/heads/main") {
+                let v = body_json();
+                let sha = v["sha"].as_str().unwrap_or("").to_string();
+                if let Some(conflict_head) = s.conflict_heads.pop_front() {
+                    s.head = Some(conflict_head);
+                    (409, "{\"message\":\"Update is not a fast forward\"}".to_string())
+                } else {
+                    s.head = Some(sha);
+                    (
+                        200,
+                        serde_json::json!({"object": {"sha": s.head.clone().unwrap_or_default()}})
+                            .to_string(),
+                    )
+                }
+            } else if m == "POST" && u.ends_with("/git/refs") {
+                let v = body_json();
+                let sha = v["sha"].as_str().unwrap_or("").to_string();
+                s.head = Some(sha);
+                (201, "{\"ref\":\"refs/heads/main\"}".to_string())
+            } else {
+                (
+                    500,
+                    format!("unexpected {m} {u} (body: {:?})", req.body),
+                )
+            };
+            Ok(HttpResponse { status, body })
+        }
+    }
+
+    /// 恢复测试专用：每个用例一个独立的临时数据目录（.nbbackup 落在 data_dir 里，不能互相撞名）。
+    fn tmp_db_dir() -> (Arc<Mutex<Db>>, std::path::PathBuf) {
+        use std::sync::atomic::AtomicU64;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nb-sync-restore-test-{}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("notes.db")).unwrap();
+        (Arc::new(Mutex::new(db)), dir)
+    }
+
+    #[test]
+    fn restore_snapshot_with_pushes_then_overwrites_local_and_sets_state() {
+        let (db_lock, dir) = tmp_db_dir();
+        let local_id;
+        {
+            let mut db = db_lock.lock().unwrap();
+            local_id = db.create("恢复前的本地便笺", None, false).unwrap().id;
+            let mut st = default_state_with_repo(repo());
+            st.user = Some(GithubUser {
+                login: "alice".into(),
+                id: 1,
+                name: None,
+            });
+            db.save_sync_state(&st).unwrap();
+        }
+        let device = db_lock.lock().unwrap().device_id().to_string();
+        let now = chrono::Utc::now().timestamp_millis() + 60_000;
+
+        let snapshot = notes_file(
+            vec![note("restored-1", "快照里的便笺", 100, "old-device")],
+            vec![tomb("snapshot-gone", 110, "old-device")],
+        );
+        let snapshot_settings = settings_of("dark", 100, "old-device");
+        let current = notes_file(
+            vec![
+                note("restored-1", "快照后被远端改过", 500, "dev-c"),
+                note("remote-new", "快照后远端新增", 510, "dev-c"),
+            ],
+            vec![tomb("remote-gone", 520, "dev-c")],
+        );
+        let current_settings = settings_of("light", 500, "dev-c");
+
+        let fake = FakeGit::new();
+        let snapshot_sha = fake.set_remote(&snapshot, &snapshot_settings);
+        let current_sha = fake.make_commit(Some(&current), Some(&current_settings));
+        fake.set_head(&current_sha);
+        let gh = Github::with_transport(Box::new(fake.clone()));
+
+        let out = restore_snapshot_with(&gh, &db_lock, "tok", &snapshot_sha, now).unwrap();
+
+        assert!(out.backup_path.exists(), "恢复前必须先留下 .nbbackup");
+        assert!(
+            out.backup_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("notes-before-restore-"),
+            "备份文件名应保持 notes-before-restore-*.nbbackup"
+        );
+        assert_eq!(out.note_count, 1);
+        assert_eq!(out.commit.as_deref(), fake.head().as_deref());
+        assert_ne!(out.commit.as_deref(), Some(current_sha.as_str()));
+        assert_eq!(out.run.result.commit, out.commit);
+        assert!(out.run.result.pushed);
+        assert_eq!(out.run.result.total_notes, 1);
+        assert_eq!(out.run.removed_note_ids, vec![local_id.clone()]);
+        assert_eq!(out.run.changed_note_ids, vec!["restored-1".to_string()]);
+        assert!(out.run.settings_changed);
+        assert!(out.message.contains("已从历史版本恢复"));
+        assert_eq!(out.run.result.message, out.message);
+
+        let db = db_lock.lock().unwrap();
+        let local_notes = local_notes_file(&db).unwrap();
+        let local_settings = local_settings_file(&db).unwrap();
+        let pushed_notes = fake.current_notes().unwrap();
+        let pushed_settings = fake.current_settings().unwrap();
+        assert_eq!(local_notes, pushed_notes, "本地必须与推上去的 payload 完全一致");
+        assert_eq!(
+            local_settings, pushed_settings,
+            "配置也必须与推上去的 payload 一致"
+        );
+        assert!(db.get(&local_id).unwrap().is_none(), "快照外的本地便笺应被清掉");
+
+        let ids: BTreeSet<&str> = local_notes.notes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, BTreeSet::from(["restored-1"]));
+        let r1 = local_notes
+            .notes
+            .iter()
+            .find(|n| n.id == "restored-1")
+            .unwrap();
+        assert_eq!(r1.content, "快照里的便笺", "恢复必须回到快照内容");
+        assert_eq!(r1.modified_at, now);
+        assert_eq!(r1.device_id, device);
+        let tomb_ids: BTreeSet<&str> = local_notes
+            .tombstones
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(
+            tomb_ids,
+            BTreeSet::from([
+                local_id.as_str(),
+                "remote-gone",
+                "remote-new",
+                "snapshot-gone"
+            ]),
+            "快照里没有、但本地 / 远端已知的 id 都要补墓碑"
+        );
+        for t in &local_notes.tombstones {
+            assert_eq!(t.purged_at, now);
+            assert_eq!(t.device_id, device);
+        }
+        assert_eq!(
+            local_settings.settings.theme.as_ref().unwrap().value,
+            "dark"
+        );
+        assert_eq!(
+            local_settings.settings.theme.as_ref().unwrap().modified_at,
+            now
+        );
+        assert_eq!(
+            local_settings.settings.theme.as_ref().unwrap().device_id,
+            device
+        );
+
+        let st = db.sync_state();
+        assert_eq!(st.last_sync_at, Some(now));
+        assert_eq!(st.last_attempt_at, Some(now));
+        assert_eq!(st.last_commit.as_deref(), fake.head().as_deref());
+        assert_eq!(st.last_result.as_deref(), Some("ok"));
+        assert_eq!(st.last_error, None);
+        assert_eq!(st.last_message.as_deref(), Some(out.message.as_str()));
+        assert_eq!(st.settings_meta, settings_meta_of(&local_settings));
+        assert_eq!(st.settings_meta.theme.modified_at, now);
+        assert_eq!(st.settings_meta.theme.device_id, device);
+        drop(db);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_recomputes_against_latest_remote_on_conflict() {
+        let (db_lock, dir) = tmp_db_dir();
+        {
+            let mut db = db_lock.lock().unwrap();
+            db.apply_sync_notes(
+                &[
+                    note("local-new", "本地快照之后新增", 400, "dev-b"),
+                    note("r1", "本地改过的 r1", 450, "dev-b"),
+                ],
+                &[],
+            )
+            .unwrap();
+            db.save_sync_state(&default_state_with_repo(repo()))
+                .unwrap();
+        }
+        let device = db_lock.lock().unwrap().device_id().to_string();
+        let now = chrono::Utc::now().timestamp_millis() + 60_000;
+
+        let snapshot = notes_file(vec![note("r1", "快照里的 r1", 100, "old-device")], vec![]);
+        let snapshot_settings = settings_of("dark", 100, "old-device");
+        let before_conflict = notes_file(
+            vec![note("r1", "冲突前远端的最新 r1", 500, "dev-c")],
+            vec![],
+        );
+        let before_settings = settings_of("light", 500, "dev-c");
+        // 冲突窗口里别的设备又推了：新增 late、删了 late-gone，时间戳甚至晚于本次 now。
+        let after_conflict = notes_file(
+            vec![
+                note("r1", "冲突前远端的最新 r1", 500, "dev-c"),
+                note("late", "冲突窗口里新增的便笺", now + 50, "dev-c"),
+            ],
+            vec![tomb("late-gone", now + 60, "dev-c")],
+        );
+
+        let fake = FakeGit::new();
+        let snapshot_sha = fake.set_remote(&snapshot, &snapshot_settings);
+        let before_sha = fake.make_commit(Some(&before_conflict), Some(&before_settings));
+        fake.set_head(&before_sha);
+        let after_sha = fake.make_commit(Some(&after_conflict), Some(&before_settings));
+        fake.conflict_on_next_patch(after_sha.clone());
+        let gh = Github::with_transport(Box::new(fake.clone()));
+
+        let out = restore_snapshot_with(&gh, &db_lock, "tok", &snapshot_sha, now).unwrap();
+
+        let seen = fake.seen();
+        assert_eq!(
+            seen.iter()
+                .filter(|r| r.method == "GET" && r.url.ends_with("/git/ref/heads/main"))
+                .count(),
+            2,
+            "冲突后必须重新拉取最新远端再算"
+        );
+        assert_eq!(
+            seen.iter().filter(|r| r.method == "PATCH").count(),
+            2,
+            "第一次 PATCH 冲突，第二次成功"
+        );
+        assert_eq!(out.commit.as_deref(), fake.head().as_deref());
+        assert_ne!(out.commit.as_deref(), Some(after_sha.as_str()));
+
+        let expected_stamp = now + 61;
+        let db = db_lock.lock().unwrap();
+        let local_notes = local_notes_file(&db).unwrap();
+        assert_eq!(local_notes, fake.current_notes().unwrap());
+        let r1 = local_notes.notes.iter().find(|n| n.id == "r1").unwrap();
+        assert_eq!(r1.content, "快照里的 r1");
+        assert_eq!(r1.modified_at, expected_stamp);
+        assert_eq!(r1.device_id, device);
+        let tomb_ids: BTreeSet<&str> = local_notes
+            .tombstones
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(
+            tomb_ids,
+            BTreeSet::from(["late", "late-gone", "local-new"]),
+            "冲突窗口里远端新增 / 删除的 id 必须被重新算进恢复载荷"
+        );
+        for t in &local_notes.tombstones {
+            assert_eq!(
+                t.purged_at, expected_stamp,
+                "{} 必须严格晚于已知最大戳",
+                t.id
+            );
+            assert_eq!(t.device_id, device);
+        }
+        // 另一台设备拿着冲突窗口的状态与恢复载荷合并：恢复结果必须全胜。
+        assert_eq!(
+            merge_notes(&after_conflict, &local_notes, expected_stamp),
+            local_notes,
+            "冲突窗口新增的 late 不能复活"
+        );
+        let st = db.sync_state();
+        assert_eq!(st.last_result.as_deref(), Some("ok"));
+        assert_eq!(st.last_commit.as_deref(), fake.head().as_deref());
+        assert_eq!(st.last_sync_at, Some(now));
+        drop(db);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn backup_count(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("notes-before-restore-") && name.ends_with(".nbbackup")
+            })
+            .count()
+    }
+
+    #[test]
+    fn restore_push_failure_leaves_local_untouched() {
+        let (db_lock, dir) = tmp_db_dir();
+        {
+            let mut db = db_lock.lock().unwrap();
+            db.create("恢复前的本地便笺", None, false).unwrap();
+            db.save_sync_state(&default_state_with_repo(repo()))
+                .unwrap();
+        }
+        let before_notes = local_notes_file(&db_lock.lock().unwrap()).unwrap();
+        let before_settings = local_settings_file(&db_lock.lock().unwrap()).unwrap();
+        let now = chrono::Utc::now().timestamp_millis() + 60_000;
+
+        let snapshot = notes_file(vec![note("restored-1", "快照里的便笺", 100, "old")], vec![]);
+        let snapshot_settings = settings_of("dark", 100, "old");
+        let current = notes_file(vec![note("remote-1", "远端当前便笺", 500, "dev-c")], vec![]);
+        let current_settings = settings_of("light", 500, "dev-c");
+        let fake = FakeGit::new();
+        let snapshot_sha = fake.set_remote(&snapshot, &snapshot_settings);
+        let current_sha = fake.make_commit(Some(&current), Some(&current_settings));
+        fake.set_head(&current_sha);
+        fake.fail_blobs(500);
+        let gh = Github::with_transport(Box::new(fake.clone()));
+
+        let err = restore_snapshot_with(&gh, &db_lock, "tok", &snapshot_sha, now).unwrap_err();
+        assert!(err.to_string().contains("500"), "应返回真实的推送失败：{err}");
+        assert_eq!(backup_count(&dir), 1, "推送前也必须先完成备份");
+        assert_eq!(
+            fake.head().as_deref(),
+            Some(current_sha.as_str()),
+            "推送失败不能动远端 HEAD"
+        );
+        assert!(
+            !fake.seen().iter().any(|r| r.method == "PATCH"),
+            "blob 创建失败不应该再去动分支"
+        );
+
+        let db = db_lock.lock().unwrap();
+        assert_eq!(
+            local_notes_file(&db).unwrap(),
+            before_notes,
+            "推送失败本地便笺必须完全不动"
+        );
+        assert_eq!(
+            local_settings_file(&db).unwrap(),
+            before_settings,
+            "推送失败本地配置必须完全不动"
+        );
+        let st = db.sync_state();
+        assert_eq!(st.last_result, None, "失败的恢复不能把状态写成成功");
+        assert_eq!(st.last_sync_at, None);
+        assert_eq!(st.last_commit, None);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_conflict_exhaustion_leaves_local_untouched() {
+        let (db_lock, dir) = tmp_db_dir();
+        {
+            let mut db = db_lock.lock().unwrap();
+            db.create("恢复前的本地便笺", None, false).unwrap();
+            db.save_sync_state(&default_state_with_repo(repo()))
+                .unwrap();
+        }
+        let before_notes = local_notes_file(&db_lock.lock().unwrap()).unwrap();
+        let before_settings = local_settings_file(&db_lock.lock().unwrap()).unwrap();
+        let now = chrono::Utc::now().timestamp_millis() + 60_000;
+
+        let snapshot = notes_file(vec![note("restored-1", "快照里的便笺", 100, "old")], vec![]);
+        let snapshot_settings = settings_of("dark", 100, "old");
+        let current = notes_file(vec![note("remote-1", "远端当前便笺", 500, "dev-c")], vec![]);
+        let current_settings = settings_of("light", 500, "dev-c");
+        let fake = FakeGit::new();
+        let snapshot_sha = fake.set_remote(&snapshot, &snapshot_settings);
+        let current_sha = fake.make_commit(Some(&current), Some(&current_settings));
+        fake.set_head(&current_sha);
+        // 三次 PATCH 都冲突：HEAD 每次都停在「别的设备刚推的」那个提交上。
+        for _ in 0..3 {
+            fake.conflict_on_next_patch(current_sha.clone());
+        }
+        let gh = Github::with_transport(Box::new(fake.clone()));
+
+        let err = restore_snapshot_with(&gh, &db_lock, "tok", &snapshot_sha, now).unwrap_err();
+        assert!(
+            err.to_string().contains("冲突"),
+            "连续冲突应返回可读的冲突错误：{err}"
+        );
+        assert_eq!(
+            fake.seen().iter().filter(|r| r.method == "PATCH").count(),
+            3,
+            "共尝试 3 次推送"
+        );
+        assert_eq!(fake.head().as_deref(), Some(current_sha.as_str()));
+        assert_eq!(backup_count(&dir), 1);
+        let db = db_lock.lock().unwrap();
+        assert_eq!(
+            local_notes_file(&db).unwrap(),
+            before_notes,
+            "推送始终失败时本地便笺必须完全不动"
+        );
+        assert_eq!(
+            local_settings_file(&db).unwrap(),
+            before_settings,
+            "推送始终失败时本地配置必须完全不动"
+        );
+        assert_eq!(db.sync_state().last_result, None);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 端到端回归：6 条示例便笺 + 远端一条新便笺，真正走 run_with → apply_sync_notes。
+    /// 修复前 apply_sync_notes 的清理名单来自全表，会把 6 条示例便笺一起删掉。
+    #[test]
+    fn run_keeps_seeded_example_notes_when_remote_adds_a_note() {
+        let (db_lock, p) = tmp_db();
+        let seed_ids: Vec<String>;
+        {
+            let db = db_lock.lock().unwrap();
+            assert!(db.seed_if_empty().unwrap());
+            seed_ids = db
+                .list("", None, false)
+                .unwrap()
+                .into_iter()
+                .map(|n| n.id)
+                .collect();
+            assert_eq!(seed_ids.len(), 6);
+            db.save_sync_state(&default_state_with_repo(repo()))
+                .unwrap();
+        }
+
+        let remote = notes_file(vec![note("remote-1", "远端新便笺", 200, "dev-c")], vec![]);
+        let remote_settings = settings_of("light", 200, "dev-c");
+        let fake = FakeGit::new();
+        let head = fake.set_remote(&remote, &remote_settings);
+        let gh = Github::with_transport(Box::new(fake.clone()));
+
+        let out = run_with(&gh, &db_lock, "tok", 5_000).unwrap();
+        assert_eq!(out.result.pulled, 1, "远端新增一条应计入 pulled");
+        assert!(out.removed_note_ids.is_empty(), "示例便笺不能被当成被删的便笺");
+        assert_eq!(out.result.total_notes, 1);
+        assert_eq!(out.result.commit.as_deref(), Some(head.as_str()));
+
+        let db = db_lock.lock().unwrap();
+        assert_eq!(
+            db.list("", None, false).unwrap().len(),
+            7,
+            "6 条示例 + 1 条远端新便笺都应在"
+        );
+        for id in &seed_ids {
+            assert!(db.get(id).unwrap().is_some(), "示例便笺 {id} 被同步误删");
+        }
+        assert!(db.get("remote-1").unwrap().is_some());
+        assert_eq!(db.sync_notes().unwrap().len(), 1);
+        let pushed = fake.current_notes().unwrap();
+        assert_eq!(pushed.notes.len(), 1, "推上去的快照里不能混进示例便笺");
+        assert_eq!(pushed.notes[0].id, "remote-1");
         drop(db);
         let _ = std::fs::remove_file(p);
     }
