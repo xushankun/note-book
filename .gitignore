@@ -51,6 +51,8 @@ uia/__pycache__/
 uia/**/__pycache__/
 coverage/
 *.lcov
+# 发布流水线 build → publish 之间暂存的 ASCII 资产 / SHA256SUMS / release-notes
+release-assets/
 
 # 本地临时数据库 / 备份
 *.db

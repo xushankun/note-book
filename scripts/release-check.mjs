@@ -2,35 +2,59 @@
 /**
  * 发版前自检：把「靠人记」的几件事变成脚本断言。
  *
- * 为什么需要它：这个项目的版本号散在六个位置（package.json / tauri.conf.json /
- * Cargo.toml / Cargo.lock 的 notes-book 条目 / package-lock.json 的两处），
- * 发布说明在 docs/release-notes/，而打 tag 是不可逆的对外动作。历史上踩过的坑：
- *   - 只改了三处，忘了 Cargo.lock，`cargo test --locked` 直接失败
+ * 为什么需要它：版本号散在六个位置（package.json / tauri.conf.json / Cargo.toml /
+ * Cargo.lock 的 notes-book 条目 / package-lock.json 的两处），发布说明在
+ * docs/release-notes/，而打 tag 是不可逆的对外动作。历史上踩过的坑：
+ *   - 只改三处，忘了 Cargo.lock，`cargo test --locked` 直接失败
  *   - 改了四处，忘了 package-lock.json（2026-12-12 升 0.6.2 时踩的）
  *   - 版本号升了但忘了写 release notes，GitHub Release 正文一片空白
  *   - 工作区还有未提交改动就打了 tag，发出去的包里少了本地那几行
  *
  * 用法：
- *   npm run release:check          # 只检查，不改任何东西
- *   node scripts/release-check.mjs
+ *   npm run release:check          # 本地：tag 已存在会失败并提示 bump version
+ *   npm run release:check -- --ci  # CI：允许当前版本已有 tag（如 0.8.0 已发布）
+ *   npm run release:check -- --ci --allow-missing-notes
+ *                                  # Release 流水线：缺手写说明时允许 stage-release 按 git log 回退
  *
- * 退出码非 0 就不要打 tag。
+ * --ci 只放宽「tag 是否已存在」这一条；六处版本、发布说明、工作区干净仍然照查。
+ * --allow-missing-notes 只放宽「手写发布说明文件必须存在」：文件存在仍校验长度/标题。
+ * 两种模式都对 git 读取失败 fail-closed：读不到状态 / tag 列表就是失败，不能当干净。
+ *
+ * 退出码非 0 就不要打 tag / 不要发版。
  */
 
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { execSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
+const CI_MODE = process.argv.includes('--ci')
+// Release 流水线允许 docs/release-notes/vX.md 缺席（stage-release 会按 git log 回退生成说明）；
+// 日常 CI 不带这个参数，手写发布说明是必填项。
+const ALLOW_MISSING_NOTES = process.argv.includes('--allow-missing-notes')
 
 const fails = []
-const warns = []
 const ok = []
 
 function readJson(rel) {
   return JSON.parse(fs.readFileSync(path.join(ROOT, rel), 'utf8'))
+}
+
+function git(args) {
+  const r = spawnSync('git', args, { cwd: ROOT, encoding: 'utf8' })
+  return {
+    ok: r.status === 0,
+    status: r.status,
+    stdout: r.stdout ?? '',
+    stderr: (r.stderr ?? '').trim(),
+    error: r.error,
+  }
+}
+
+function gitFailureDetail(r) {
+  return r.stderr || r.error?.message || `退出码 ${r.status}`
 }
 
 /* ---------- 1. 版本号六处一致 ---------- */
@@ -84,14 +108,24 @@ if (distinct.size > 1) {
   ok.push(`版本号六处一致：${[...distinct][0]}`)
 }
 
-const version = pkgVersion
+const version = pkgVersion ?? ''
+const semverOk = /^\d+\.\d+\.\d+$/.test(version)
+if (!semverOk) {
+  fails.push(`package.json 版本号 "${version || '(缺失)'}" 不是 X.Y.Z 形式，无法生成 tag`)
+}
 
 /* ---------- 2. 发布说明存在且不是空壳 ---------- */
 
 const notesRel = `docs/release-notes/v${version}.md`
 const notesPath = path.join(ROOT, notesRel)
-if (!fs.existsSync(notesPath)) {
-  fails.push(`缺少发布说明：${notesRel}`)
+if (!semverOk) {
+  // 版本号本身就不合法时，上面的失败已经足够；不再拿它拼一个误导性的文件名去报缺文件。
+} else if (!fs.existsSync(notesPath)) {
+  if (ALLOW_MISSING_NOTES) {
+    ok.push(`未找到 ${notesRel}（--allow-missing-notes：release 流水线将按 git log 回退生成说明）`)
+  } else {
+    fails.push(`缺少发布说明：${notesRel}`)
+  }
 } else {
   const body = fs.readFileSync(notesPath, 'utf8').trim()
   if (body.length < 200) {
@@ -103,49 +137,66 @@ if (!fs.existsSync(notesPath)) {
   }
 }
 
-/* ---------- 3. 工作区干净 ---------- */
+/* ---------- 3. 工作区干净（读不到 git 状态 = 失败，不是跳过） ---------- */
 
-let dirty = ''
-try {
-  dirty = execSync('git status --porcelain', { cwd: ROOT, encoding: 'utf8' }).trim()
-} catch {
-  warns.push('读不到 git 状态（不是 git 仓库？），跳过工作区检查')
-}
-if (dirty) {
-  fails.push(
-    `工作区有未提交改动，先提交再发版：\n` +
-      dirty
-        .split('\n')
-        .slice(0, 10)
-        .map((l) => `    ${l}`)
-        .join('\n') +
-      (dirty.split('\n').length > 10 ? `\n    ...（还有 ${dirty.split('\n').length - 10} 行）` : ''),
-  )
-} else if (!dirty) {
-  ok.push('工作区干净')
-}
-
-/* ---------- 4. tag 是否已存在（只是提醒，不是阻断） ---------- */
-
-try {
-  const existing = execSync(`git tag --list "v${version}"`, { cwd: ROOT, encoding: 'utf8' }).trim()
-  if (existing) {
-    warns.push(`tag v${version} 已存在 —— 如果你是要重发，先删掉旧 tag`)
+const status = git(['status', '--porcelain'])
+if (!status.ok) {
+  fails.push(`读不到 git 工作区状态（git status --porcelain）：${gitFailureDetail(status)}`)
+} else {
+  const dirty = status.stdout.replace(/\r\n/g, '\n').replace(/\n+$/, '')
+  if (dirty) {
+    const dirtyLines = dirty.split('\n')
+    fails.push(
+      `工作区有未提交改动，先提交再发版：\n` +
+        dirtyLines
+          .slice(0, 10)
+          .map((l) => `    ${l}`)
+          .join('\n') +
+        (dirtyLines.length > 10 ? `\n    ...（还有 ${dirtyLines.length - 10} 行）` : ''),
+    )
+  } else {
+    ok.push('工作区干净')
   }
-} catch {
-  /* 忽略 */
+}
+
+/* ---------- 4. tag 是否已存在 ---------- */
+//
+// 本地：同名 tag 已存在 = 忘了 bump version，必须失败（否则会把旧 tag 当成新版发出去），
+//       也不会提示「可以打 tag」。
+// CI（--ci）：main 上的当前版本通常已有 tag（如 0.8.0），允许；但仍做了上面三项检查。
+
+if (semverOk) {
+  const tagName = `v${version}`
+  const listed = git(['tag', '--list', tagName])
+  if (!listed.ok) {
+    fails.push(`读不到 git tag 列表：${gitFailureDetail(listed)}` + '（不能在不知道 tag 是否已存在时放行）')
+  } else {
+    const exists = listed.stdout.split(/\r?\n/).some((l) => l.trim() === tagName)
+    if (exists && CI_MODE) {
+      ok.push(`tag ${tagName} 已存在（CI 模式允许；本地发新版本前需先 bump version）`)
+    } else if (exists) {
+      fails.push(
+        `tag ${tagName} 已存在 —— 本地发布不能复用旧 tag；请先 bump version（例如 npm version patch --no-git-tag-version），再走发布流程。`,
+      )
+    } else if (CI_MODE) {
+      ok.push(`tag ${tagName} 尚未创建（CI 模式允许）`)
+    }
+  }
 }
 
 /* ---------- 输出 ---------- */
 
 console.log('=== 发版自检 ===\n')
+if (CI_MODE) console.log('  模式：CI（允许当前版本已有 tag；其余检查不放松）\n')
 for (const s of ok) console.log(`  ✓ ${s}`)
-for (const w of warns) console.log(`  ! ${w}`)
 for (const f of fails) console.log(`  ✗ ${f}`)
 
 if (fails.length) {
-  console.log(`\n结果：不通过（${fails.length} 项）—— 修完再打 tag。`)
+  console.log(`\n结果：不通过（${fails.length} 项）—— 修完再${CI_MODE ? '提交' : '打 tag'}。`)
   process.exit(1)
+}
+if (CI_MODE) {
+  console.log('\n结果：通过（CI 模式）。')
 } else {
   console.log(`\n结果：通过。可以打 tag v${version}。`)
 }

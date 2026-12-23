@@ -1,0 +1,85 @@
+name: CI
+
+# 日常质量门：pull_request、push main、workflow_dispatch。
+# 只做类型/单测 + Rust 测试 + clippy + 发版元数据自检；不跑 e2e、不打包、不签名、不建 Release。
+#
+# 版本现实：main 上当前版本（如 0.8.0）通常已经有同名 tag。release-check 的 --ci 模式
+# 允许「tag 已存在」，但仍检查六处版本一致、发布说明、工作树干净；本地默认模式遇到
+# 同名 tag 会失败并提示 bump version（见 scripts/release-check.mjs）。
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: '1.100.0'
+
+jobs:
+  check:
+    name: Check (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # 让 release-check 能看到真实 tag 列表（--ci 允许已有 tag；没有 fetch-depth 0 会只看得到空列表）
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Setup Rust（固定 1.100.0 + clippy）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --component clippy --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install 失败（退出码 $LASTEXITCODE）" }
+          rustup default $env:RUST_TOOLCHAIN
+          if ($LASTEXITCODE -ne 0) { throw "rustup default 失败（退出码 $LASTEXITCODE）" }
+          rustc --version
+          cargo clippy --version
+
+      # 项目内的 .cargo/config.toml 指向 rsproxy.cn 国内镜像；GitHub 托管 runner 在海外，切官方源。
+      # 它是被 git 跟踪的文件，移除后工作区会显示删除；所以 release:check 之前要恢复（见末尾）。
+      - name: 切回官方 crates 源
+        shell: pwsh
+        run: Remove-Item src-tauri/.cargo/config.toml -Force -ErrorAction SilentlyContinue
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 类型检查与单元测试（覆盖率门槛）
+        run: npm run check
+
+      - name: Rust 测试
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Rust clippy（-D warnings）
+        run: cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+
+      # 临时移除的已跟踪文件要还原：release:check 的「工作树干净」必须反映提交内容，
+      # 而不是 CI 为了切源而制造出来的删除记录。
+      - name: 恢复 .cargo/config.toml（让干净树检查反映提交内容）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git checkout -- src-tauri/.cargo/config.toml
+          if ($LASTEXITCODE -ne 0) { throw '恢复 src-tauri/.cargo/config.toml 失败' }
+
+      - name: 发版前自检（--ci：六处版本 / 发布说明 / 干净树；允许当前版本已有 tag）
+        run: npm run release:check -- --ci
