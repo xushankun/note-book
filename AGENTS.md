@@ -37,8 +37,11 @@ node .shots/e2e.mjs --exe <exe> # 指定任意带调试端口的产物（release
 ## 约定
 
 - 提交：一事一提交，中文祈使句标题 + 正文说清「为什么」；`docs:` / `chore:` 不升版本号。
-- 版本号三处必须一致：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`。
-  CI 只在推 `v*` tag 时跑，推 main 不触发任何流水线。
+- 版本号六处由 `npm run release:check` 检查：`package.json`、`package-lock.json` 两处、
+  `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`。
+  日常 `ci.yml` 在 PR / push main 跑（含 clippy 与 `release:check -- --ci`）；发版只由 `v*` tag
+  触发 `release.yml`：build job 只读验证 → draft Release 回读 → publish job 最后公开。发布后
+  **不要删 tag 重推**；修 bug 发新 patch 版本。
 - 行尾：仓库按 `.gitattributes` 归一为 LF。编辑已有 CRLF 文件时不要混用行尾。
 - 覆盖率口径：`src/lib/` 十个文件必须 100%（分支 95%），其余只统计不设门槛。
   不要写「前端覆盖率 100%」——那只是 lib 层的数字。
@@ -50,10 +53,13 @@ node .shots/e2e.mjs --exe <exe> # 指定任意带调试端口的产物（release
   同步文件只写仓库的 `notes-book/` 目录；合并规则（LWW + 墓碑）在 `core/sync.rs`，改动必须保持幂等可交换。
   登录轮询在 Rust 后台线程（`github_login_start` 起线程，终态发 `github://login` 事件），设备码自动写剪贴板并打开浏览器；
   GitHub 请求走 `ureq` 且启用 `win-system-proxy`（Windows 系统代理），不能退回只读环境变量。
-  示例便笺用 `sync_exclude=1` 排除在同步之外（编辑/改色/置顶后清 0）；「从云端恢复」覆盖本地前必须先 `VACUUM INTO` 备份，
-  并把恢复结果作为新提交推回云端，否则下一次自动同步会把恢复结果改回去。
-- **改完 Rust 跑一次 `npm run lint:rust`**（clippy `-D warnings`）。它不在 CI 里 ——
-  发版当天不该被风格问题挡住 —— 所以没人替你喊。v0.7.1 前攒了 11 条。
+  示例便笺用 `sync_exclude=1` 排除在同步之外（编辑/改色/置顶后清 0）；`apply_sync_notes` 清理本地
+  多余行时也必须按同一口径排除它，已有回归测试。
+  「从云端恢复」走 `core/sync.rs`：与手动/自动同步、登录首同步共用 `SyncRunGuard`；**先 VACUUM INTO
+  备份、先推送成功，再覆盖本地**；恢复载荷的全部戳重盖成 now + 本机 device，并对当前已知但快照外
+  的 id 补墓碑；推送冲突最多重试 3 次并在每次重算。改恢复先看 `build_restore_payload` / `restore_snapshot_with`。
+- **改完 Rust 跑一次 `npm run lint:rust`**（clippy `-D warnings`）。日常 CI 也会跑它；
+  发版当天不该临时被风格问题挡住。v0.7.1 前攒过 11 条。
 - **别信注释里的数字和行号**。这份仓库的注释写得很细，但版本一升，里面的
   「69 条」「2307 行」「第 N 行」就会过期。要数字就实测（跑命令），要位置就搜符号。
 
