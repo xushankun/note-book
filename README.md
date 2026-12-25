@@ -242,7 +242,7 @@ WAL 模式。**v0.6.1 起 `notes.db-wal` 会在「关窗到托盘」和「退出
   每次同步一次原子提交，只写这两个文件，不碰仓库其它内容。
 - 本机 `settings` 表里多两行：`device_id`（本机设备 id）与 `sync`（绑定仓库、上次同步结果、配置字段修改戳）。
 - 示例便笺在 `notes` 表里标 `sync_exclude=1`，不进入同步快照、删除时不写墓碑；用户编辑/改色/置顶后标记清 0，从此正常同步。
-- 「从云端恢复」列出 `notes-book/notes.json` 的最近提交；选中后用该快照覆盖本地（覆盖前先 `VACUUM INTO` 备份到 `notes-before-restore-*.nbbackup`），并把恢复结果作为新提交推回云端。
+- 「从云端恢复」列出 `notes-book/notes.json` 的最近提交；选中后先 `VACUUM INTO` 备份本地（`notes-before-restore-*.nbbackup`），重盖时间戳、补墓碑并把恢复快照**先推回云端**；推送成功后才覆盖本地。推送冲突会重拉重算（最多 3 次）。
 - **token 不在数据库里**：只存 Windows 凭据管理器（target `notes-book:github-token`），不参与备份、导出与同步。
 - OAuth App 的 client_id 不是密钥：仓库已内置便笺自己的 OAuth App（`src-tauri/src/core/github.rs` 的
   `BUILTIN_CLIENT_ID`，已勾选 Enable Device Flow），普通用户点「登录 GitHub」即可，无需配置；
@@ -272,27 +272,28 @@ WAL 模式。**v0.6.1 起 `notes.db-wal` 会在「关窗到托盘」和「退出
 ### 日常回归（改完代码就跑这个）
 
 ```bash
-npm run regress               # 完整：单元 + e2e + 多窗口 + 视觉 + 交互 + UIA + Rust
-npm run regress -- --fast     # 只单元（约 27s，改前端时用）
-npm run regress -- --no-e2e   # 单元 + Rust（改后端时用）
-npm run regress -- --no-multi # 跳过两层探针（少等一分钟）
+npm run regress               # 完整：单元 + e2e + 备份 + 多窗口 + 视觉 + 交互 + UIA + Rust
+npm run regress -- --fast --allow-skip     # 只单元（约 27s，改前端时用）
+npm run regress -- --no-e2e --allow-skip   # 单元 + Rust（改后端时用）
+npm run regress -- --no-multi --allow-skip # 跳过两层探针（少等一分钟）
 ```
 
-输出是一张表，不是滚屏（下面是 2026-12-23 各层实测汇总；UIA 为早先结果）：
+输出是一张表，不是滚屏（下面是 2026-12-25 各层实测汇总）：
 
 **e2e 那一步的耗时波动最大**：需要重建前端与 debug exe 时会到 90s 以上，一次完整回归实测 253s（7 层、2026-12-13）；纯增量时 60s 上下。其余几层与缓存无关。
 
 ```
 ════════════════════════════════════════
- 回归结果  通过   7/7 层
+ 回归结果  通过   8/8 层
 ════════════════════════════════════════
- ✓ 单元     835 条通过      覆盖 96.73%
+ ✓ 单元     838 条通过      覆盖 91.88%
  ✓ e2e    69/69 通过
+ ✓ 备份     14/14 通过
  ✓ 多窗口    32/32 通过
  ✓ 视觉     47/47 通过
  ✓ 交互     14/14 通过
  ✓ UIA      8/8 通过
- ✓ Rust   210 passed + 4 ignored
+ ✓ Rust   213 passed + 4 ignored
 ════════════════════════════════════════
 ```
 
@@ -317,7 +318,7 @@ debug exe，不额外编译，合起来约 55s。少了这两层，改贴纸窗�
 | 改了 Rust，首次 | 再加一次 test profile 全量编译，约 5~7 分钟量级 |
 
 > **profile 隔离是硬约束**：`cargo test` 用 test profile，`tauri build --debug` 用 dev
-> profile，产物不共享且互相让对方的缓存失效。所以「七层都跑」必然有一层要付一次
+> profile，产物不共享且互相让对方的缓存失效。所以「八层都跑」必然有一层要付一次
 > 全量编译 —— 这不是脚本能优化掉的，是 Rust 构建模型的固有成本。脚本能做的是：
 > e2e 只在源码比 exe 新时才构建，以及把两层各编一次而不是编三次。
 >
@@ -343,7 +344,7 @@ python uia/run.py             # 原生窗口层（8 条断言：关窗进托盘�
 node .shots/probe-wal.mjs     # WAL 归零专项（5 条），同上
 node .shots/probe-update.mjs  # 更新链路专项（13 条，验到待安装为止），需要旧版本号的构建
 node .shots/e2e.mjs --exe <path>  # 换成任意带调试端口的产物（release 版也行）
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（210 passed + 4 ignored）
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（213 passed + 4 ignored）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（7 项）
 ```
@@ -358,12 +359,13 @@ npm run verify:bundle        # 打包产物校验（7 项）
 
 - **日常 CI**（`.github/workflows/ci.yml`，PR + push main）：类型检查 + 单测 + 覆盖率门槛、
   Rust 测试、`cargo clippy -D warnings`、发版元数据自检（六处版本 / 发布说明 / 干净树）；
-- **发版门**（`.github/workflows/release.yml`，tag 或手动预演）：上述检查，加构建 e2e 版 →
-  四个真实窗口脚本（e2e / 备份 / 布局 / 多窗口）→ 打包 → 产物校验 → **release 冒烟** →
+- **发版门**（`.github/workflows/release.yml`，tag 或手动预演）：日常 CI 的检查（现在含 `cargo clippy -D warnings`），加构建 e2e 版 →
+  e2e / 备份 / 视觉 / 多窗口 / 交互 / UIA 六个真实窗口脚本 → 打包 → 产物校验 → **release 冒烟** →
   **真实密码学验签** → ASCII 资产 / `SHA256SUMS` / 说明 → **draft Release 回读** → 最后一步公开。
 
-> `verify-round`、UIA、`probe-wal`、`probe-update`、`--scale` 仍只在本地 `npm run regress`
-> 或手动脚本里；`regress` 的完整七层也不含 `backup_test`。下面表里的「是否在 CI」只按实际触发算。
+> `probe-wal`、`probe-update`、`--scale` 仍只在本地或手动脚本里。`verify-round` 与 UIA 已加入发版门；
+> `backup_test` 也作为备份层进入 `npm run regress`（完整八层）。部分运行会留下未执行层，默认退出码 2；
+> 明确接受跳过时加 `--allow-skip`。下面表里的「是否在 CI」只按实际触发算。
 
 > **`release 冒烟` 补的是一个存在很久的缺口**：上面四个窗口脚本跑的都是
 > `tauri build --debug` 的产物，而用户装的是 release 包。历史上最严重的故障
@@ -399,8 +401,8 @@ npm run verify:bundle        # 打包产物校验（7 项）
 
 ### 前端测试
 
-2026-12-23 实测：35 个文件、**835 条**（比 v0.8.0 的 816 条多 19 条：保存失败不退出、
-flush 返回 false 的闸门与恢复备份/同步区/更新流程的回归）。下面各文件的条数是早先快照，会继续漂移。
+2026-12-25 实测：36 个文件、**838 条**（v0.8.1 后新增：恢复后全量刷新 1 条、`boot-theme` 2 条，
+并把 UpdateSection 的悬空定时器测试补成等待第二次结算）。下面各文件的条数是早先快照，会继续漂移。
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
@@ -442,28 +444,28 @@ flush 返回 false 的闸门与恢复备份/同步区/更新流程的回归）�
 
 ### 覆盖率怎么说才诚实
 
-`npm run test:coverage` 统计 `src` 下 **34 个运行时源码文件**（App + 11 个组件 + 11 个 hook
-+ 11 个 lib 文件），下面是 2026-12-23 的实测（v8 provider）。不在分母里的有四个：
+`npm run test:coverage` 统计 `src` 下 **35 个运行时源码文件**（App + 12 个组件 + 11 个 hook
+ + 10 个 lib 文件 + `boot-theme.ts`），下面是 2026-12-25 的实测（v8 provider）。不在分母里的有四个：
 `types.ts`（纯类型声明）、`main.tsx`（三行挂载）、`sticker.tsx`（贴纸入口，逻辑全在
 `useStickerWindow` 里，有测试）、`perf.ts`（只有打点与 `console`）。前两个写在
 `vitest.config.ts` 的 `exclude` 里，后两个本来就不在 `include` 的匹配范围内：
 
 | 指标 | 数字 |
 |---|---|
-| 语句 / 行 | 96.73% |
-| 分支 | 92.16% |
-| 函数 | 91.73% |
-| `src/lib/*`（10 个文件） | **语句 / 行 / 函数 100%，分支 99.09%**（硬门槛） |
-| `lib` 分支最低的 | `text.ts` 97.29%（门槛 95%，其余 9 个文件均 ≥ 100%） |
+| 语句 / 行 | 91.92%（行 94.96%） |
+| 分支 | 86.21% |
+| 函数 | 91.28% |
+| `src/lib/*`（10 个文件） | **语句 / 行 / 函数 100%，分支 99.15%**（硬门槛） |
+| `lib` 分支最低的 | `text.ts` 97.77%（门槛 95%，其余 9 个文件均 ≥ 100%） |
 | 行 100% 的组件 | `CaptureOverlay` / `TitleBar` / `TodoDrawer` / `StickerBody` / `Overlays` / `TrashDrawer` |
-| `Sidebar` | 98.37%，分支 86.78%，函数 96.29%（窗口化之后不再是 100%：测量/聚焦那几条只在真实布局里走到的分支） |
-| `SettingsDrawer` / `UpdateSection` | 94.26% / 95.28% |
-| `Editor` | 94.91%，分支 92.23%，函数 85.71% |
-| `icons.tsx` | 95.76%，分支 100%，函数 95.23% |
-| `useStore` / `useActiveNoteSync` / `useStickerAppearance` | 100% / 100% / 100% |
-| `useAutosave` | 96.00%，函数 75% |
-| `useStickerWindow` | 98.21%，分支 77.08%，函数 50% |
-| `App.tsx` | 89.73%，分支 85.54%，函数 **60.52%**（最弱一环；拖放、托盘、删除与改色都已搬出，剩内联箭头） |
+| `Sidebar` | 90.50%，分支 82.80%，函数 95.00%（窗口化之后不再是 100%：测量/聚焦那几条只在真实布局里走到的分支） |
+| `SettingsDrawer` / `UpdateSection` | 85.84% / 86.66% |
+| `Editor` | 92.94%，分支 90.38%，函数 92.85% |
+| `icons.tsx` | 97.67%，分支 95.00%，函数 95.23% |
+| `useStore` / `useActiveNoteSync` / `useStickerAppearance` | 100% / 94.00% / 100% |
+| `useAutosave` | 94.84%，函数 72.22% |
+| `useStickerWindow` | 87.20%，分支 65.21%，函数 95.00% |
+| `App.tsx` | 79.33%，分支 73.49%，函数 **71.57%**（最弱一环；拖放、托盘、删除与改色都已搬出，剩内联箭头） |
 
 **门槛只卡 `src/lib/` 十个文件**（语句 / 行 / 函数 100%，分支 95%），从 `vitest.config.ts` 的 glob 阈值生效。其余只统计、不设门槛，理由：
 
@@ -472,10 +474,11 @@ flush 返回 false 的闸门与恢复备份/同步区/更新流程的回归）�
 - 这些归 e2e（69 条）+ 三层探针（多窗口 32 条、视觉 47 条、交互 14 条）+ UIA 8 条 + Rust 命令层测试保证。
 
 所以不要再写「前端覆盖率 100%」—— 那只是十个纯逻辑文件的数字。
-要说「lib 层 100%，全 src 96.7%，端到端另算」。
+要说「lib 层 100%，全 src 约 91.9%，端到端另算」。
 
-> 这个数字有约 ±0.05 的采样噪声（少量异步分支是否被执行随定时器抖动），
-> 实测在 96.6 ~ 96.8 之间浮动，都属正常，不必怀疑自己改坏了什么。
+> 2026-12-25 把 vitest 升到 4.1.12 修掉 npm 安全告警后，同一批 838 条测试的覆盖率数字从 96.69% 降到 91.92%：
+> 这是新版本 coverage 的语句计数口径变化（总语句数从 4514 变成 2503），不是删了测试。阈值仍按文件生效并全部通过。
+> 数字仍有少量抖动（与异步分支和计时器有关），以本次 `npm run check` 的输出为准。
 
 > **口径这件事踩过六次**：第一次只统计 5 个文件就报「100%」；第二次把组件加进来报 51.5%；
 > 第三次报 84.5% 但 `include` 里漏了 `App.tsx`；第四次是发布说明把测试条数写错；
@@ -495,7 +498,7 @@ flush 返回 false 的闸门与恢复备份/同步区/更新流程的回归）�
 
 ### Rust 测试
 
-2026-12-23 实测：**214 条 = 210 passed + 4 ignored**（`cargo test --lib -- --list` 汇总）。
+2026-12-25 实测：**217 条 = 213 passed + 4 ignored**（`cargo test --lib -- --list` 汇总）。
 
 > 4 条 `#[ignore]` 是真需要外部样本的：2 条要连真实 GitHub（`NOTESBOOK_NET_TEST=1`），
 > 2 条要对打包产物做真实 minisign 验签（`NOTESBOOK_SIG_SAMPLE=<安装包 exe>`）。普通
@@ -618,7 +621,7 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 | 端到端（NSIS 安装后的程序） | 装后能启动并渲染（见下） | 手动 |
 
 > 这张表是**某一次**的实测快照，条数随测试增加会变。要当前数字就自己跑
-> `npm run regress`（七层汇总）或 `npm run check`（只单元）。真实签名校验（2 条 ignored）
+> `npm run regress`（八层汇总）或 `npm run check`（只单元）。真实签名校验（2 条 ignored）
 > 由发版 build job 打包后自动运行；本地可用 `NOTESBOOK_SIG_SAMPLE=<exe>` 手工复现。
 >
 > 表里没有 `cargo check` —— 流水线已经不跑它了，`cargo test` 编译的是它的严格超集
@@ -733,8 +736,8 @@ git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-流水线会校验六处版本一致、tag 形如 `vX.Y.Z`、与版本号逐字相同、且检出的提交就是该 tag
-指向的提交（防止打出「名字是 v0.2.0、内容是 main」的包），任一不符直接失败。
+流水线会校验六处版本一致、tag 形如 `vX.Y.Z`、与版本号逐字相同、检出的提交就是该 tag
+指向的提交（防止打出「名字是 v0.2.0、内容是 main」的包），且该提交位于 `main` 历史里（堵住任意分支打 tag 绕过 PR/CI）；任一不符直接失败。
 
 **想先预演**（刚改过打包配置、或不确定 Secret 是否还在时建议做）：去 Actions → Release →
 Run workflow，选 **main 分支**，`dry_run` 默认勾着 —— 跑的质量门、打包、**真实签名校验**
@@ -855,7 +858,7 @@ WebView2 的渲染进程沙箱在本机起不来：去掉这个参数后渲染�
   也能调用所有 Tauri 命令；所谓「贴纸只读」主要靠主窗状态与命令层检查。前提是页面脚本不执行，
   所以不是直接漏洞，但属于纵深防御缺口。
 - **同步远端数据没有大小上限**：`notes.json` / `settings.json` 被解析后会直接落库，
-  `parse_notes_file` 只检查 `format`，没有复验 10 万字便笺上限；仓库被篡改时可写入超长文本。
+`parse_notes_file` 只检查 `format`，没有复验 20 万字便笺上限；仓库被篡改时可写入超长文本。
 
 ## 已知限制
 
@@ -879,18 +882,18 @@ WebView2 的渲染进程沙箱在本机起不来：去掉这个参数后渲染�
 - **同步按墙钟时间做 LWW**：设备时钟明显偏差时，时间戳较晚的版本会压过更晚的真实编辑；
   同一条便笺没有逐字合并或冲突界面。彻底删除留 180 天墓碑，离线超过 180 天的设备可能把
   已删便笺带回来。
-- **从云端恢复是全量回滚**：会把本地覆盖回所选历史快照（覆盖前自动备份成
-  `notes-before-restore-*.nbbackup`），并给当前已知、快照中没有的便笺补墓碑后推回云端；
+- **从云端恢复是全量回滚**：先自动备份成 `notes-before-restore-*.nbbackup`，把所选快照重盖时间戳、
+  给当前已知但快照中没有的便笺补墓碑，**推送成功后才覆盖本地**；推送冲突会重拉重算。
   恢复期间不能与同步并发。请保留返回的备份文件。
-- **卸载不会删除本地数据**。卸载程序不动 `%LOCALAPPDATA%\NotesBook\`；要彻底清除请先备份，
-  再手动删除该目录，并到 Windows 凭据管理器删除 `notes-book:github-token`（若登录过）。
+- **卸载默认不删除本地数据**。卸载确认页勾选「删除应用程序数据」时，安装器会删除 `%LOCALAPPDATA%\NotesBook\`；
+  不勾选则保留。Windows 凭据管理器里的 `notes-book:github-token` 不随卸载删除，若登录过请手动清除；
+  要彻底清除建议先备份再卸载并勾选该选项。
 - **不再写入开机自启项**（v0.4.1 移除）。老版本勾过「开机自动启动」的机器，保存
   设置时会主动删掉那条遗留注册表项 —— 界面上已经找不到的开关，不该继续生效。
   清理失败只记一条警告，不挡住其它设置落库。
   自启的 `--silent` 参数分支也已在 v0.7.1 删除：注册表那侧从 v0.4.1 起就「只删不写」，
   这个参数再也不会出现。**清理老用户注册表残留的逻辑保留** —— 卸载或升级后还在偷偷
   自启，比没有更糟。
-- **通知可能被静默拦截**。未签名应用的系统通知在部分环境不弹，已降级为应用内提示。
 - **未签名**。首次运行有 SmartScreen 提示。同样因为未签名，点「立即更新」时
   安全软件（360、火绒等）可能把「安装包替换程序自身 exe」判为可疑并拦截。
   被拦时应用**不会退出**：它会探一次安装器进程，发现它刚启动就没了，就停在

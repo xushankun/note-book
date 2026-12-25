@@ -1561,6 +1561,18 @@ mod tests {
         );
     }
 
+    /// 卸载器默认只删 \${BUNDLEID}（WebView2 缓存）；真实数据在
+    /// %LOCALAPPDATA%\\NotesBook。这个钩子必须只在勾选删除数据且非更新时
+    /// 执行，否则要么用户以为删干净了、要么更新把便笺删了。
+    #[test]
+    fn hook_deletes_real_data_dir_only_when_requested() {
+        let s = hooks_nsh();
+        assert!(s.contains("NSIS_HOOK_POSTUNINSTALL"), "卸载钩子宏名必须对" );
+        assert!(s.contains("$DeleteAppDataCheckboxState = 1"), "没判断勾选项");
+        assert!(s.contains("$UpdateMode <> 1"), "升级时也会删数据");
+        assert!(s.contains(r"$LOCALAPPDATA\NotesBook"), "删的不是 NotesBook 数据目录");
+    }
+
     /// 钩子只在「没有完成页可点」的通道里重启。
     ///
     /// 图形向导自带「运行应用」勾选框，我们再拉一次就是两个进程。

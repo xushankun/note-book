@@ -216,7 +216,7 @@ export function toggleTodoAtCaret(content: string, caret: number): EditResult | 
  *  否则正文里写个数组 `[1,2]` 都会被改写。
  */
 export function autoFormatTodo(content: string, caret: number): EditResult | null {
-  const { start, text } = lineBounds(content, caret)
+  const { start } = lineBounds(content, caret)
   // 光标必须在刚敲完的位置之后
   const head = content.slice(start, caret)
   // 尾部的 `\s?` 是给「打完 `[]` 顺手敲了个空格」这个习惯留的：
@@ -225,8 +225,6 @@ export function autoFormatTodo(content: string, caret: number): EditResult | nul
   const mx = head.match(/^(\s*)\[[xX]\]\s?$/)
   const hit = m ?? mx
   if (!hit) return null
-  // 已经带列表符号的不再重复处理
-  if (/^\s*[-*]\s/.test(text)) return null
 
   const done = Boolean(mx)
   const prefix = `${hit[1]!}- [${done ? 'x' : ' '}] `

@@ -300,6 +300,23 @@ pub fn reopen_after_restore(app: &AppHandle, note_id: &str) {
     }
 }
 
+/// 整库从备份恢复后，旧贴纸窗还显示旧库内容 —— 销毁后按恢复后的库重开。
+/// 不能只改内存状态：恢复替换了整张 stickers 表，旧窗口的 note_id 可能已经不在。
+pub fn reset_after_restore(app: &AppHandle) {
+    let labels: Vec<String> = app
+        .webview_windows()
+        .keys()
+        .filter(|label| note_id_of_label(label).is_some())
+        .cloned()
+        .collect();
+    for label in labels {
+        if let Some(w) = app.get_webview_window(&label) {
+            let _ = w.destroy();
+        }
+    }
+    restore_all(app);
+}
+
 /// 从窗口 label 反推 note_id（关窗事件里用）。
 pub fn note_id_from_label(label: &str) -> Option<&str> {
     note_id_of_label(label)

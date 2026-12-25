@@ -14,7 +14,7 @@
 
 | 触发 | build job | publish job |
 |---|---|---|
-| push `vX.Y.Z` tag（且 HEAD 等于 tag commit、六处版本一致） | 跑 | 跑：draft → 回读 → 公开 |
+| push `vX.Y.Z` tag（且 HEAD 等于 tag commit、六处版本一致、提交在 main 历史里） | 跑 | 跑：draft → 回读 → 公开 |
 | `workflow_dispatch` + `dry_run=true`，选 main | 跑 | 跳过（不创建任何 Release） |
 | `workflow_dispatch` + `dry_run=true`，选已推 tag | 跑 | 跳过 |
 | `workflow_dispatch` + `dry_run=false`，选 tag | 跑 | 跑 |
@@ -139,8 +139,8 @@ build（contents: read）
   → release-check --ci --allow-missing-notes（六处版本 / 说明 / 干净树）
   → 校验 tag 格式 / 与版本逐字一致 / HEAD == tag commit
   → 移除国内 cargo 镜像
-  → npm ci → npm run check → cargo test --locked
-  → 构建 e2e 调试版 → e2e / 备份 / 布局 / 多窗口 四个真实窗口脚本
+  → npm ci → npm run check → cargo test --locked → cargo clippy -D warnings
+  → 构建 e2e 调试版 → e2e / 备份 / 视觉 / 多窗口 / 交互 + UIA 六个真实窗口脚本
   → npx tauri build --bundles nsis（只此 step 注入签名私钥）
   → verify:bundle → release exe 冒烟
   → stage-release.mjs（ASCII 资产 + SHA256SUMS + release-notes，旧签结构检查）
@@ -154,7 +154,7 @@ publish（contents: write，不 checkout）
   → 上传 exe / .sig / SHA256SUMS.txt
   → 回读 draft：isDraft=true、tag、3 个资产名/数量/大小/digest、正文与 release-notes.md 一致
   → 最后一步 gh release edit --draft=false --latest
-  → 只读回读 isDraft=false；公开后不再改任何资产/tag
+  → 只读回读 isDraft=false；latest 指针最多重试 5 次（每次隔 2s）；公开后不再改任何资产/tag
 ```
 
 某一步失败时：build 失败 → 不建 Release；publish 在 draft 之前失败 → 无 Release；draft 创建/上传/回读失败 → 只剩 draft，重跑会删掉该 draft 重新建；公开后 → 只读，不再改。**绝不再出现「先公开、后冒烟」**。
@@ -185,7 +185,7 @@ publish（contents: write，不 checkout）
 1. **Settings → General → Releases → Immutable Releases**：发布后资产和 tag 不能改；私有仓库是否可用以 GitHub 当前 plan 为准。开启前先确认 draft-first 流程已跑通（旧流程会在公开后改资产名，会直接锁死）。
 2. **Rules → Rulesets → tag ruleset**（`refs/tags/v*`）：restrict updates + restrict deletions（可选 restrict creations），防止移动/删除已发布 tag。
 3. **main 分支保护 / ruleset**：要求 PR、required status check `Check (Windows x64)`、禁止 force push。
-4. **Settings → Code security**：打开 Dependabot alerts / security updates；Actions 默认权限设 read-only（workflow 已显式声明权限）。
+4. **Settings → Code security**：打开 Dependabot alerts / security updates、Secret scanning、Push protection、Private vulnerability reporting；Actions 默认权限设 read-only（workflow 已显式声明权限）；可开启 Delete branches on merge 清理已合分支。`SECURITY.md` 提供私密报告入口。
 5. 可选：给 `publish` job 加 `environment: production` 审批与分支限制（单人自审时可暂缓）。
 
 ## 验收「更新链路」

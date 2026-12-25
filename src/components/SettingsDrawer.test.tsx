@@ -137,15 +137,17 @@ function renderSettings(
   const { store, toasts, setSettings, setInfo } = fakeStore(s, fontOpts)
   const onClose = vi.fn()
   const onRestored = vi.fn()
+  const onAfterRestore = vi.fn()
   const utils = render(
     <SettingsDrawer
       store={store}
       onClose={onClose}
       onRestored={onRestored}
+      onAfterRestore={onAfterRestore}
       flushPending={flushPending}
     />,
   )
-  return { ...utils, toasts, setSettings, setInfo, onClose, onRestored, flushPending }
+  return { ...utils, toasts, setSettings, setInfo, onClose, onRestored, onAfterRestore, flushPending }
 }
 
 beforeEach(() => {
@@ -337,13 +339,14 @@ describe('SettingsDrawer 从备份恢复', () => {
 
   it('确认后执行恢复，刷新统计并通知外部', async () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true)
-    const { setInfo, onRestored, toasts } = renderSettings()
+    const { setInfo, onRestored, onAfterRestore, toasts } = renderSettings()
 
     fireEvent.click(screen.getByText('从备份恢复'))
 
     await waitFor(() => expect(api.restoreBackup).toHaveBeenCalledWith('D:/dir'))
     expect(setInfo).toHaveBeenCalled()
-    expect(onRestored).toHaveBeenCalled()
+    expect(onAfterRestore).toHaveBeenCalled()
+    expect(onRestored).not.toHaveBeenCalled()
     expect(String(toasts.at(-1)?.[0])).toContain('已恢复 12 条')
     // 提示里要给出自动备份的文件名，用户才知道怎么退回
     expect(String(toasts.at(-1)?.[1])).toContain('pre-restore.nbbackup')
@@ -359,15 +362,15 @@ describe('SettingsDrawer 从备份恢复', () => {
     expect(api.restoreBackup).not.toHaveBeenCalled()
   })
 
-  it('恢复失败要报错，且不调 onRestored（否则列表会以为成功了）', async () => {
+  it('恢复失败要报错，且不调 onAfterRestore（否则界面会以为成功了）', async () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true)
     api.restoreBackup.mockRejectedValue(new Error('备份文件损坏'))
-    const { toasts, onRestored } = renderSettings()
+    const { toasts, onAfterRestore } = renderSettings()
 
     fireEvent.click(screen.getByText('从备份恢复'))
 
     await waitFor(() => expect(String(toasts.at(-1)?.[0])).toContain('恢复失败'))
-    expect(onRestored).not.toHaveBeenCalled()
+    expect(onAfterRestore).not.toHaveBeenCalled()
   })
 
   /* ---------- 落盘顺序（防静默丢数据）----------
@@ -439,13 +442,13 @@ describe('SettingsDrawer 从备份恢复', () => {
     // 这条守的是恢复路径真的会看这个返回值，而不是把它当成功继续。
     vi.spyOn(window, 'confirm').mockReturnValue(true)
     const flushPending = vi.fn().mockResolvedValue(false)
-    const { toasts, onRestored } = renderSettings(settings(), flushPending)
+    const { toasts, onAfterRestore } = renderSettings(settings(), flushPending)
 
     fireEvent.click(screen.getByText('从备份恢复'))
 
     await waitFor(() => expect(String(toasts.at(-1)?.[0])).toContain('恢复已取消'))
     expect(api.restoreBackup).not.toHaveBeenCalled()
-    expect(onRestored).not.toHaveBeenCalled()
+    expect(onAfterRestore).not.toHaveBeenCalled()
   })
 
   it('同步前 flush 返回 false 时中止同步，并在同步区显示原因', async () => {
@@ -500,11 +503,12 @@ describe('SettingsDrawer 数据目录与 WAL', () => {
 })
 
 describe('SettingsDrawer 关闭', () => {
-  it('点「完成」先通知外部刷新再关闭', () => {
-    const { onRestored, onClose } = renderSettings()
+  it('点「完成」先通知外部刷新列表再关闭（恢复后全量刷新另有 onAfterRestore）', () => {
+    const { onRestored, onAfterRestore, onClose } = renderSettings()
     fireEvent.click(screen.getByText('完成'))
 
     expect(onRestored).toHaveBeenCalledTimes(1)
+    expect(onAfterRestore).not.toHaveBeenCalled()
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 

@@ -351,7 +351,13 @@ impl Db {
         Ok(note)
     }
 
-    /// 保存内容。空内容（去空白后）不落盘；已存在的便笺空内容则视为清空 → 进回收站。
+    /// 保存内容。清空正文只是一次普通编辑：不自动把便笺移入回收站。
+    ///
+    /// 以前这里把空内容当成删除（trash 后返回 false），前端不知道「已保存」
+    /// 其实是「被删除」，列表不刷新；停顿超过 600ms 后再输入会先写进回收站里的
+    /// 旧行、随后列表刷新把当前便笺切走。空白便笺由切走时的 drop_empty_drafts
+    /// 处理；进回收站只由显式删除/移动来触发。
+    /// 回收站里的行不能通过 save 写回（先在回收站恢复它）。
     /// 返回是否实际写入。
     pub fn save(&mut self, id: &str, content: &str) -> AppResult<bool> {
         if content.chars().count() > MAX_CONTENT_CHARS {
@@ -367,10 +373,8 @@ impl Db {
             None => return Err(AppError::NotFound(format!("便笺 {id}"))),
         };
 
-        if content.trim().is_empty() {
-            // 清空即删除（进回收站），但保留可恢复性
-            self.trash(id)?;
-            return Ok(false);
+        if old.deleted_at.is_some() {
+            return Err(AppError::NotFound(format!("便笺 {id} 在回收站里，不能保存")));
         }
 
         if old.content == content {
@@ -766,6 +770,9 @@ impl Db {
             )?;
             tx.execute("DELETE FROM versions WHERE note_id = ?1", params![id])?;
             tx.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
+            // 与 purge/empty_trash 保持一致：空白草稿若曾开过贴纸窗，记录也要一起走，
+            // 不然它会在配额里占位直到下次启动的孤儿清理。
+            tx.execute("DELETE FROM stickers WHERE note_id = ?1", params![id])?;
         }
         tx.commit()?;
         Ok(ids.len() as i64)
@@ -1519,7 +1526,7 @@ impl Db {
         }
         let file = fs::File::create(dest)?;
         let mut zipw = zip::ZipWriter::new(file);
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::FileOptions<'_, '_, ()> =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
         zipw.start_file("notes.db", opts)?;
@@ -1820,6 +1827,35 @@ mod tests {
         assert_eq!(db.list("", None, false).unwrap().len(), 1);
         // 空白字符同理 —— 不是「看起来空」，是真的要留白
         assert!(db.create("   \n\t ", None, true).is_ok());
+    }
+
+    /// 清空正文后停顿、再继续输入不能被当成删除：这是编辑中的常见动作。
+    #[test]
+    fn clearing_content_keeps_note_active_and_editable() {
+        let mut db = tmp_db();
+        let n = db.create("原文", None, false).unwrap();
+
+        assert!(db.save(&n.id, "").unwrap());
+        let emptied = db.get(&n.id).unwrap().unwrap();
+        assert_eq!(emptied.content, "");
+        assert!(emptied.deleted_at.is_none(), "清空正文不能自动进回收站");
+        assert_eq!(db.list("", None, false).unwrap().len(), 1);
+
+        assert!(db.save(&n.id, "重写后的字").unwrap());
+        let rewritten = db.get(&n.id).unwrap().unwrap();
+        assert_eq!(rewritten.content, "重写后的字");
+        assert!(rewritten.deleted_at.is_none());
+    }
+
+    /// 回收站里的旧行不能从过期界面/旧窗口继续写进来。
+    #[test]
+    fn save_rejects_note_in_trash() {
+        let mut db = tmp_db();
+        let n = db.create("原文", None, false).unwrap();
+        db.trash(&n.id).unwrap();
+
+        assert!(db.save(&n.id, "不能写").is_err());
+        assert_eq!(db.get(&n.id).unwrap().unwrap().content, "原文");
     }
 
     /// 保存不再产生历史版本。
@@ -2301,11 +2337,16 @@ mod tests {
     #[test]
     fn dropped_drafts_do_not_enter_trash() {
         let mut db = tmp_db();
-        db.create("", None, true).unwrap();
+        let n = db.create("", None, true).unwrap();
+        db.add_sticker(&n.id, Some(10), Some(20), 260, 300).unwrap();
         db.drop_empty_drafts(None).unwrap();
         assert!(
             db.list("", None, true).unwrap().is_empty(),
             "空白草稿不该出现在回收站里"
+        );
+        assert!(
+            db.list_stickers().unwrap().is_empty(),
+            "空白草稿清掉时贴纸记录也要一起清，不能继续占配额"
         );
     }
 

@@ -76,7 +76,9 @@ function renderEditor(opts: Opts = {}) {
       onToggleTodos={noop}
       todosOpen={false}
       draft={opts.draft ?? current?.content ?? ''}
-      setDraft={setDraft}
+      // vitest 5 的 vi.fn 类型更严格：这里只在运行时当 spy 用，
+      // 传给组件的签名就是普通 (s: string) => void。
+      setDraft={setDraft as unknown as (s: string) => void}
     />,
   )
   return { ...utils, store, autosave, setDraft }

@@ -446,6 +446,14 @@ describe('UpdateSection 待安装', () => {
     // 用户在安全软件里放行后回来重试
     fireEvent.click(screen.getByText('重试安装'))
     await waitFor(() => expect(api.installUpdate).toHaveBeenCalledTimes(2))
+    // 第二次点击也会再排一个 QUIT_DELAY_MS 定时器。必须等它把 installerAlive
+    // 再探一次并回到 blocked，否则它悬到下一个用例：beforeEach 的 mockReset
+    // 会令 quitForUpdate 变成 undefined，触发 Unhandled Rejection；
+    // 或者提前调用 quitForUpdate 造成后续断言假绿。
+    await waitFor(() => expect(api.installerAlive).toHaveBeenCalledTimes(2), {
+      timeout: QUIT_DELAY_MS + 1500,
+    })
+    expect(api.quitForUpdate).not.toHaveBeenCalled()
   })
 
   it('探不到安装器状态时按原逻辑退出（不因为探测失败就卡住）', async () => {

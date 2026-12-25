@@ -56,10 +56,13 @@
 import { spawn, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import { ROOT } from './lib/testenv.mjs'
+import { ROOT, TEST_TMP_DIR, assertSafeDataDir } from './lib/testenv.mjs'
 
 const IMAGE_NAME = 'notes-book.exe'
 const DEFAULT_EXE = path.join(ROOT, 'src-tauri', 'target', 'release', 'notes-book.exe')
+/** 不能拿真实 %LOCALAPPDATA%\NotesBook 来冒烟：release exe 打开库时会跑迁移和回收站清理。 */
+const SMOKE_DATA_DIR = path.join(TEST_TMP_DIR, `smoke-release-${process.pid}`)
+assertSafeDataDir(SMOKE_DATA_DIR)
 
 /**
  * 窗口短边低于这个值就算「没渲染出来」。
@@ -260,7 +263,13 @@ async function main() {
     )
   }
 
-  const child = spawn(EXE, [], { stdio: 'ignore', detached: false })
+  fs.rmSync(SMOKE_DATA_DIR, { recursive: true, force: true })
+  fs.mkdirSync(SMOKE_DATA_DIR, { recursive: true })
+  const child = spawn(EXE, [], {
+    stdio: 'ignore',
+    detached: false,
+    env: { ...process.env, NOTESBOOK_DATA_DIR: SMOKE_DATA_DIR },
+  })
   activeChild = child
   const startedAt = Date.now()
   let treeInfo = ''
@@ -351,6 +360,9 @@ async function main() {
 function done(rootPid, forceFail = false) {
   killTree(rootPid ?? activeChild?.pid)
   activeChild = null
+  try {
+    fs.rmSync(SMOKE_DATA_DIR, { recursive: true, force: true })
+  } catch {}
   const passed = results.filter((r) => r.ok).length
   console.log(`\n${passed}/${results.length} 通过`)
   // 异常退出时一条断言都可能没跑：0/0 不能因为 0===0 就返回成功。

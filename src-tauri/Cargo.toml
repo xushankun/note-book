@@ -1,6 +1,6 @@
 [package]
 name = "notes-book"
-version = "0.8.1"
+version = "0.8.2"
 description = "便笺 · 随手记，随时找"
 authors = ["notes-book"]
 edition = "2021"
@@ -21,7 +21,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 chrono = { version = "0.4", features = ["serde"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 open = "5"
 
 # 应用更新：HTTP + 哈希 + 签名校验

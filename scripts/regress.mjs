@@ -57,6 +57,8 @@ const NO_E2E = args.includes('--no-e2e')
 const NO_MULTI = args.includes('--no-multi')
 /** 把 --scale 透传给 e2e：多灌 5000 条，外加窗口化的结构性断言（多花约 90s）。 */
 const SCALE = args.includes('--scale')
+/** 只跑部分层时必须显式加 --allow-skip，否则有 skip 的回归以退出码 2 结束。 */
+const ALLOW_SKIP = args.includes('--allow-skip')
 
 /** 每一层的结果：status = pass | fail | skip */
 const layers = []
@@ -149,7 +151,7 @@ function summarize(out, name) {
     return { detail: total ? `${total} 条通过` : '条数未解析', extra: '' }
   }
   // e2e 与两层探针的结论行都是「68/68 通过」这种形状，共用一套解析。
-  if (name === 'e2e' || name === 'probe' || name === 'visual' || name === 'uia') {
+  if (name === 'e2e' || name === 'probe' || name === 'visual' || name === 'uia' || name === 'backup') {
     const m = stripAnsi(out).match(/(\d+)\/(\d+) 通过/)
     // 没跑到汇总行时，先分清「构建阶段就挂了」和「跑完了但没打出条数」。
     // 两者处置完全不同：前者一条断言都没执行，后者是断言/脚本本身有问题。
@@ -295,6 +297,7 @@ async function main() {
     layers.push({ name: '交互', status: 'skip', detail: '--fast 跳过', ms: 0 })
     layers.push({ name: 'UIA', status: 'skip', detail: '--fast 跳过', ms: 0 })
     layers.push({ name: 'e2e', status: 'skip', detail: '--fast 跳过', ms: 0 })
+    layers.push({ name: '备份', status: 'skip', detail: '--fast 跳过', ms: 0 })
     return finish(t0)
   }
 
@@ -328,6 +331,24 @@ async function main() {
     layers.push({ name: '视觉', status: 'skip', detail: '--no-e2e 跳过', ms: 0 })
     layers.push({ name: '交互', status: 'skip', detail: '--no-e2e 跳过', ms: 0 })
     layers.push({ name: 'UIA', status: 'skip', detail: '--no-e2e 跳过', ms: 0 })
+  }
+
+  // ---- 2.5 备份/恢复专项 ----
+  // 它此前只在 release 里跑、不在本地 regress 里；备份恢复是用户唯一的回滚路径，
+  // 不该出现「本地全绿，却只有发版才知道它坏了」。复用 e2e 刚编好的 debug exe。
+  if (!NO_E2E) {
+    process.stdout.write('备份  WAL/损坏文件专项 … ')
+    const b = await run('backup', process.execPath, ['.shots/backup_test.mjs'])
+    const bs = summarize(b.out, 'backup')
+    const ok = b.code === 0
+    layers.push({ name: '备份', status: ok ? 'pass' : 'fail', ...bs, ms: b.ms })
+    console.log(ok ? `✓ ${bs.detail}` : '✗ 失败')
+    if (!ok) {
+      printFailure('备份', b.out)
+      return finish(t0)
+    }
+  } else {
+    layers.push({ name: '备份', status: 'skip', detail: '--no-e2e 跳过', ms: 0 })
   }
 
   // ---- 3. 多窗口与视觉核对 ----
@@ -469,7 +490,12 @@ function finish(t0) {
   }
   console.log('════════════════════════════════════════\n')
 
-  process.exit(failed.length ? 1 : 0)
+  if (failed.length) process.exit(1)
+  if (skipped.length && !ALLOW_SKIP) {
+    console.log(' 有未执行层；退出码 2。只想跳过部分层时显式加 --allow-skip。')
+    process.exit(2)
+  }
+  process.exit(0)
 }
 
 main().catch((e) => {
