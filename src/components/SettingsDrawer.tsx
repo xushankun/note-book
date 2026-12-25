@@ -18,7 +18,10 @@ import { SyncSection } from './SyncSection'
 interface Props {
   store: Store
   onClose: () => void
+  /** 点「完成」时通知外部刷新列表。 */
   onRestored: () => void
+  /** 整库恢复成功：由 App 重新读取设置/列表/当前便笺；允许 async。 */
+  onAfterRestore: () => void | Promise<void>
   /**
    * 把防抖队列里还没落盘的内容冲出去。**所有会丢数据的动作前都要调它。**
    *
@@ -37,7 +40,7 @@ interface Props {
   flushPending: () => Promise<boolean>
 }
 
-export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Props) {
+export function SettingsDrawer({ store, onClose, onRestored, onAfterRestore, flushPending }: Props) {
   const { state, actions } = store
   const { settings, info } = state
   const [busy, setBusy] = useState<string | null>(null)
@@ -176,7 +179,7 @@ export function SettingsDrawer({ store, onClose, onRestored, flushPending }: Pro
         `已恢复 ${r.noteCount} 条`,
         `恢复前数据已备份到 ${r.autoBackup.split(/[\\/]/).pop()}`,
       )
-      onRestored()
+      await onAfterRestore()
     } catch (e) {
       actions.toast('恢复失败', String(e))
     } finally {

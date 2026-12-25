@@ -1208,6 +1208,31 @@ describe('App 右键菜单与抽屉', () => {
     yes.mockRestore()
   })
 
+  it('整库恢复成功后按新库重读设置、列表和当前正文，替换旧编辑器状态', async () => {
+    const yes = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    dialog.open.mockResolvedValue('D:/data/x.nbbackup')
+    api.listNotes.mockResolvedValue([summary('n1'), summary('n2')])
+    api.getSettings.mockResolvedValue({ ...settings(), theme: 'dark', fontSize: 'lg' })
+    api.getNote.mockResolvedValue(note('n1', { content: '恢复后的新正文' }))
+    const { actions } = setStore({
+      notes: [summary('n1'), summary('n2')],
+      current: note('n1', { content: '恢复前的旧正文' }),
+    })
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('设置'))
+    fireEvent.click(await screen.findByText('从备份恢复'))
+
+    await waitFor(() => expect(api.restoreBackup).toHaveBeenCalledWith('D:/data/x.nbbackup'))
+    await waitFor(() =>
+      expect(actions.setCurrent).toHaveBeenCalledWith(expect.objectContaining({ id: 'n1', content: '恢复后的新正文' })),
+    )
+    expect(actions.setSettings).toHaveBeenCalledWith(expect.objectContaining({ theme: 'dark', fontSize: 'lg' }))
+    expect(actions.reload).toHaveBeenCalled()
+    expect(actions.setUndo).toHaveBeenCalledWith(null)
+    yes.mockRestore()
+  })
+
   it('点回收站能打开回收站抽屉', async () => {
     setStore({ notes: [summary('n1')] })
     render(<App />)

@@ -43,3 +43,17 @@
     nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
   ${EndIf}
 !macroend
+
+; Tauri 卸载器的「删除应用程序数据」只会删 $LOCALAPPDATA\${BUNDLEID}
+; （com.shankun.notesbook，WebView2 缓存目录）。真实便笺库在
+; %LOCALAPPDATA%\NotesBook（core::db::data_dir）：不补这个钩子，用户勾选后
+; 以为清干净了，notes.db 却还在。
+; 只在该勾选项被选中且不是升级卸载（/UPDATE）时执行。Windows 凭据管理器里的
+; notes-book:github-token 不在目录内，按 README 的卸载说明单独提醒。
+!macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    SetShellVarContext current
+    RMDir /r "$LOCALAPPDATA\NotesBook"
+  ${EndIf}
+!macroend

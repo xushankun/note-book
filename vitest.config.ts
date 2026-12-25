@@ -42,6 +42,7 @@ export default defineConfig({
        * glob 阈值，顶层不设，各组互相独立。
        */
       include: [
+        'src/boot-theme.ts',
         'src/lib/text.ts',
         'src/lib/autosave.ts',
         'src/lib/sublabel.ts',
@@ -76,6 +77,7 @@ export default defineConfig({
         'src/types.ts',
       ],
       thresholds: {
+        'src/boot-theme.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
         'src/lib/text.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/autosave.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },
         'src/lib/sublabel.ts': { statements: 100, branches: 95, functions: 100, lines: 100 },

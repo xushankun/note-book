@@ -208,13 +208,22 @@ function needsBuild() {
     }
   }
   walk(path.join(ROOT, 'src-tauri', 'src'), ['.rs'])
+  // build.rs、capabilities、Cargo.lock、图标和 NSIS 钩子也参与产物；只改
+  // 它们时旧 exe 仍是「最新」的假象，e2e 就会去测旧权限/旧资源。
+  walk(path.join(ROOT, 'src-tauri', 'icons'), ['.png', '.ico'])
   walk(path.join(ROOT, 'src'), ['.ts', '.tsx'])
 
   // 配置改动也必须重编（图标、窗口参数、identifier 都在里面）
   for (const cfg of [
     path.join(ROOT, 'src-tauri', 'tauri.conf.json'),
     path.join(ROOT, 'src-tauri', 'Cargo.toml'),
+    path.join(ROOT, 'src-tauri', 'Cargo.lock'),
+    path.join(ROOT, 'src-tauri', 'build.rs'),
+    path.join(ROOT, 'src-tauri', 'windows', 'hooks.nsh'),
+    path.join(ROOT, 'src-tauri', 'capabilities', 'default.json'),
+    path.join(ROOT, 'src-tauri', 'capabilities', 'sticker.json'),
     path.join(ROOT, 'index.html'),
+    path.join(ROOT, 'sticker.html'),
     // **e2e 专用配置也要算**。它决定 `--remote-debugging-port` 有没有写进
     // 二进制 —— 漏掉它，exe 照样能启动、窗口也正常显示，只是**没有调试端口**，
     // 表现是「CDP 9222 在 60 秒内没就绪」，看起来像应用崩了或锁屏，

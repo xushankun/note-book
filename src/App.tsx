@@ -289,6 +289,29 @@ export default function App() {
     }
   }, [])
 
+  /* ---------- 整库恢复后重新从数据库读取整个界面状态 ----------
+   * 只刷新列表不够：备份里的设置与当前便笺正文也可能跟现在不同。
+   * 如果编辑区仍拿着旧草稿，下一次自动保存会把它写回刚恢复的库。
+   * 所以设置、列表、当前便笺都按「恢复后的库」重新读一遍，并清掉旧撤销条。 */
+  const afterRestore = useCallback(async () => {
+    try {
+      const [settings, notes] = await Promise.all([
+        api.getSettings(),
+        api.listNotes(state.query, state.filterColor, false),
+      ])
+      actions.setSettings(settings)
+      const keepCurrent = currentId != null && notes.some((n) => n.id === currentId)
+      const targetId = keepCurrent ? currentId : notes[0]?.id ?? null
+      const fresh = targetId ? await api.getNote(targetId) : null
+      actions.setCurrent(fresh)
+      actions.setUndo(null)
+      await actions.reload()
+    } catch (e) {
+      // 库已经恢复成功，不能把「刷新界面失败」说成「恢复失败」。
+      actions.toast('恢复成功，但刷新界面失败', `${String(e)}。请重启应用后再继续使用`)
+    }
+  }, [actions, currentId, state.filterColor, state.query])
+
   /* ---------- 自动同步定时器 ----------
    *
    * 节流在 Rust 侧（last_attempt_at，至少间隔 5 分钟）；这里每 60 秒问一次，
@@ -643,6 +666,7 @@ export default function App() {
           // 顺序反了就等于没做 —— 内容早已随旧库一起被替换掉。
           flushPending={() => autosave.flush()}
           onRestored={() => void actions.reload()}
+          onAfterRestore={afterRestore}
         />
       )}
 

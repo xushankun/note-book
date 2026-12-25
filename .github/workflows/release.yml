@@ -116,6 +116,16 @@ jobs:
             if ($head -ne $tagCommit) { throw "检出的提交 $head 不是 tag $tag 指向的 $tagCommit" }
             Write-Output "tag 存在且与版本号一致：$tag -> $tagCommit"
 
+            # 只允许 main 历史里的提交发版，堵住「任意分支打 tag 绕过 PR/日常 CI」。
+            # tag 触发的 checkout 不保证带 origin/main；显式拉一次再比祖先关系。
+            git fetch --no-tags origin main 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw '读取 origin/main 失败，无法确认 tag 提交在 main 历史里' }
+            $mainCommit = (git rev-parse --verify origin/main).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($mainCommit)) { throw '解析 origin/main 失败' }
+            git merge-base --is-ancestor $head $mainCommit
+            if ($LASTEXITCODE -ne 0) { throw "tag $tag 的提交 $head 不在 main($mainCommit) 的历史里，拒绝发布" }
+            Write-Output "tag 提交在 main 历史里：$head"
+
             if ($isDispatch -and $dryRun) {
               Write-Output '手动预演（ref=tag）：只构建与验证，不创建任何 Release'
             } else {
@@ -149,15 +159,18 @@ jobs:
       - name: Rust 测试
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-      # ---------- 真实窗口验收：沿用发布前已有的四道门 ----------
-      # 四个脚本串行（都抢 9222 调试端口），跑的是 debug 构建产物；任何一步失败即阻断打包。
+      - name: Rust clippy（-D warnings）
+        run: npm run lint:rust
+
+      # ---------- 真实窗口验收：五脚本 + UIA ----------
+      # 五个 CDP 脚本串行（都抢 9222 调试端口）、再加 UIA 原生窗口层，跑的是 debug 构建产物；任何一步失败即阻断打包。
       - name: 生成 e2e 专用配置
         run: node scripts/make-e2e-config.mjs 9222
 
       - name: 构建 e2e 版（内嵌 dist + 调试端口）
         run: npx tauri build --debug --no-bundle -c .shots/tauri.e2e.conf.json
 
-      - name: 真实窗口验收（e2e + 备份 + 布局 + 多窗口）
+      - name: 真实窗口验收（e2e + 备份 + 视觉 + 多窗口 + 交互 + UIA）
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -165,7 +178,8 @@ jobs:
             '.shots/e2e.mjs',
             '.shots/backup_test.mjs',
             '.shots/verify-v032.mjs',
-            '.shots/probe-sticker.mjs'
+            '.shots/probe-sticker.mjs',
+            '.shots/verify-round.mjs'
           )
           foreach ($s in $scripts) {
             Write-Output ""
@@ -174,7 +188,13 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "$s 失败，退出码 $LASTEXITCODE" }
           }
           Write-Output ''
-          Write-Output '四个真实窗口脚本全部通过'
+          Write-Output '真实窗口脚本全部通过（e2e / 备份 / 视觉 / 多窗口 / 交互）'
+
+          Write-Output ''
+          Write-Output '========== uia/run.py =========='
+          python uia/run.py
+          if ($LASTEXITCODE -ne 0) { throw "uia/run.py 失败，退出码 $LASTEXITCODE" }
+          Write-Output 'UIA 原生窗口脚本通过'
 
       # ---------- 打包（带更新签名） ----------
       # 签名私钥只在这一步的 env 里可见。缺私钥直接失败：没有 .sig 的包客户端会拒绝更新。
@@ -429,9 +449,16 @@ jobs:
           $rel = ($raw -join "`n") | ConvertFrom-Json
           if ($rel.isDraft -ne $false) { throw '公开后回读仍是 draft，公开没有生效' }
 
-          $latestRaw = & gh api "repos/$repo/releases/latest" --jq .tag_name
-          if ($LASTEXITCODE -ne 0) { throw "公开后读取 latest 失败（退出码 $LASTEXITCODE）" }
-          $latestTag = ([string]($latestRaw -join "`n")).Trim()
+          # GitHub 的 latest 指针有短暂一致性延迟；公开后立刻读一次就可能还是旧值。
+          # 发布本身已成功，这里只读地重试几次；不修改 Release，也不因为瞬时延迟误红。
+          $latestTag = ''
+          for ($i = 1; $i -le 5; $i++) {
+            $latestRaw = & gh api "repos/$repo/releases/latest" --jq .tag_name
+            if ($LASTEXITCODE -ne 0) { throw "公开后读取 latest 失败（退出码 $LASTEXITCODE）" }
+            $latestTag = ([string]($latestRaw -join "`n")).Trim()
+            if ($latestTag -eq $tag) { break }
+            if ($i -lt 5) { Start-Sleep -Seconds 2 }
+          }
           if ($latestTag -ne $tag) { throw "公开后 latest 指向 '$latestTag'，期望 $tag" }
           Write-Output "已公开：$tag  $($rel.url)（latest）"
           Write-Output '发布后不再修改任何资产或 tag；如需变更请 bump version 发新版本。'

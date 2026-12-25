@@ -401,8 +401,15 @@ pub fn backup_database(state: State<'_, AppState>, path: String) -> Result<Backu
 /// 从 .nbbackup 恢复。恢复前会自动把当前数据备份到同目录，
 /// 返回 autoBackup 路径供前端展示「出事能退回哪里」。
 #[tauri::command]
-pub fn restore_backup(state: State<'_, AppState>, path: String) -> Result<RestoreResult, String> {
-    with_db(&state, |db| db.restore_backup(std::path::Path::new(&path)))
+pub fn restore_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<RestoreResult, String> {
+    let result = with_db(&state, |db| db.restore_backup(std::path::Path::new(&path)))?;
+    // 旧库的贴纸窗还显示旧内容；销毁后按恢复后的 stickers 表重新开。
+    crate::sticker_window::reset_after_restore(&app);
+    Ok(result)
 }
 
 /// 合并 WAL，让 notes.db 可被用户手动安全复制。
