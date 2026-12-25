@@ -24,6 +24,12 @@ import sys
 import time
 import traceback
 
+# GitHub Actions 的 Windows runner 默认 stdout 编码是 cp1252；打印中文会直接
+# UnicodeEncodeError（还没跑任何用例就退出）。控制台输出显式改成 UTF-8。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)

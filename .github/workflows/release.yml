@@ -192,6 +192,7 @@ jobs:
 
           Write-Output ''
           Write-Output '========== uia/run.py =========='
+          $env:PYTHONIOENCODING = 'utf-8'
           python uia/run.py
           if ($LASTEXITCODE -ne 0) { throw "uia/run.py 失败，退出码 $LASTEXITCODE" }
           Write-Output 'UIA 原生窗口脚本通过'
