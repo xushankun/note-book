@@ -2486,4 +2486,68 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(p);
     }
+    /// 真实 GitHub 往返：显式提供一次性私有仓库与 token 才会运行，普通测试/CI 不联网。
+    /// 用法：
+    ///   NOTESBOOK_SYNC_TEST_TOKEN=<token> NOTESBOOK_SYNC_TEST_REPO=<repo> cargo test --lib live_github_sync_roundtrip -- --ignored
+    /// 仓库会自动初始化，测试结束后由调用方删除（测试本身不创建/删除仓库，避免误删）。
+    #[test]
+    #[ignore = "需要真实 GitHub：设 NOTESBOOK_SYNC_TEST_TOKEN / NOTESBOOK_SYNC_TEST_REPO 后加 --ignored"]
+    fn live_github_sync_roundtrip() {
+        let token = match std::env::var("NOTESBOOK_SYNC_TEST_TOKEN") {
+            Ok(t) if !t.trim().is_empty() => t,
+            _ => { eprintln!("跳过：未设置 NOTESBOOK_SYNC_TEST_TOKEN"); return; }
+        };
+        let repo_name = match std::env::var("NOTESBOOK_SYNC_TEST_REPO") {
+            Ok(r) if !r.trim().is_empty() => r,
+            _ => { eprintln!("跳过：未设置 NOTESBOOK_SYNC_TEST_REPO"); return; }
+        };
+        let client = crate::core::github::Github::new();
+        let repo = client.get_repo(&token, "xushankun", &repo_name).expect("获取测试仓库");
+
+        let (a_lock, a_path) = tmp_db();
+        let a_id = {
+            let mut db = a_lock.lock().unwrap();
+            let n = db.create("来自设备 A 的真实便笺", None, false).unwrap();
+            let mut st = db.sync_state();
+            st.repo = Some(repo.clone());
+            db.save_sync_state(&st).unwrap();
+            n.id
+        };
+        let out_a = run_with(&client, &a_lock, &token, chrono::Utc::now().timestamp_millis()).expect("设备 A 首次同步");
+        assert!(out_a.result.pushed, "首次同步应把本地便笺推到 GitHub");
+
+        let (b_lock, b_path) = tmp_db();
+        {
+            let db = b_lock.lock().unwrap();
+            let mut st = db.sync_state();
+            st.repo = Some(repo.clone());
+            db.save_sync_state(&st).unwrap();
+        }
+        let out_b = run_with(&client, &b_lock, &token, chrono::Utc::now().timestamp_millis()).expect("设备 B 首次拉取");
+        assert_eq!(out_b.result.total_notes, 1);
+        {
+            let db = b_lock.lock().unwrap();
+            let got = db.get(&a_id).unwrap().unwrap();
+            assert_eq!(got.content, "来自设备 A 的真实便笺");
+        }
+        {
+            let mut db = b_lock.lock().unwrap();
+            db.save(&a_id, "来自设备 B 的真实编辑").unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        run_with(&client, &b_lock, &token, chrono::Utc::now().timestamp_millis()).expect("设备 B 推送编辑");
+
+        let out_a2 = run_with(&client, &a_lock, &token, chrono::Utc::now().timestamp_millis()).expect("设备 A 拉取编辑");
+        assert!(out_a2.result.pulled >= 1, "设备 A 应拉到 B 的编辑");
+        let a_content = a_lock.lock().unwrap().get(&a_id).unwrap().unwrap().content;
+        assert_eq!(a_content, "来自设备 B 的真实编辑");
+
+        let commits = client
+            .list_commits(&token, &repo.owner, &repo.name, "notes-book/notes.json", 20)
+            .expect("真实历史提交");
+        assert!(commits.len() >= 2, "真实仓库应至少有两次同步提交，实际 {}", commits.len());
+
+        let _ = std::fs::remove_file(a_path);
+        let _ = std::fs::remove_file(b_path);
+    }
 }

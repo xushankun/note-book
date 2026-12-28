@@ -293,7 +293,7 @@ npm run regress -- --no-multi --allow-skip # 跳过两层探针（少等一分�
  ✓ 视觉     47/47 通过
  ✓ 交互     14/14 通过
  ✓ UIA      8/8 通过
- ✓ Rust   218 passed + 4 ignored
+ ✓ Rust   218 passed + 5 ignored
 ════════════════════════════════════════
 ```
 
@@ -344,7 +344,7 @@ python uia/run.py             # 原生窗口层（8 条断言：关窗进托盘�
 node .shots/probe-wal.mjs     # WAL 归零专项（5 条），同上
 node .shots/probe-update.mjs  # 更新链路专项（13 条，验到待安装为止），需要旧版本号的构建
 node .shots/e2e.mjs --exe <path>  # 换成任意带调试端口的产物（release 版也行）
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（218 passed + 4 ignored）
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（218 passed + 5 ignored）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（7 项）
 ```
@@ -497,12 +497,14 @@ npm run verify:bundle        # 打包产物校验（7 项）
 
 ### Rust 测试
 
-2026-12-28 实测：**222 条 = 218 passed + 4 ignored**（`cargo test --lib -- --list` 汇总）。
+2026-12-28 实测：**223 条 = 218 passed + 5 ignored**（`cargo test --lib -- --list` 汇总）。
 
-> 4 条 `#[ignore]` 是真需要外部样本的：2 条要连真实 GitHub（`NOTESBOOK_NET_TEST=1`），
-> 2 条要对打包产物做真实 minisign 验签（`NOTESBOOK_SIG_SAMPLE=<安装包 exe>`）。普通
+> 5 条 `#[ignore]` 是真需要外部样本的：2 条要连真实 GitHub（`NOTESBOOK_NET_TEST=1`），
+> 2 条要对打包产物做真实 minisign 验签（`NOTESBOOK_SIG_SAMPLE=<安装包 exe>`），
+> 1 条是真实 GitHub 同步回环（`NOTESBOOK_SYNC_TEST_TOKEN` + `NOTESBOOK_SYNC_TEST_REPO`，
+> 用一次性私有仓库跑 A 推 → B 拉 → B 改推 → A 拉，跑完由调用方删仓）。普通
 > `cargo test` 会把它们显示为 ignored，不再把「没跑」算成 passed。发版 build job 打包后
-> 会设置 `NOTESBOOK_SIG_SAMPLE` 并加 `--ignored` 真跑那 2 条签名测试；联网两条仍由人工跑。
+> 会设置 `NOTESBOOK_SIG_SAMPLE` 并加 `--ignored` 真跑那 2 条签名测试；联网测试仍由人工跑。
 
 | 位置 | 条数 | 覆盖什么 |
 |---|---|---|
