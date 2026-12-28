@@ -298,6 +298,7 @@ const main = async () => {
    *     按序号点 items[1] 正好点回空白条自己 —— select() 里
    *     `id === currentId` 直接 return，清理逻辑根本不执行，断言于是假红。
    */
+  const countBeforeClean = await cdp.eval(`document.querySelectorAll('.item').length`)
   const clean = await cdp.eval(`(async () => {
     const newBtn = [...document.querySelectorAll('.side-head .side-actions button')]
       .find(b => /新建/.test(b.title || ''));
@@ -322,9 +323,9 @@ const main = async () => {
   log(!clean.noBtn, '顶部新建按钮可点击（找不到就说明选择器又过期了）', String(clean.noBtn || false))
   log(!clean.noTarget, '有标题的便笺至少一条可供切走（夹具前提）', String(clean.noTarget || false))
   log(
-    clean.afterCreate === 7 && clean.final === 6 && clean.blankRows === 0,
+    clean.afterCreate === countBeforeClean + 1 && clean.final === countBeforeClean && clean.blankRows === 0,
     '新建确实加了一条，切到有内容的那条后空白草稿被清掉',
-    `新建后 ${clean.afterCreate} 条 → 切走后 ${clean.final} 条，空标题 ${clean.blankRows} 行`,
+    `新建前 ${countBeforeClean} 条 → 新建后 ${clean.afterCreate} 条 → 切走后 ${clean.final} 条，空标题 ${clean.blankRows} 行`,
   )
 
   console.log(await cdp.shot('R3-空白草稿清理后'))
