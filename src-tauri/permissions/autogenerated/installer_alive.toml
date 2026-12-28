@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-installer-alive"
+description = "Enables the installer_alive command without any pre-configured scope."
+commands.allow = ["installer_alive"]
+
+[[permission]]
+identifier = "deny-installer-alive"
+description = "Denies the installer_alive command without any pre-configured scope."
+commands.deny = ["installer_alive"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sync-list-snapshots"
+description = "Enables the sync_list_snapshots command without any pre-configured scope."
+commands.allow = ["sync_list_snapshots"]
+
+[[permission]]
+identifier = "deny-sync-list-snapshots"
+description = "Denies the sync_list_snapshots command without any pre-configured scope."
+commands.deny = ["sync_list_snapshots"]

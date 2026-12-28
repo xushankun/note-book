@@ -230,7 +230,9 @@ async function main() {
 
   let wsUrl = null
   // attach 模式给更长的等待：dev 模式要先编译 Rust 再启动窗口
-  const attempts = attach ? 120 : 45
+  // GitHub runner 冷启动可能明显慢于本机；45 次(27s)曾在 release 上超时，
+  // 导致 0/1「CDP 连接」失败。给足 90 次(54s)，不改变任何断言。
+  const attempts = attach ? 120 : 90
   for (let i = 0; i < attempts; i++) {
     await sleep(600)
     try {

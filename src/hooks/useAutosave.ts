@@ -32,6 +32,8 @@ export interface Autosave {
   flush: () => Promise<boolean>
   /** 是否有未落盘的修改 */
   isDirty: () => boolean
+  /** 丢弃当前待落盘内容（仅用于便笺已被同步删除、无法再保存时的恢复路径）。 */
+  discard: () => void
 }
 
 export function useAutosave(store: Store, noteId: string | null): Autosave {
@@ -161,6 +163,12 @@ export function useAutosave(store: Store, noteId: string | null): Autosave {
 
   const isDirty = useCallback(() => dirty.current || pending.current.has(), [])
 
+  const discard = useCallback(() => {
+    clearTimer()
+    pending.current = new PendingQueue()
+    dirty.current = false
+  }, [])
+
   // 切换便笺前必须先把上一条落盘。注意此时 idRef 已指向新便笺，
   // 靠 pending 里记的 id 才能写对地方。
   const prevId = useRef<string | null>(null)
@@ -189,5 +197,5 @@ export function useAutosave(store: Store, noteId: string | null): Autosave {
     }
   }, [doSave])
 
-  return { onChange, flush, isDirty }
+  return { onChange, flush, isDirty, discard }
 }

@@ -2,10 +2,12 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "sticker",
   "description": "桌面贴纸窗的最小权限集合",
-  "windows": ["sticker-*"],
+  "windows": [
+    "sticker-*"
+  ],
   "permissions": [
-    "core:default",
-    "core:event:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "core:window:allow-show",
     "core:window:allow-hide",
     "core:window:allow-close",
@@ -19,6 +21,15 @@
     "core:window:allow-inner-size",
     "core:window:allow-outer-position",
     "core:window:allow-scale-factor",
-    "core:window:allow-is-visible"
+    "core:window:allow-is-visible",
+    "allow-get-note",
+    "allow-list-stickers",
+    "allow-close-sticker",
+    "allow-sticker-ready",
+    "allow-sticker-can-write",
+    "allow-sticker-appearance",
+    "allow-toggle-sticker-todo",
+    "allow-set-sticker-pinned",
+    "allow-show-note-in-main"
   ]
 }

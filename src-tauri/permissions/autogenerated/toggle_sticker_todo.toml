@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-toggle-sticker-todo"
+description = "Enables the toggle_sticker_todo command without any pre-configured scope."
+commands.allow = ["toggle_sticker_todo"]
+
+[[permission]]
+identifier = "deny-toggle-sticker-todo"
+description = "Denies the toggle_sticker_todo command without any pre-configured scope."
+commands.deny = ["toggle_sticker_todo"]

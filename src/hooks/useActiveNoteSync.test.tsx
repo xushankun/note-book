@@ -155,6 +155,17 @@ describe('useActiveNoteSync 主窗隐藏', () => {
     expect(flush).toHaveBeenCalled()
   })
 
+  it('flush 失败时先请求另存草稿，再解锁', async () => {
+    const fail = vi.fn(async () => {})
+    const flush = vi.fn(async () => false)
+    renderHook(() => useActiveNoteSync(opts({ flush, onFlushFailure: fail })))
+    await waitFor(() => expect(api.setActiveNote).toHaveBeenCalledWith('n1'))
+    api.setActiveNote.mockClear()
+    fire('app://main-hidden')
+    await waitFor(() => expect(fail).toHaveBeenCalled())
+    await waitFor(() => expect(api.setActiveNote).toHaveBeenCalledWith(null))
+  })
+
   it('flush 抛异常（旧调用方/意外）也照样解锁，不能让贴纸锁死', async () => {
     const flush = vi.fn(async () => {
       throw new Error('写盘失败')
@@ -209,6 +220,17 @@ describe('useActiveNoteSync 主窗重新显示', () => {
     )
     // 覆盖之后要重新声明「我又在看这条」
     await waitFor(() => expect(api.setActiveNote).toHaveBeenLastCalledWith('n1'))
+  })
+
+  it('有未落盘修改时，回焦不能用库里的旧内容覆盖草稿', async () => {
+    api.getNote.mockResolvedValue({ id: 'n1', content: '- [ ] 买牛奶（库里）' })
+    const onExternalChange = vi.fn()
+    renderHook(() => useActiveNoteSync(opts({ onExternalChange, isDirty: () => true })))
+    await waitFor(() => expect(api.setActiveNote).toHaveBeenCalledWith('n1'))
+
+    fireFocus(true)
+    await waitFor(() => expect(api.setActiveNote).toHaveBeenLastCalledWith('n1'))
+    expect(onExternalChange).not.toHaveBeenCalled()
   })
 
   it('正文没变就不动编辑器（保住光标）', async () => {

@@ -52,6 +52,10 @@ export interface ActiveNoteSyncOptions {
   getDraft: () => string
   /** 库里的正文与编辑器不一致时回调（主窗隐藏期间被贴纸改过）。 */
   onExternalChange: (content: string) => void
+  /** 有未落盘修改时，重新获得焦点不能直接用库里的旧内容覆盖编辑器。 */
+  isDirty?: () => boolean
+  /** 隐藏时 flush 失败：调用方可以把草稿另存，避免随后的旧重试或解锁覆盖贴纸修改。 */
+  onFlushFailure?: () => void | Promise<void>
 }
 
 /**
@@ -62,6 +66,8 @@ export function useActiveNoteSync({
   flush,
   getDraft,
   onExternalChange,
+  isDirty,
+  onFlushFailure,
 }: ActiveNoteSyncOptions): void {
   // 事件回调里要用最新值，但不能把它们放进 effect 依赖 ——
   // 否则每次输入（getDraft 是新闭包）都会重挂一次监听。
@@ -73,6 +79,10 @@ export function useActiveNoteSync({
   draftRef.current = getDraft
   const changeRef = useRef(onExternalChange)
   changeRef.current = onExternalChange
+  const dirtyRef = useRef(isDirty ?? (() => false))
+  dirtyRef.current = isDirty ?? (() => false)
+  const flushFailRef = useRef(onFlushFailure)
+  flushFailRef.current = onFlushFailure
 
   /* ---------- 切便笺 → 立刻声明 ---------- */
   useEffect(() => {
@@ -103,7 +113,7 @@ export function useActiveNoteSync({
           const note = await api.getNote(id)
           if (!alive || gen !== my) return
           // 只在内容真变了的时候才替换正文，否则会白白打掉光标位置
-          if (note && note.content !== draftRef.current()) {
+          if (note && note.content !== draftRef.current() && !dirtyRef.current()) {
             changeRef.current(note.content)
           }
         } catch {
@@ -128,10 +138,16 @@ export function useActiveNoteSync({
         // 会被永久锁死（后端虽有 2 秒兜底，但不该把正确性押在兜底上）。
         // 捕获而不外抛还有第二个理由：未处理的 rejection 会让整个测试进程
         // 变成「全绿 + 1 个 error」—— 那是最容易被忽略的失败形态。
+        let flushed = false
         try {
-          await flushRef.current()
+          flushed = await flushRef.current()
         } catch {
           /* 落盘失败：仍要解锁，理由见上 */
+        }
+        if (!flushed) {
+          // 失败时先把草稿另存（App 注入），否则 2 秒后的旧内容重试会覆盖
+          // 已解锁贴纸刚写入的改动。另存失败也只是保持原行为（仍解锁）。
+          try { await flushFailRef.current?.() } catch { /* 保持原行为 */ }
         }
         if (!alive || gen !== my) return
         void api.setActiveNote(null).catch(() => {})

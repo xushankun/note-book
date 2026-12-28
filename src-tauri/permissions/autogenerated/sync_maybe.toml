@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sync-maybe"
+description = "Enables the sync_maybe command without any pre-configured scope."
+commands.allow = ["sync_maybe"]
+
+[[permission]]
+identifier = "deny-sync-maybe"
+description = "Denies the sync_maybe command without any pre-configured scope."
+commands.deny = ["sync_maybe"]

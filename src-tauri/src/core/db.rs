@@ -616,19 +616,26 @@ impl Db {
     /// 否则改色会让便笺在「按最近编辑」排序的列表里跳到最前。
     pub fn set_color(&mut self, id: &str, color: Option<&str>) -> AppResult<()> {
         let now = Utc::now().timestamp_millis();
-        self.conn.execute(
-            "UPDATE notes SET color = ?1, modified_at = ?2, device_id = ?3, sync_exclude = 0 WHERE id = ?4",
+        let n = self.conn.execute(
+            "UPDATE notes SET color = ?1, modified_at = ?2, device_id = ?3, sync_exclude = 0 WHERE id = ?4 AND deleted_at IS NULL",
             params![color, now, self.device_id, id],
         )?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("活动便笺 {id}")));
+        }
         Ok(())
     }
 
     pub fn toggle_pin(&mut self, id: &str) -> AppResult<bool> {
         let cur: Option<i64> = self
             .conn
-            .query_row("SELECT pinned FROM notes WHERE id = ?1", params![id], |r| r.get(0))
+            .query_row(
+                "SELECT pinned FROM notes WHERE id = ?1 AND deleted_at IS NULL",
+                params![id],
+                |r| r.get(0),
+            )
             .optional()?;
-        let cur = cur.ok_or_else(|| AppError::NotFound(format!("便笺 {id}")))?;
+        let cur = cur.ok_or_else(|| AppError::NotFound(format!("活动便笺 {id}")))?;
         let next = if cur == 0 { 1 } else { 0 };
         let now = Utc::now().timestamp_millis();
         self.conn.execute(
@@ -1395,6 +1402,10 @@ impl Db {
         // 恢复会把整库换成备份里的内容（含旧设备 id）。本机设备 id 必须保留：
         // 两台设备恢复同一份备份后若共享 id，同毫秒冲突的 tie-break 会失效。
         let my_device = self.device_id.clone();
+        // GitHub 同步状态是本机绑定与凭据的映射，不跟备份走：旧备份里的
+        // repo/last_commit 可能指向另一个仓库或另一个 token。保留当前绑定，
+        // 但清空上一次的结果/游标（本地数据已整体换过）。
+        let my_sync = self.sync_state();
         let tmp_dir = std::env::temp_dir().join(format!("notesbook-rs-{}", new_id()));
         fs::create_dir_all(&tmp_dir)?;
 
@@ -1484,6 +1495,16 @@ impl Db {
                 self.migrate()?;
                 self.write_device_id(&my_device)?;
                 self.device_id = my_device;
+                let mut keep_sync = my_sync;
+                // 备份里的 settings 戳仍与恢复后的设置匹配，保留它。
+                keep_sync.settings_meta = self.sync_state().settings_meta;
+                keep_sync.last_sync_at = None;
+                keep_sync.last_attempt_at = None;
+                keep_sync.last_commit = None;
+                keep_sync.last_result = None;
+                keep_sync.last_error = None;
+                keep_sync.last_message = None;
+                self.save_sync_state(&keep_sync)?;
                 let info = self.app_info()?;
                 Ok(RestoreResult {
                     note_count: info.note_count,
@@ -1891,6 +1912,18 @@ mod tests {
         assert_eq!(db.list("", None, true).unwrap().len(), 1);
         db.restore(&n.id).unwrap();
         assert_eq!(db.list("", None, false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn trashed_note_rejects_color_and_pin_changes() {
+        let mut db = tmp_db();
+        let n = db.create("要删的", None, false).unwrap();
+        db.trash(&n.id).unwrap();
+        assert!(db.set_color(&n.id, Some("blue")).is_err(), "回收站里的便笺不能被单条改色");
+        assert!(db.toggle_pin(&n.id).is_err(), "回收站里的便笺不能被置顶");
+        let got = db.get(&n.id).unwrap().unwrap();
+        assert_eq!(got.color, None);
+        assert!(!got.pinned);
     }
 
     #[test]
@@ -2525,6 +2558,39 @@ mod tests {
         assert!(got.content.contains("XYZ"), "备份丢失了最近写入：{}", got.content);
         let _ = fs::remove_file(dest);
         let _ = fs::remove_file(out);
+    }
+
+    /// 整库恢复不能把旧备份里的 GitHub 绑定和上次同步游标带回来：
+    /// 本机的仓库绑定与凭据管理器里的 token 才是一套。
+    #[test]
+    fn restore_backup_keeps_device_local_sync_binding() {
+        let mut db = tmp_db();
+        db.create("备份里的便笺", None, false).unwrap();
+        let mut old = db.sync_state();
+        old.repo = Some(crate::model::RepoRef {
+            owner: "old".into(), name: "old-repo".into(), default_branch: "main".into(),
+        });
+        old.last_commit = Some("oldcommit".into());
+        old.last_sync_at = Some(111);
+        db.save_sync_state(&old).unwrap();
+        let dest = std::env::temp_dir().join(format!("nb-sync-restore-{}.nbbackup", new_id()));
+        db.backup(&dest).unwrap();
+
+        let mut current = db.sync_state();
+        current.repo = Some(crate::model::RepoRef {
+            owner: "me".into(), name: "current".into(), default_branch: "main".into(),
+        });
+        current.last_commit = Some("currentcommit".into());
+        current.last_result = Some("ok".into());
+        db.save_sync_state(&current).unwrap();
+
+        db.restore_backup(&dest).unwrap();
+        let got = db.sync_state();
+        assert_eq!(got.repo.unwrap().name, "current", "恢复后不能改绑到备份里的旧仓库");
+        assert!(got.last_commit.is_none(), "整库换过以后旧同步游标必须失效");
+        assert!(got.last_sync_at.is_none());
+        assert!(got.last_result.is_none());
+        let _ = fs::remove_file(dest);
     }
 
     #[test]

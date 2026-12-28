@@ -19,6 +19,7 @@ const api = vi.hoisted(() => ({
   toggleStickerTodo: vi.fn(),
   setStickerPinned: vi.fn(async () => undefined),
   showNoteInMain: vi.fn(async () => undefined),
+  listStickers: vi.fn(async () => []),
 }))
 vi.mock('../lib/api', () => ({ api }))
 
@@ -57,6 +58,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   api.getNote.mockResolvedValue(NOTE)
   api.stickerCanWrite.mockResolvedValue(true)
+  api.listStickers.mockReset().mockResolvedValue([])
 })
 
 describe('useStickerWindow 载入', () => {
@@ -65,6 +67,15 @@ describe('useStickerWindow 载入', () => {
     await waitFor(() => expect(result.current.note?.id).toBe('n1'))
     expect(api.stickerReady).toHaveBeenCalledWith('n1')
     expect(result.current.canWrite).toBe(true)
+  })
+
+  it('初始置顶图标来自数据库，不写死为已置顶', async () => {
+    api.listStickers.mockResolvedValue([
+      { noteId: 'n1', title: '购物', x: 1, y: 2, width: 260, height: 300, alwaysOnTop: false, deletedAt: null },
+    ] as never)
+    const { result } = renderHook(() => useStickerWindow('sticker-n1', 'n1'))
+    await waitFor(() => expect(result.current.note?.id).toBe('n1'))
+    expect(result.current.pinned).toBe(false)
   })
 
   it('便笺进了回收站就自己收窗（不留在桌面上显示已删内容）', async () => {

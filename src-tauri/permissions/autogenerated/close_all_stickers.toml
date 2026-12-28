@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-close-all-stickers"
+description = "Enables the close_all_stickers command without any pre-configured scope."
+commands.allow = ["close_all_stickers"]
+
+[[permission]]
+identifier = "deny-close-all-stickers"
+description = "Denies the close_all_stickers command without any pre-configured scope."
+commands.deny = ["close_all_stickers"]

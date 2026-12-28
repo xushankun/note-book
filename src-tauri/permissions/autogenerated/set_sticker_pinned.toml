@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-sticker-pinned"
+description = "Enables the set_sticker_pinned command without any pre-configured scope."
+commands.allow = ["set_sticker_pinned"]
+
+[[permission]]
+identifier = "deny-set-sticker-pinned"
+description = "Denies the set_sticker_pinned command without any pre-configured scope."
+commands.deny = ["set_sticker_pinned"]

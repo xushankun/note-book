@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-show-note-in-main"
+description = "Enables the show_note_in_main command without any pre-configured scope."
+commands.allow = ["show_note_in_main"]
+
+[[permission]]
+identifier = "deny-show-note-in-main"
+description = "Denies the show_note_in_main command without any pre-configured scope."
+commands.deny = ["show_note_in_main"]

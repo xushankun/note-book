@@ -23,6 +23,7 @@ const h = vi.hoisted(() => ({
     onChange: vi.fn(),
     flush: vi.fn().mockResolvedValue(true),
     isDirty: vi.fn(() => false),
+    discard: vi.fn(),
   },
 }))
 
@@ -295,6 +296,7 @@ beforeEach(() => {
   h.autosave.flush.mockReset().mockResolvedValue(true)
   h.autosave.onChange.mockReset()
   h.autosave.isDirty.mockReset().mockReturnValue(false)
+  h.autosave.discard.mockReset()
   tauri.captured = null
   tauri.handlers = {}
   tauri.closeHandler = null
@@ -1231,6 +1233,27 @@ describe('App 右键菜单与抽屉', () => {
     expect(actions.reload).toHaveBeenCalled()
     expect(actions.setUndo).toHaveBeenCalledWith(null)
     yes.mockRestore()
+  })
+
+  it('同步删除了当前便笺但草稿未落盘时，把草稿另存为新便笺，不卡死编辑器', async () => {
+    h.autosave.isDirty.mockReturnValue(true)
+    const { actions } = setStore({
+      notes: [summary('n1')],
+      current: note('n1', { content: '用户刚改的内容' }),
+    })
+    render(<App />)
+    await waitFor(() => expect(tauri.handlers['sync://done']).toBeTypeOf('function'))
+    await waitFor(() => expect(screen.getByDisplayValue('用户刚改的内容')).toBeTruthy())
+
+    const handler = tauri.handlers['sync://done'] as unknown as (e: { payload: unknown }) => void
+    await act(async () => {
+      handler({ payload: { pulled: 0, pushed: false, settingsChanged: false, message: '', removedIds: ['n1'] } })
+    })
+
+    await waitFor(() => expect(api.createNote).toHaveBeenCalledWith('用户刚改的内容', null, true))
+    expect(h.autosave.discard).toHaveBeenCalled()
+    expect(actions.setCurrent).toHaveBeenCalledWith(expect.objectContaining({ id: 'new1' }))
+    expect(actions.toast).toHaveBeenCalledWith('已保留未保存的修改', expect.any(String))
   })
 
   it('点回收站能打开回收站抽屉', async () => {
