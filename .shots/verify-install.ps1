@@ -1,0 +1,113 @@
+param(
+    [Parameter(Mandatory = $true)][string]$Installer,
+    [Parameter(Mandatory = $true)][string]$Version,
+    [string]$PreviousInstaller = ''
+)
+
+# 安装验收会写 HKCU 卸载项、%LOCALAPPDATA%\便笺 与程序目录。
+# 只允许在 CI 的干净 runner 上跑；本机绝不能拿它当冒烟。
+if ($env:CI -ne 'true') {
+    throw 'verify-install.ps1 只允许在 CI runner 上运行（本机会写注册表和安装目录）'
+}
+$ErrorActionPreference = 'Stop'
+
+$installerPath = (Resolve-Path -LiteralPath $Installer).Path
+$prevPath = if ($PreviousInstaller) { (Resolve-Path -LiteralPath $PreviousInstaller).Path } else { '' }
+
+$root = Join-Path $env:RUNNER_TEMP ("nb-install-verify-" + $Version)
+$installDir = Join-Path $root 'app'
+$dataDir = Join-Path $root 'data'
+if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+New-Item -ItemType Directory -Path $installDir, $dataDir -Force | Out-Null
+# 只给安装器拉起的应用和 smoke 之外的本进程树：绝不写真实 NotesBook 数据目录。
+$env:NOTESBOOK_DATA_DIR = $dataDir
+
+function Get-InstalledExe {
+    param([string]$Dir)
+    Join-Path $Dir 'notes-book.exe'
+}
+
+function Get-TestAppProcs {
+    param([string]$ExePath)
+    $full = [IO.Path]::GetFullPath($ExePath)
+    @(Get-CimInstance Win32_Process -Filter "Name = 'notes-book.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.ExecutablePath -and
+            ([string]::Equals([IO.Path]::GetFullPath($_.ExecutablePath), $full, [StringComparison]::OrdinalIgnoreCase))
+        })
+}
+
+function Stop-TestApp {
+    param([string]$ExePath)
+    Get-TestAppProcs $ExePath | ForEach-Object {
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-Setup {
+    param([string]$Setup, [string]$Label)
+    if (-not (Test-Path -LiteralPath $Setup)) { throw "$Label 安装器不存在：$Setup" }
+    $p = Start-Process -FilePath $Setup -ArgumentList '/S', "/D=$installDir" -PassThru -Wait
+    if ($p.ExitCode -ne 0) { throw "$Label 安装器退出码 $($p.ExitCode)" }
+    $exe = Get-InstalledExe $installDir
+    if (-not (Test-Path -LiteralPath $exe)) { throw "$Label 安装后找不到 $exe" }
+    # 等安装器 POSTINSTALL 钩子拉起应用（冷机可能慢），然后只停掉这一个路径的进程。
+    for ($i = 0; $i -lt 40 -and -not (Get-TestAppProcs $exe); $i++) { Start-Sleep -Milliseconds 500 }
+    Stop-TestApp $exe
+    for ($i = 0; $i -lt 20 -and (Get-TestAppProcs $exe); $i++) { Start-Sleep -Milliseconds 250; Stop-TestApp $exe }
+    Start-Sleep -Milliseconds 300
+    $ver = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+    Write-Output ("$Label 安装完成：$exe（ProductVersion=$ver）")
+    return $exe
+}
+
+$dbBefore = $null
+if ($prevPath) {
+    $oldExe = Invoke-Setup $prevPath '旧版本'
+    $oldVer = (Get-Item -LiteralPath $oldExe).VersionInfo.ProductVersion
+    Write-Output "升级前版本：$oldVer"
+    for ($i = 0; $i -lt 30 -and -not (Test-Path -LiteralPath (Join-Path $dataDir 'notes.db')); $i++) {
+        Start-Sleep -Milliseconds 500
+    }
+    $db = Join-Path $dataDir 'notes.db'
+    if (Test-Path -LiteralPath $db) {
+        $dbBefore = (Get-Item -LiteralPath $db).Length
+        Write-Output "升级前隔离数据目录已建库：$dbBefore 字节"
+    } else {
+        Write-Output '提示：旧版未在 NOTESBOOK_DATA_DIR 下建库；继续验证升级安装本身'
+    }
+}
+
+$newExe = Invoke-Setup $installerPath '当前版本'
+$newVer = (Get-Item -LiteralPath $newExe).VersionInfo.ProductVersion
+if ($newVer -and $newVer.Trim() -ne $Version) {
+    throw "升级后 ProductVersion=$newVer，期望 $Version"
+}
+if ($dbBefore -ne $null) {
+    $db = Join-Path $dataDir 'notes.db'
+    if (-not (Test-Path -LiteralPath $db)) { throw '升级后隔离数据目录的 notes.db 丢失' }
+    $after = (Get-Item -LiteralPath $db).Length
+    if ($after -lt $dbBefore) { throw "升级后 notes.db 变小：$dbBefore -> $after" }
+    Write-Output "升级后数据保留：$dbBefore -> $after 字节"
+}
+
+# 装好后的 exe 再做一次真实窗口渲染冒烟（smoke-release 自己用仓库内隔离数据目录）。
+& node .shots/smoke-release.mjs --exe $newExe --timeout 45
+if ($LASTEXITCODE -ne 0) { throw "安装后程序冒烟失败（退出码 $LASTEXITCODE）" }
+
+# 卸载器也必须能真正卸掉已安装的程序。
+$un = Join-Path $installDir 'uninstall.exe'
+if (Test-Path -LiteralPath $un) {
+    Stop-TestApp $newExe
+    $u = Start-Process -FilePath $un -ArgumentList '/S' -PassThru -Wait
+    if ($u.ExitCode -ne 0) { throw "卸载器退出码 $($u.ExitCode)" }
+    for ($i = 0; $i -lt 30 -and (Test-Path -LiteralPath $newExe); $i++) { Start-Sleep -Milliseconds 500 }
+    if (Test-Path -LiteralPath $newExe) { throw '静默卸载后 notes-book.exe 仍然存在' }
+    Write-Output '静默卸载完成，已安装 exe 已移除'
+} else {
+    throw "找不到卸载器 $un"
+}
+
+# 只清理我们自己建的临时目录（路径前缀已确认）。
+if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+Write-Output 'INSTALL VERIFY OK'

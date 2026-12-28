@@ -948,4 +948,38 @@ mod tests {
             .contains("/repos/o/r/commits?path=notes-book/notes.json&per_page=20"));
         assert_eq!(req.token.as_deref(), Some("t"));
     }
+    /// 真实设备流：需要人在浏览器里完成授权，因此必须显式设 NOTESBOOK_DEVICE_FLOW_TEST=1。
+    /// 只验证 device_code_start / 轮询 / get_user 三段的真实响应；不会写凭据管理器。
+    #[test]
+    #[ignore = "需要真实浏览器完成设备授权；设 NOTESBOOK_DEVICE_FLOW_TEST=1 后加 --ignored"]
+    fn live_github_device_flow() {
+        if std::env::var("NOTESBOOK_DEVICE_FLOW_TEST").ok().as_deref() != Some("1") {
+            eprintln!("跳过：未设置 NOTESBOOK_DEVICE_FLOW_TEST=1");
+            return;
+        }
+        let gh = Github::new();
+        let dc = gh.device_code_start(BUILTIN_CLIENT_ID).expect("请求设备码");
+        eprintln!("DEVICE_FLOW_USER_CODE={}", dc.user_code);
+        eprintln!("DEVICE_FLOW_VERIFY={}", dc.verification_uri);
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs((dc.expires_in.max(0) as u64).min(900));
+        let mut interval = dc.interval.max(5) as u64;
+        loop {
+            if std::time::Instant::now() > deadline {
+                panic!("设备码过期，未在浏览器里完成授权");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(interval));
+            match gh.device_token_poll(BUILTIN_CLIENT_ID, &dc.device_code).expect("轮询访问令牌") {
+                TokenPoll::Authorized(tok) => {
+                    let u = gh.get_user(&tok).expect("用设备流 token 读用户");
+                    assert_eq!(u.login, "xushankun");
+                    eprintln!("DEVICE_FLOW_OK login={}", u.login);
+                    return;
+                }
+                TokenPoll::Pending => {}
+                TokenPoll::SlowDown(s) => interval = s.max(5) as u64,
+                other => panic!("设备流失败：{other:?}"),
+            }
+        }
+    }
 }
