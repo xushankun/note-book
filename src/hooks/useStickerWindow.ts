@@ -39,9 +39,10 @@ export function useStickerWindow(
   const reload = useCallback(async () => {
     if (!noteId) return
     try {
-      const [n, writable] = await Promise.all([
+      const [n, writable, stickers] = await Promise.all([
         api.getNote(noteId),
         api.stickerCanWrite(noteId),
+        api.listStickers(),
       ])
       if (!alive.current) return
       // 便笺被彻底删掉了：这张贴纸没有存在的意义。
@@ -53,6 +54,10 @@ export function useStickerWindow(
       }
       setNote(n)
       setCanWrite(writable)
+      // 初始置顶图标要读回库里的真实状态；之前写死 true，重启后取消过置顶的贴纸
+      // 会显示成「已置顶」，第一次点击却没有反应。
+      const row = stickers.find((x) => x.noteId === noteId)
+      setPinned(row ? row.alwaysOnTop : true)
       setError(null)
     } catch (e) {
       if (!alive.current) return

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-sticker-geometry"
+description = "Enables the save_sticker_geometry command without any pre-configured scope."
+commands.allow = ["save_sticker_geometry"]
+
+[[permission]]
+identifier = "deny-save-sticker-geometry"
+description = "Denies the save_sticker_geometry command without any pre-configured scope."
+commands.deny = ["save_sticker_geometry"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sticker-can-write"
+description = "Enables the sticker_can_write command without any pre-configured scope."
+commands.allow = ["sticker_can_write"]
+
+[[permission]]
+identifier = "deny-sticker-can-write"
+description = "Denies the sticker_can_write command without any pre-configured scope."
+commands.deny = ["sticker_can_write"]

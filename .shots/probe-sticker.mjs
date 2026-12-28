@@ -160,6 +160,19 @@ async function main() {
   await sticker.send('Runtime.enable')
   await sleep(1400)
 
+  // Tauri 自定义命令已在 build.rs 进 AppManifest，贴纸 capability 只放行实际用到的那几条。
+  // 这里从贴纸窗直接调用主窗命令，必须被 ACL 拒绝（证明「只读」不再只是约定）。
+  const aclDenied = await sticker.eval(`(async () => {
+    try {
+      await ${INVOKE}('list_notes', { query: '', includeTrash: false });
+      return { denied: false, msg: 'command unexpectedly succeeded' };
+    } catch (e) {
+      return { denied: true, msg: String(e).slice(0, 160) };
+    }
+  })()`)
+  check('贴纸窗不能调用主窗的 list_notes（ACL 默认拒绝）',
+    aclDenied && aclDenied.denied === true, aclDenied?.msg || '')
+
   const info = await sticker.eval(`(() => ({
     w: Math.round(window.outerWidth), h: Math.round(window.outerHeight),
     rows: document.querySelectorAll('.sk-todo').length,

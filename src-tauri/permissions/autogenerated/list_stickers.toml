@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-stickers"
+description = "Enables the list_stickers command without any pre-configured scope."
+commands.allow = ["list_stickers"]
+
+[[permission]]
+identifier = "deny-list-stickers"
+description = "Denies the list_stickers command without any pre-configured scope."
+commands.deny = ["list_stickers"]

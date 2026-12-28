@@ -89,9 +89,14 @@ function fakeStore() {
   return { store, toasts }
 }
 
-function renderSection(flushPending = vi.fn().mockResolvedValue(undefined)) {
+function renderSection(
+  flushPending = vi.fn().mockResolvedValue(undefined),
+  onRestoreBusyChange?: (busy: boolean) => void,
+) {
   const { store, toasts } = fakeStore()
-  const utils = render(<SyncSection store={store} flushPending={flushPending} />)
+  const utils = render(
+    <SyncSection store={store} flushPending={flushPending} onRestoreBusyChange={onRestoreBusyChange} />,
+  )
   return { ...utils, toasts, flushPending }
 }
 
@@ -348,6 +353,31 @@ describe('SyncSection 已绑定仓库', () => {
     fireEvent.click(item.closest('button')!)
     expect(window.confirm).toHaveBeenCalled()
     expect(api.syncRestoreSnapshot).not.toHaveBeenCalled()
+  })
+
+  it('从云端恢复期间通知 App 锁住编辑，结束后解除锁', async () => {
+    api.githubStatus.mockResolvedValue(bound)
+    api.syncListSnapshots.mockResolvedValue([
+      { sha: 'abc1234def5678', shortSha: 'abc1234', message: '便笺同步：2 条', dateMs: Date.now() - 3_600_000 },
+    ])
+    let release!: (v: never) => void
+    api.syncRestoreSnapshot.mockImplementation(() => new Promise((r) => { release = r as never }))
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const busy = vi.fn()
+    renderSection(vi.fn().mockResolvedValue(undefined), busy)
+    fireEvent.click(await screen.findByRole('button', { name: '从云端恢复…' }))
+    const item = await screen.findByText(/abc1234 · 便笺同步：2 条/)
+    fireEvent.click(item.closest('button')!)
+    await waitFor(() => expect(busy).toHaveBeenCalledWith(true))
+    expect(busy).toHaveBeenCalledTimes(1)
+    release({
+      backupPath: 'C:/data/pre.nbbackup',
+      noteCount: 2,
+      commit: 'new1',
+      message: '已从历史版本恢复：2 条便笺（abc1234）',
+    } as never)
+    await waitFor(() => expect(busy).toHaveBeenLastCalledWith(false))
+    expect(busy.mock.calls).toEqual([[true], [false]])
   })
 
   it('退出登录在底部，点击后回到登录按钮', async () => {

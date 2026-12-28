@@ -215,7 +215,7 @@ src-tauri/                Rust 后端
 scripts/                  图标生成、产物校验、e2e 配置生成、回归编排、zip 解包、Secret 上传
 .shots/                   端到端与专项测试脚本（截图产物不入库）
   e2e.mjs                 77 条端到端断言（CDP 驱动真实 WebView2）
-  probe-sticker.mjs       32 条多窗口验收（贴纸窗作为独立 CDP target）
+  probe-sticker.mjs       33 条多窗口验收（贴纸窗作为独立 CDP target）
   verify-v032.mjs         视觉与交互核对（真实布局、主题与字号）
   backup_test.mjs         14 条备份/恢复专项
   shot-settings-full.mjs  设置页整页截图 + 布局量测（人工核对用，非断言）
@@ -286,14 +286,14 @@ npm run regress -- --no-multi --allow-skip # 跳过两层探针（少等一分�
 ════════════════════════════════════════
  回归结果  通过   8/8 层
 ════════════════════════════════════════
- ✓ 单元     838 条通过      覆盖 91.88%
+ ✓ 单元     843 条通过      覆盖 91.67%
  ✓ e2e    69/69 通过
  ✓ 备份     14/14 通过
- ✓ 多窗口    32/32 通过
+ ✓ 多窗口    33/33 通过
  ✓ 视觉     47/47 通过
  ✓ 交互     14/14 通过
  ✓ UIA      8/8 通过
- ✓ Rust   213 passed + 4 ignored
+ ✓ Rust   218 passed + 4 ignored
 ════════════════════════════════════════
 ```
 
@@ -337,14 +337,14 @@ debug exe，不额外编译，合起来约 55s。少了这两层，改贴纸窗�
 ```bash
 npm run check                # 类型检查 + 单元测试 + 覆盖率门槛
 npm run e2e:dev              # 端到端（自动按需构建，35~90s）
-node .shots/probe-sticker.mjs # 多窗口验收（32 条断言），需先有 debug exe
+node .shots/probe-sticker.mjs # 多窗口验收（33 条断言，含 ACL 拒绝），需先有 debug exe
 node .shots/verify-v032.mjs   # 视觉与交互核对（实测 47 条通过），同上
 node .shots/verify-round.mjs  # 交互细节核对（14 条断言：拖动排序 / Del / 空白草稿），同上
 python uia/run.py             # 原生窗口层（8 条断言：关窗进托盘后二次启动回到前台），零第三方依赖
 node .shots/probe-wal.mjs     # WAL 归零专项（5 条），同上
 node .shots/probe-update.mjs  # 更新链路专项（13 条，验到待安装为止），需要旧版本号的构建
 node .shots/e2e.mjs --exe <path>  # 换成任意带调试端口的产物（release 版也行）
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（213 passed + 4 ignored）
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（218 passed + 4 ignored）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（7 项）
 ```
@@ -401,8 +401,7 @@ npm run verify:bundle        # 打包产物校验（7 项）
 
 ### 前端测试
 
-2026-12-25 实测：36 个文件、**838 条**（v0.8.1 后新增：恢复后全量刷新 1 条、`boot-theme` 2 条，
-并把 UpdateSection 的悬空定时器测试补成等待第二次结算）。下面各文件的条数是早先快照，会继续漂移。
+2026-12-28 实测：36 个文件、**843 条**（v0.8.1 后新增：恢复后全量刷新、`boot-theme`、同步删除脏草稿另存、云端恢复锁编辑、回焦不覆盖、贴纸初始置顶等回归）。下面各文件的条数是早先快照，会继续漂移。
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
@@ -445,33 +444,33 @@ npm run verify:bundle        # 打包产物校验（7 项）
 ### 覆盖率怎么说才诚实
 
 `npm run test:coverage` 统计 `src` 下 **35 个运行时源码文件**（App + 12 个组件 + 11 个 hook
- + 10 个 lib 文件 + `boot-theme.ts`），下面是 2026-12-25 的实测（v8 provider）。不在分母里的有四个：
+ + 10 个 lib 文件 + `boot-theme.ts`），下面是 2026-12-28 的实测（v8 provider）。不在分母里的有四个：
 `types.ts`（纯类型声明）、`main.tsx`（三行挂载）、`sticker.tsx`（贴纸入口，逻辑全在
 `useStickerWindow` 里，有测试）、`perf.ts`（只有打点与 `console`）。前两个写在
 `vitest.config.ts` 的 `exclude` 里，后两个本来就不在 `include` 的匹配范围内：
 
 | 指标 | 数字 |
 |---|---|
-| 语句 / 行 | 91.92%（行 94.96%） |
-| 分支 | 86.21% |
-| 函数 | 91.28% |
+| 语句 / 行 | 91.63%（行 94.68%） |
+| 分支 | 86.20% |
+| 函数 | 91.21% |
 | `src/lib/*`（10 个文件） | **语句 / 行 / 函数 100%，分支 99.15%**（硬门槛） |
 | `lib` 分支最低的 | `text.ts` 97.77%（门槛 95%，其余 9 个文件均 ≥ 100%） |
 | 行 100% 的组件 | `CaptureOverlay` / `TitleBar` / `TodoDrawer` / `StickerBody` / `Overlays` / `TrashDrawer` |
 | `Sidebar` | 90.50%，分支 82.80%，函数 95.00%（窗口化之后不再是 100%：测量/聚焦那几条只在真实布局里走到的分支） |
 | `SettingsDrawer` / `UpdateSection` | 85.84% / 86.66% |
-| `Editor` | 92.94%，分支 90.38%，函数 92.85% |
+| `Editor` | 92.30%，分支 89.52%，函数 92.85% |
 | `icons.tsx` | 97.67%，分支 95.00%，函数 95.23% |
-| `useStore` / `useActiveNoteSync` / `useStickerAppearance` | 100% / 94.00% / 100% |
-| `useAutosave` | 94.84%，函数 72.22% |
-| `useStickerWindow` | 87.20%，分支 65.21%，函数 95.00% |
-| `App.tsx` | 79.33%，分支 73.49%，函数 **71.57%**（最弱一环；拖放、托盘、删除与改色都已搬出，剩内联箭头） |
+| `useStore` / `useActiveNoteSync` / `useStickerAppearance` | 100% / 93.33% / 100% |
+| `useAutosave` | 92.07%，函数 68.42% |
+| `useStickerWindow` | 87.64%，分支 66.66%，函数 95.23% |
+| `App.tsx` | 78.97%，分支 75.00%，函数 **72.91%**（最弱一环；拖放、托盘、删除与改色都已搬出，剩内联箭头） |
 
 **门槛只卡 `src/lib/` 十个文件**（语句 / 行 / 函数 100%，分支 95%），从 `vitest.config.ts` 的 glob 阈值生效。其余只统计、不设门槛，理由：
 
 - 剩下那一点是**单元测试做不到**的东西：真实布局（jsdom 里 `getBoundingClientRect` 恒为 0）、
   pointer capture、以及只有在 WebView2 里才会走到的分支。
-- 这些归 e2e（69 条）+ 三层探针（多窗口 32 条、视觉 47 条、交互 14 条）+ UIA 8 条 + Rust 命令层测试保证。
+- 这些归 e2e（69 条）+ 三层探针（多窗口 33 条、视觉 47 条、交互 14 条）+ UIA 8 条 + Rust 命令层测试保证。
 
 所以不要再写「前端覆盖率 100%」—— 那只是十个纯逻辑文件的数字。
 要说「lib 层 100%，全 src 约 91.9%，端到端另算」。
@@ -498,7 +497,7 @@ npm run verify:bundle        # 打包产物校验（7 项）
 
 ### Rust 测试
 
-2026-12-25 实测：**217 条 = 213 passed + 4 ignored**（`cargo test --lib -- --list` 汇总）。
+2026-12-28 实测：**222 条 = 218 passed + 4 ignored**（`cargo test --lib -- --list` 汇总）。
 
 > 4 条 `#[ignore]` 是真需要外部样本的：2 条要连真实 GitHub（`NOTESBOOK_NET_TEST=1`），
 > 2 条要对打包产物做真实 minisign 验签（`NOTESBOOK_SIG_SAMPLE=<安装包 exe>`）。普通
@@ -535,7 +534,7 @@ npm run verify:bundle        # 打包产物校验（7 项）
 
 ### 端到端测试
 
-69 条（脚本内有 77 处 `log`，其余在条件分支里未走到），跑的是真实 WebView2 内核。多窗口与真实布局不在这里，分别由 `.shots/probe-sticker.mjs`（32 条）、`.shots/verify-v032.mjs`（实测 47 条）与 `uia/run.py`（8 条原生窗口断言）覆盖。覆盖：首屏渲染、待办勾选、自动保存落库、**防串稿**、搜索高亮、Ctrl+K 浮层、设置抽屉（含「关于与更新」区块与版本号）、主题切换、颜色标签、置顶、删除二次确认、撤销、回收站、**导出单条 txt（校验落到磁盘的那个文件真带 BOM、真用 CRLF、不存在的 id 会报错且不留空文件）**、**拖放导入（真实 GBK / BOM 文件解码校验）**、数据一致性、**搜索含下划线与百分号能命中（v0.7.1 修的 ESCAPE 缺失）**。
+69 条（脚本内有 77 处 `log`，其余在条件分支里未走到），跑的是真实 WebView2 内核。多窗口与真实布局不在这里，分别由 `.shots/probe-sticker.mjs`（33 条）、`.shots/verify-v032.mjs`（实测 47 条）与 `uia/run.py`（8 条原生窗口断言）覆盖。覆盖：首屏渲染、待办勾选、自动保存落库、**防串稿**、搜索高亮、Ctrl+K 浮层、设置抽屉（含「关于与更新」区块与版本号）、主题切换、颜色标签、置顶、删除二次确认、撤销、回收站、**导出单条 txt（校验落到磁盘的那个文件真带 BOM、真用 CRLF、不存在的 id 会报错且不留空文件）**、**拖放导入（真实 GBK / BOM 文件解码校验）**、数据一致性、**搜索含下划线与百分号能命中（v0.7.1 修的 ESCAPE 缺失）**。
 
 > 导出这几条值得单说：Rust 单测测的是 `render_txt` 的**返回值**，e2e 测的是
 > **写进磁盘的文件** —— 中间隔着一次 `fs::write`，编码在这个环节出错单测发现不了。
@@ -647,9 +646,9 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 
 1. **DOM 级行为在安装版上验不了**。正式包不带调试端口（`additionalBrowserArgs` 只有
    `--no-sandbox` 那几个），而一旦应用自己传了浏览器参数，WebView2 就不再读
-   `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` —— 所以 `.shots/check_installed.mjs` 那条
-   CDP 路子对现在的正式包是失效的。窗口化、键盘导航、拖动这些由 release 产物的
-   e2e（68/68）保证：装进包里的前端与 Rust 代码和那份产物同源，安装器只做复制与快捷方式。
+   `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`。之前那个 `.shots/check_installed.mjs`
+   CDP 路子对正式包已失效，而且会碰真实数据目录、按进程名 taskkill；已删除。
+   窗口化、键盘导航、拖动这些由 release 产物的 e2e 保证：装进包里的前端与 Rust 代码和那份产物同源，安装器只做复制与快捷方式。
 2. **验证不碰真实便笺**。启动装好的程序时把 `NOTESBOOK_DATA_DIR` 指到
    `.shots/.tmp/data-run-*`，安装器勾子里拉起的那个实例也继承了这个变量；
    跑完 `%LOCALAPPDATA%\NotesBook\notes.db` 的大小与修改时间一字未变。
@@ -796,10 +795,12 @@ clippy、发版元数据自检）；真正发版由 `.github/workflows/release.y
    没有 `dangerouslySetInnerHTML` / `innerHTML`，也没有 `fs` / `shell` / `http` 这三个
    插件，前端碰不到任意文件与任意 URL。会访问外部网络的是 Rust 的更新器与 GitHub 同步。
 
-3. **能力清单是收窄的**。`capabilities/default.json`（主窗）只给 `core:default`
-   加一串具体的窗口操作（hide/show/focus/set-size/start-dragging 等）与
-   `dialog:allow-open` / `allow-save` 两条；`capabilities/sticker.json`（贴纸窗）连 dialog
-   都没有，只有窗口操作。剩下的业务动作都是我们自己写在 `commands.rs` 里的那些。
+3. **能力清单是收窄的，应用自定义命令也进 ACL**。`build.rs` 的 `AppManifest::commands`
+   为 61 条自定义命令生成 `allow-*` 权限；`capabilities/default.json`（主窗）才放行全部，
+   `capabilities/sticker.json`（贴纸窗）只放行它实际用到的 9 条（get_note / list_stickers /
+   close_sticker / sticker_ready / sticker_can_write / sticker_appearance / toggle_sticker_todo /
+   set_sticker_pinned / show_note_in_main）和事件 listen/unlisten，连 `core:default` 都不再给。
+   主窗另有具体窗口操作与 dialog 的 open/save。
 
 ### GitHub 同步：数据的可见性与权限边界
 
@@ -854,11 +855,6 @@ WebView2 的渲染进程沙箱在本机起不来：去掉这个参数后渲染�
   目前靠 CSP 和「页面里没有可点的东西」兜，而不是靠代码禁止。要加固就在建窗时拦 `navigation`。
 - **正文里的链接不可点**（不是出于安全考虑，是没做）。所以暂时也没有「点了就去开浏览器」
   这条需要审核的路径 —— 一旦加上，必须只允许 `http/https` 并交给系统默认浏览器。
-- **应用自定义命令没有按窗口做白名单**。贴纸窗的 capability 仍包含 `core:event:default`，
-  也能调用所有 Tauri 命令；所谓「贴纸只读」主要靠主窗状态与命令层检查。前提是页面脚本不执行，
-  所以不是直接漏洞，但属于纵深防御缺口。
-- **同步远端数据没有大小上限**：`notes.json` / `settings.json` 被解析后会直接落库，
-`parse_notes_file` 只检查 `format`，没有复验 20 万字便笺上限；仓库被篡改时可写入超长文本。
 
 ## 已知限制
 

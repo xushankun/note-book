@@ -217,3 +217,27 @@ fn restore_backup_rejects_missing_file() {
     let missing = PathBuf::from("Z:\\nope\\nope.nbbackup");
     assert!(db.restore_backup(&missing).is_err());
 }
+
+#[test]
+fn every_registered_command_has_an_acl_allow_permission() {
+    let lib = include_str!("lib.rs");
+    let build = include_str!("../build.rs");
+    let main_caps = include_str!("../capabilities/default.json");
+    let sticker_caps = include_str!("../capabilities/sticker.json");
+    let mut count = 0usize;
+    for line in lib.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("commands::") else { continue };
+        let name = rest.trim_end_matches(',').trim();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { continue; }
+        count += 1;
+        assert!(build.contains(&format!("\"{name}\"")), "build.rs AppManifest 缺少命令 {name}");
+        let perm = format!("allow-{}", name.replace('_', "-"));
+        assert!(main_caps.contains(&format!("\"{perm}\"")), "主窗 capability 缺 {perm}");
+    }
+    assert!(count >= 60, "没解析到完整命令列表（count={count}）");
+    assert!(sticker_caps.contains("\"allow-toggle-sticker-todo\""));
+    assert!(!sticker_caps.contains("\"allow-save-note\""), "贴纸窗不能整篇保存主窗便笺");
+    assert!(!sticker_caps.contains("\"allow-exit-app\""));
+    assert!(!sticker_caps.contains("\"core:event:default\""), "不能给贴纸窗宽泛 emit 权限");
+}

@@ -17,7 +17,7 @@ fn with_db<T>(state: &State<'_, AppState>, f: impl FnOnce(&mut Db) -> Result<T, 
 
 // ---------- 便笺 ----------
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_notes(
     state: State<'_, AppState>,
     query: Option<String>,
@@ -108,7 +108,7 @@ pub async fn empty_trash(app: AppHandle, state: State<'_, AppState>) -> Result<i
     Ok(n)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_trash(state: State<'_, AppState>) -> Result<Vec<NoteSummary>, String> {
     with_db(&state, |db| db.list("", None, true))
 }
@@ -230,7 +230,7 @@ pub fn update_settings(
 
 // ---------- 导出与备份 ----------
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn export_all(state: State<'_, AppState>, path: String) -> Result<usize, String> {
     with_db(&state, |db| {
         db.export_all_markdown(std::path::Path::new(&path))
@@ -252,7 +252,7 @@ pub fn export_all(state: State<'_, AppState>, path: String) -> Result<usize, Str
 /// 唯一能让记事本、Word、WPS、VS Code 全部正确识别的写法。
 /// 代价是若日后要导入给 git 或 Markdown 解析器，得有意识地剥掉 BOM ——
 /// 所以**不要**把这个格式用于 `.md`。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn export_note_txt(state: State<'_, AppState>, id: String, path: String) -> Result<(), String> {
     with_db(&state, |db| {
         let note = db.get(&id)?.ok_or_else(|| crate::error::AppError::NotFound(id.clone()))?;
@@ -268,7 +268,7 @@ pub fn export_note_txt(state: State<'_, AppState>, id: String, path: String) -> 
 ///
 /// 部分失败不整体失败 —— 拖 5 个进来其中 1 个是图片，另外 4 个照常导入，
 /// 只把那 1 个的原因回给前端弹提示。这个函数只有"锁坏了"才会返回 Err。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn import_files(
     state: State<'_, AppState>,
     paths: Vec<String>,
@@ -393,19 +393,23 @@ mod txt_tests {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn backup_database(state: State<'_, AppState>, path: String) -> Result<BackupResult, String> {
     with_db(&state, |db| db.backup(std::path::Path::new(&path)))
 }
 
 /// 从 .nbbackup 恢复。恢复前会自动把当前数据备份到同目录，
 /// 返回 autoBackup 路径供前端展示「出事能退回哪里」。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn restore_backup(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
 ) -> Result<RestoreResult, String> {
+    // 与手动/自动同步、云端恢复共用单飞锁：正在同步时不让整库被替换，
+    // 否则在飞的同步会用旧远端状态覆盖刚恢复的数据。
+    let _guard = crate::core::sync::SyncRunGuard::try_acquire(&state.sync_running)
+        .ok_or_else(|| "正在同步，请稍候再恢复备份".to_string())?;
     let result = with_db(&state, |db| db.restore_backup(std::path::Path::new(&path)))?;
     // 旧库的贴纸窗还显示旧内容；销毁后按恢复后的 stickers 表重新开。
     crate::sticker_window::reset_after_restore(&app);
@@ -413,7 +417,7 @@ pub fn restore_backup(
 }
 
 /// 合并 WAL，让 notes.db 可被用户手动安全复制。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn checkpoint_wal(state: State<'_, AppState>) -> Result<(), String> {
     with_db(&state, |db| db.checkpoint())
 }
@@ -1521,6 +1525,7 @@ fn notify_sync_outcome(app: &AppHandle, out: &crate::core::sync::RunOutcome) {
             "pushed": out.result.pushed,
             "settingsChanged": out.settings_changed,
             "message": out.result.message,
+            "removedIds": out.removed_note_ids,
         }),
     );
     // 贴纸窗只监听 app://appearance；同步改了外观也要通知它们，

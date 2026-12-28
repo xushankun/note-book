@@ -38,9 +38,11 @@ interface Props {
    * 测试传一个 spy 就能验证它确实在这些动作**之前**被调用过。
    */
   flushPending: () => Promise<boolean>
+  /** 云端恢复进行中时为 true；App 用它暂时锁住编辑与快捷键。 */
+  onCloudRestoreBusy?: (busy: boolean) => void
 }
 
-export function SettingsDrawer({ store, onClose, onRestored, onAfterRestore, flushPending }: Props) {
+export function SettingsDrawer({ store, onClose, onRestored, onAfterRestore, flushPending, onCloudRestoreBusy }: Props) {
   const { state, actions } = store
   const { settings, info } = state
   const [busy, setBusy] = useState<string | null>(null)
@@ -330,6 +332,7 @@ export function SettingsDrawer({ store, onClose, onRestored, onAfterRestore, flu
         flushPending={async () => {
           if (!(await flushPending())) throw new Error('当前内容还没写进磁盘，请稍后重试')
         }}
+        onRestoreBusyChange={onCloudRestoreBusy}
       />
 
       <div className="sec">

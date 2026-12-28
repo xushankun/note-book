@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-discard-update"
+description = "Enables the discard_update command without any pre-configured scope."
+commands.allow = ["discard_update"]
+
+[[permission]]
+identifier = "deny-discard-update"
+description = "Denies the discard_update command without any pre-configured scope."
+commands.deny = ["discard_update"]

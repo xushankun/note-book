@@ -375,9 +375,33 @@ fn parse_notes_file(text: &str) -> Result<NotesFile, GhError> {
         )));
     }
     f.format = FORMAT;
+    // 远端 JSON 是外部输入：即使仓库没被恶意改，旧版/手改也可能塞进
+    // 超过保存上限的正文或带路径/控制字符的 id。id 会拼进贴纸窗口 label，
+    // 超长正文会在下次本地保存时被拒，进而卡住。解析时统一拒绝。
+    for n in &f.notes {
+        if !valid_sync_id(&n.id) {
+            return Err(GhError::Invalid(format!("notes.json 里有非法便笺 id：{:?}", n.id)));
+        }
+        if n.content.chars().count() > crate::core::db::MAX_CONTENT_CHARS {
+            return Err(GhError::Invalid(format!("notes.json 里的便笺 {} 超过字符上限", n.id)));
+        }
+    }
+    for t in &f.tombstones {
+        if !valid_sync_id(&t.id) {
+            return Err(GhError::Invalid(format!("notes.json 里有非法墓碑 id：{:?}", t.id)));
+        }
+    }
     f.notes.sort_by(|a, b| a.id.cmp(&b.id));
     f.tombstones.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(f)
+}
+
+fn valid_sync_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 fn parse_settings_file(text: &str) -> Result<SettingsFile, GhError> {
@@ -1134,6 +1158,24 @@ mod tests {
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
         ));
         (Arc::new(Mutex::new(Db::open(&p).unwrap())), p)
+    }
+
+    #[test]
+    fn parse_notes_file_rejects_oversized_or_unsafe_remote_ids() {
+        let huge = format!(
+            "{{\"format\":1,\"notes\":[{{\"id\":\"n1\",\"content\":\"{}\",\"createdAt\":1,\"updatedAt\":1}}],\"tombstones\":[]}}",
+            "x".repeat(crate::core::db::MAX_CONTENT_CHARS + 1)
+        );
+        assert!(parse_notes_file(&huge).is_err(), "超过正文上限的远端便笺必须拒绝");
+
+        let bad_id = r#"{"format":1,"notes":[{"id":"../evil","content":"x","createdAt":1,"updatedAt":1}],"tombstones":[]}"#;
+        assert!(parse_notes_file(bad_id).is_err(), "带路径字符的 id 不能进入贴纸 label");
+
+        let ok = r#"{"format":1,"notes":[{"id":"n-good_1.2","content":"x","createdAt":1,"updatedAt":1}],"tombstones":[]}"#;
+        assert!(parse_notes_file(ok).is_ok());
+
+        let bad_tomb = r#"{"format":1,"notes":[],"tombstones":[{"id":"bad id","purgedAt":1}]}"#;
+        assert!(parse_notes_file(bad_tomb).is_err());
     }
 
     #[test]

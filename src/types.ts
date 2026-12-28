@@ -247,6 +247,8 @@ export interface SyncDone {
   pushed: boolean
   settingsChanged: boolean
   message: string
+  /** 被同步彻底删除（墓碑/清除）的本地便笺 id；当前便笺命中时要处理脏草稿。 */
+  removedIds?: string[]
 }
 
 /** 同步完成事件（主窗据此刷新列表/设置/当前便笺）。 */

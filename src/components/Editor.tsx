@@ -39,6 +39,8 @@ interface Props {
   setDraft: (s: string) => void
   /** 当前搜索词。从搜索结果打开便笺时，用它把正文滚到第一处命中。 */
   highlightQuery?: string
+  /** 云端恢复期间禁用输入（App 还会叠一层遮罩阻止所有交互）。 */
+  readOnly?: boolean
 }
 
 /** 量出「某段前缀文字」在给定 textarea 里占的高度。
@@ -115,6 +117,7 @@ export function Editor({
   todosOpen,
   draft,
   setDraft,
+  readOnly = false,
   highlightQuery,
 }: Props) {
   const { state, actions } = store
@@ -412,6 +415,7 @@ export function Editor({
             ref={bodyRef}
             className="ed-body"
             value={draft}
+            readOnly={readOnly}
             placeholder="写点什么。支持 - [ ] 待办、# 标题。"
             onChange={(e) => onInput(e.target.value, e.target.selectionStart)}
             onKeyDown={onBodyKeyDown}

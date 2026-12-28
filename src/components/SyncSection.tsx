@@ -16,6 +16,8 @@ import { InfoTip, Row } from './Overlays'
 interface Props {
   store: Store
   flushPending: () => Promise<void>
+  /** 云端恢复开始/结束时通知 App 锁住编辑，避免恢复覆盖期间的输入被悄悄写回。 */
+  onRestoreBusyChange?: (busy: boolean) => void
 }
 
 function lastDesc(s: SyncStatus): string {
@@ -32,7 +34,7 @@ function fmtRemain(ms: number): string {
   return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
 }
 
-export function SyncSection({ store, flushPending }: Props) {
+export function SyncSection({ store, flushPending, onRestoreBusyChange }: Props) {
   const { actions } = store
   const [status, setStatus] = useState<SyncStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -213,15 +215,22 @@ export function SyncSection({ store, flushPending }: Props) {
       `将用${fmtAge(s.dateMs)}的云端版本覆盖本地全部便笺和外观设置。\n\n恢复前会自动把当前数据备份为 .nbbackup；恢复结果会作为一个新提交推回 GitHub。\n\n继续吗？`,
     )
     if (!yes) return
-    void run('restore', async () => {
-      await flushPending()
-      const r = await api.syncRestoreSnapshot(s.sha)
-      await refresh()
-      if (!alive.current) return
-      setShowSnapshots(false)
-      const backup = r.backupPath.split(/[\\/]/).pop() ?? r.backupPath
-      toastRef.current('已从云端恢复', `${r.message} · 原数据已备份为 ${backup}`)
-    })
+    void (async () => {
+      onRestoreBusyChange?.(true)
+      try {
+        await run('restore', async () => {
+          await flushPending()
+          const r = await api.syncRestoreSnapshot(s.sha)
+          await refresh()
+          if (!alive.current) return
+          setShowSnapshots(false)
+          const backup = r.backupPath.split(/[\\/]/).pop() ?? r.backupPath
+          toastRef.current('已从云端恢复', `${r.message} · 原数据已备份为 ${backup}`)
+        })
+      } finally {
+        onRestoreBusyChange?.(false)
+      }
+    })()
   }
 
   const toggleAuto = () =>

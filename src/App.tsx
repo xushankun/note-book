@@ -48,6 +48,8 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [trashOpen, setTrashOpen] = useState(false)
   const [todosOpen, setTodosOpen] = useState(false)
+  /** 云端恢复进行中：锁住编辑器和快捷键，避免恢复覆盖窗口里继续打字。 */
+  const [cloudRestoring, setCloudRestoring] = useState(false)
   const [ctx, setCtx] = useState<{ id: string; x: number; y: number } | null>(null)
   const [confirmDel, setConfirmDel] = useState<{ id: string; title: string } | null>(null)
 
@@ -203,6 +205,22 @@ export default function App() {
     onExternalChange: (content) => {
       actions.patchCurrent({ content, updatedAt: Date.now() })
     },
+    isDirty: autosave.isDirty,
+    onFlushFailure: async () => {
+      const text = draftRef.current
+      if (text.trim() === '') return
+      try {
+        const rescued = await api.createNote(text, null, true)
+        autosave.discard()
+        actions.setQuery('')
+        actions.setFilterColor(null)
+        await actions.reload()
+        actions.setCurrent(rescued)
+        actions.toast('已另存未保存的内容', '保存失败；原内容已另存为新便笺，请检查磁盘后重试')
+      } catch {
+        /* 另存也失败：保持 pending 原状，后续仍可手动重试 */
+      }
+    },
   })
 
   /* ---------- 贴纸要求「在主窗打开这条」 ---------- */
@@ -254,17 +272,33 @@ export default function App() {
    *
    * 用 ref 取最新值：监听只订阅一次，不必因为搜索词或当前便笺变化反复解绑重绑。
    */
-  const latestRef = useRef({ currentId, actions, autosave })
-  latestRef.current = { currentId, actions, autosave }
+  const latestRef = useRef({ currentId, actions, autosave, draft: draftRef.current })
+  latestRef.current = { currentId, actions, autosave, draft: draftRef.current }
   useEffect(() => {
     let alive = true
-    const un = listen<{ pulled: number; pushed: boolean; settingsChanged: boolean }>(
+    const un = listen<{ pulled: number; pushed: boolean; settingsChanged: boolean; removedIds?: string[] }>(
       EVENT_SYNC_DONE,
       (ev) => {
         if (!alive) return
         void (async () => {
-          const { currentId: id, actions: act, autosave: save } = latestRef.current
+          const { currentId: id, actions: act, autosave: save, draft: draftText } = latestRef.current
           try {
+            const removed = id != null && (ev.payload.removedIds ?? []).includes(id)
+            if (removed) {
+              // 当前便笺被另一台设备删除（或墓碑生效）。
+              // 如果编辑器里有未落盘内容，不能让它反复 flush 不存在的 id 而把所有操作卡住：
+              // 内容还是用户的，另存为一条新便笺再放弃旧 pending，之后照常同步。
+              if (save.isDirty() && draftText.trim() !== '') {
+                const revived = await api.createNote(draftText, null, true)
+                if (!alive) return
+                save.discard()
+                act.setCurrent(revived)
+                act.toast('已保留未保存的修改', '原便笺已在其它设备删除，未落盘的正文已另存为新便笺')
+              } else {
+                save.discard()
+                act.setCurrent(null)
+              }
+            }
             if (ev.payload.settingsChanged) {
               const settings = await api.getSettings()
               if (!alive) return
@@ -272,7 +306,7 @@ export default function App() {
             }
             await act.reload()
             if (!alive) return
-            if (id && !save.isDirty()) {
+            if (id && !removed && !save.isDirty()) {
               const fresh = await api.getNote(id)
               if (!alive) return
               act.setCurrent(fresh)
@@ -459,7 +493,7 @@ export default function App() {
       const intent = resolveHotkey(e, {
         selectionActive: selection.active,
         selectionCount: selection.count,
-        modalOpen: !!(capture || confirmDel || ctx || settingsOpen || trashOpen),
+        modalOpen: !!(capture || confirmDel || ctx || settingsOpen || trashOpen || cloudRestoring),
         todosOpen,
         hasCurrent: !!currentId,
         tag: ae?.tagName ?? null,
@@ -639,6 +673,7 @@ export default function App() {
         autosave={autosave}
         draft={draft}
         setDraft={setDraft}
+        readOnly={cloudRestoring}
         highlightQuery={state.query}
         onTogglePin={() => void togglePin()}
         onPickColor={(c) => void pickColor(c)}
@@ -667,6 +702,7 @@ export default function App() {
           flushPending={() => autosave.flush()}
           onRestored={() => void actions.reload()}
           onAfterRestore={afterRestore}
+          onCloudRestoreBusy={setCloudRestoring}
         />
       )}
 
@@ -759,6 +795,20 @@ export default function App() {
       )}
 
       {state.switching && <div style={{ position: 'fixed', inset: 0, zIndex: 30 }} />}
+      {cloudRestoring && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            position: 'fixed', inset: 0, zIndex: 50, display: 'grid', placeItems: 'center',
+            background: 'rgba(0,0,0,0.28)', color: 'var(--text, #fff)', fontSize: 14,
+          }}
+        >
+          <div style={{ padding: '14px 20px', borderRadius: 10, background: 'var(--panel, #222)' }}>
+            正在从云端恢复，请不要编辑或关闭应用…
+          </div>
+        </div>
+      )}
 
       {/* 拖放遮罩：只在文件悬停在窗口上时出现。
           用 pointer-events:none 是关键 —— 遮罩本身不能挡住 drop 事件，

@@ -134,6 +134,9 @@ pub struct PendingUpdate {
     pub installer: String,
     pub size: u64,
     pub sha256: Option<String>,
+    /// 下载时通过内置公钥验证的签名文本；安装前再次校验，防 pending.json 被改。
+    #[serde(default)]
+    pub signature: Option<String>,
     /// Release 正文，暂不更新时也要能再看到「这次更新了什么」
     pub notes: String,
     /// 下载完成时间（UTC 毫秒），用于展示与排查
@@ -747,8 +750,11 @@ pub fn download(
     verify_sha256(part.path(), expected_sha)?;
 
     let sig_url = format!("{url}.sig");
-    match fetch_sig_text(&sig_url) {
-        Ok(sig) => verify_signature(part.path(), &sig, pubkey)?,
+    let verified_sig = match fetch_sig_text(&sig_url) {
+        Ok(sig) => {
+            verify_signature(part.path(), &sig, pubkey)?;
+            sig
+        }
         Err(e) => {
             // 拿不到签名就中止。这是刻意的严格策略，理由：
             //
@@ -767,7 +773,7 @@ pub fn download(
                 "无法获取安装包签名，已中止下载：{e}。为安全起见，未通过签名校验的更新不会被安装"
             )));
         }
-    }
+    };
 
     // 校验全过，才从 .part 转正（这一步之后 PartGuard 不再删它）
     part.commit(&final_path)?;
@@ -779,6 +785,7 @@ pub fn download(
         sha256: expected_sha.map(|s| s.trim_start_matches("sha256:").to_ascii_lowercase()),
         notes: String::new(),
         downloaded_at: chrono::Utc::now().timestamp_millis(),
+        signature: Some(verified_sig),
     };
     Ok(p)
 }
@@ -863,6 +870,17 @@ pub fn install(pending: &PendingUpdate) -> AppResult<std::process::Child> {
     // 安装前再验一次哈希：从下载到用户点「立即更新」可能隔了好几天，
     // 期间文件可能被误删重建或被安全软件改过。
     verify_sha256(exe, pending.sha256.as_deref())?;
+
+    // 本地 pending.json 可能被改：安装前再用内置公钥重验下载时记下的签名。
+    // 老 pending 没有签名记录也不能绕过：宁可要求重新检查更新。
+    match pending.signature.as_deref() {
+        Some(sig) => verify_signature(exe, sig, crate::commands::UPDATE_PUBKEY)?,
+        None => {
+            return Err(AppError::Invalid(
+                "已下载的更新缺少签名记录，请重新检查更新".into(),
+            ));
+        }
+    }
 
     let mut cmd = std::process::Command::new(exe);
     cmd.args(installer_args());
@@ -1132,6 +1150,7 @@ mod tests {
             sha256: Some("ab".repeat(32)),
             notes: "修了什么".into(),
             downloaded_at: 1_700_000_000_000,
+            signature: None,
         };
         save_pending(&dir, &p).unwrap();
 
@@ -1177,6 +1196,7 @@ mod tests {
             sha256: None,
             notes: String::new(),
             downloaded_at: 0,
+            signature: None,
         };
         save_pending(&dir, &p).unwrap();
 
@@ -1197,6 +1217,7 @@ mod tests {
             sha256: None,
             notes: String::new(),
             downloaded_at: 0,
+            signature: None,
         };
         save_pending(&dir, &p).unwrap();
         assert!(load_pending(&dir).is_none());
@@ -1216,6 +1237,7 @@ mod tests {
             sha256: None,
             notes: String::new(),
             downloaded_at: 0,
+            signature: None,
         };
         save_pending(&dir, &p).unwrap();
 
@@ -1279,6 +1301,7 @@ mod tests {
             sha256: None,
             notes: String::new(),
             downloaded_at: 0,
+            signature: None,
         };
         save_pending(dir, &p).unwrap();
         installer
@@ -1495,6 +1518,7 @@ mod tests {
             sha256: None,
             notes: String::new(),
             downloaded_at: 0,
+            signature: None,
         };
         let err = install(&p).unwrap_err();
         assert!(
@@ -1520,6 +1544,7 @@ mod tests {
             sha256: Some("00".repeat(32)),
             notes: String::new(),
             downloaded_at: 0,
+            signature: None,
         };
         let err = install(&p).unwrap_err();
         let msg = err.to_string();
@@ -1527,6 +1552,27 @@ mod tests {
             msg.contains("校验") || msg.contains("SHA") || msg.contains("不一致"),
             "应按哈希不符拒绝，实际：{msg}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 安装前重验签名：本地 pending.json 没有签名记录时不能直接启动安装器。
+    #[test]
+    fn install_rejects_missing_signature_before_spawning() {
+        let dir = tmp_dir("install_sig");
+        let exe = dir.join("fake-setup.exe");
+        fs::write(&exe, b"pretend installer bytes").unwrap();
+        let sha = sha256_file(&exe).unwrap();
+        let p = PendingUpdate {
+            version: "0.1.9".into(),
+            installer: exe.display().to_string(),
+            size: b"pretend installer bytes".len() as u64,
+            sha256: Some(sha),
+            notes: String::new(),
+            downloaded_at: 0,
+            signature: None,
+        };
+        let err = install(&p).unwrap_err();
+        assert!(err.to_string().contains("缺少签名"), "实际：{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1808,6 +1854,7 @@ mod tests {
             sha256: Some(good),
             notes: String::new(),
             downloaded_at: 0,
+            signature: None,
         };
         save_pending(&dir, &p).unwrap();
         assert!(load_pending(&dir).is_none(), "大小不符的缓存必须被判为无效");
@@ -1834,6 +1881,7 @@ mod tests {
             sha256: Some(h),
             notes: "n".into(),
             downloaded_at: 1,
+            signature: None,
         };
         save_pending(&dir, &p).unwrap();
 

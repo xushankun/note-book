@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-color-many"
+description = "Enables the set_color_many command without any pre-configured scope."
+commands.allow = ["set_color_many"]
+
+[[permission]]
+identifier = "deny-set-color-many"
+description = "Denies the set_color_many command without any pre-configured scope."
+commands.deny = ["set_color_many"]
