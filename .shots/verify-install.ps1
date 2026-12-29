@@ -80,16 +80,25 @@ if ($prevPath) {
     $oldExe = Invoke-Setup $prevPath '旧版本'
     $oldVer = (Get-Item -LiteralPath $oldExe).VersionInfo.ProductVersion
     Write-Output "升级前版本：$oldVer"
-    for ($i = 0; $i -lt 30 -and -not (Test-Path -LiteralPath (Join-Path $dataDir 'notes.db')); $i++) {
+    $db = Join-Path $dataDir 'notes.db'
+    # Invoke-Setup 必须尽快停掉安装器 POSTINSTALL 拉起的常驻应用，可能抢在 Db::open 之前，
+    # 之前那段「等 15 秒找 notes.db」实际永远等不到，升级后数据保留的断言因此被跳过。
+    # 这里显式带着 NOTESBOOK_DATA_DIR 重启旧版，等它真的建库后再停掉，保证后面是真断言。
+    $p = Start-Process -FilePath $oldExe -PassThru
+    for ($i = 0; $i -lt 60 -and -not (Test-Path -LiteralPath $db); $i++) {
+        if ($p.HasExited) { break }
         Start-Sleep -Milliseconds 500
     }
-    $db = Join-Path $dataDir 'notes.db'
-    if (Test-Path -LiteralPath $db) {
-        $dbBefore = (Get-Item -LiteralPath $db).Length
-        Write-Output "升级前隔离数据目录已建库：$dbBefore 字节"
-    } else {
-        Write-Output '提示：旧版未在 NOTESBOOK_DATA_DIR 下建库；继续验证升级安装本身'
+    if (-not $p.HasExited) {
+        try { $p.Kill() } catch {}
+        try { $p.WaitForExit(5000) | Out-Null } catch {}
     }
+    for ($i = 0; $i -lt 20 -and (Get-TestAppProcs $oldExe); $i++) { Start-Sleep -Milliseconds 250; Stop-TestApp $oldExe }
+    if (-not (Test-Path -LiteralPath $db)) {
+        throw '旧版启动后 30 秒内未在隔离数据目录建库，无法验证升级后数据保留'
+    }
+    $dbBefore = (Get-Item -LiteralPath $db).Length
+    Write-Output "升级前隔离数据目录已建库：$dbBefore 字节"
 }
 
 $newExe = Invoke-Setup $installerPath '当前版本'
