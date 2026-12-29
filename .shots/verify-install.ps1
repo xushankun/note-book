@@ -44,11 +44,24 @@ function Stop-TestApp {
     }
 }
 
+function Invoke-ProcessAndWait {
+    param([string]$FilePath, [string[]]$Arguments, [int]$TimeoutSec = 180, [string]$Label)
+    # 不能用 Start-Process -Wait：PowerShell 7 会连同所有子进程一起等，
+    # 而安装器 POSTINSTALL 钩子会拉起常驻的便笺应用 → 永不返回。
+    $p = Start-Process -FilePath $FilePath -ArgumentList $Arguments -PassThru
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+        try { $p.Kill() } catch {}
+        throw "$Label 在 $TimeoutSec 秒内没有结束"
+    }
+    $p.Refresh()
+    return $p.ExitCode
+}
+
 function Invoke-Setup {
     param([string]$Setup, [string]$Label)
     if (-not (Test-Path -LiteralPath $Setup)) { throw "$Label 安装器不存在：$Setup" }
-    $p = Start-Process -FilePath $Setup -ArgumentList '/S', "/D=$installDir" -PassThru -Wait
-    if ($p.ExitCode -ne 0) { throw "$Label 安装器退出码 $($p.ExitCode)" }
+    $code = Invoke-ProcessAndWait -FilePath $Setup -Arguments @('/S', "/D=$installDir") -Label "$Label 安装器"
+    if ($code -ne 0) { throw "$Label 安装器退出码 $code" }
     $exe = Get-InstalledExe $installDir
     if (-not (Test-Path -LiteralPath $exe)) { throw "$Label 安装后找不到 $exe" }
     # 等安装器 POSTINSTALL 钩子拉起应用（冷机可能慢），然后只停掉这一个路径的进程。
@@ -99,8 +112,8 @@ if ($LASTEXITCODE -ne 0) { throw "安装后程序冒烟失败（退出码 $LASTE
 $un = Join-Path $installDir 'uninstall.exe'
 if (Test-Path -LiteralPath $un) {
     Stop-TestApp $newExe
-    $u = Start-Process -FilePath $un -ArgumentList '/S' -PassThru -Wait
-    if ($u.ExitCode -ne 0) { throw "卸载器退出码 $($u.ExitCode)" }
+    $ucode = Invoke-ProcessAndWait -FilePath $un -Arguments @('/S') -Label '卸载器'
+    if ($ucode -ne 0) { throw "卸载器退出码 $ucode" }
     for ($i = 0; $i -lt 30 -and (Test-Path -LiteralPath $newExe); $i++) { Start-Sleep -Milliseconds 500 }
     if (Test-Path -LiteralPath $newExe) { throw '静默卸载后 notes-book.exe 仍然存在' }
     Write-Output '静默卸载完成，已安装 exe 已移除'
