@@ -22,11 +22,12 @@ vi.mock('../lib/api', () => ({
 }))
 
 function fakeStore() {
-  const calls = { current: [] as unknown[], toasts: [] as unknown[][], reload: 0 }
+  const calls = { current: [] as unknown[], patches: [] as unknown[], toasts: [] as unknown[][], reload: 0 }
   const store = {
     state: {},
     actions: {
       setCurrent: (n: unknown) => calls.current.push(n),
+      patchCurrent: (p: unknown) => calls.patches.push(p),
       toast: (...a: unknown[]) => calls.toasts.push(a),
       reload: async () => {
         calls.reload += 1
@@ -43,35 +44,65 @@ beforeEach(() => {
 })
 
 describe('useNoteColor', () => {
-  it('改当前条的颜色会回读正文', async () => {
+  it('改当前条的颜色先 flush 再 setColor，只 patch color 而不回读正文', async () => {
+    const order: string[] = []
+    const flush = vi.fn(async () => {
+      order.push('flush')
+      return true
+    })
+    setColor.mockImplementation(async () => {
+      order.push('setColor')
+    })
     const { store, calls } = fakeStore()
-    const { result } = renderHook(() => useNoteColor(store, 'n1'))
+    const { result } = renderHook(() => useNoteColor(store, 'n1', flush))
 
     await act(() => result.current('n1', 'blue'))
 
+    expect(order).toEqual(['flush', 'setColor'])
     expect(setColor).toHaveBeenCalledWith('n1', 'blue')
     expect(calls.reload).toBe(1)
-    expect(calls.current[0]).toEqual({ id: 'n1', color: 'blue' })
+    expect(calls.patches[0]).toEqual({ color: 'blue' })
+    expect(getNote).not.toHaveBeenCalled()
+    expect(calls.current.length).toBe(0)
   })
 
-  it('改别的条时不回读，只刷新列表', async () => {
+  it('改别的条时不 flush、不 patch，只刷新列表', async () => {
+    const flush = vi.fn().mockResolvedValue(true)
     const { store, calls } = fakeStore()
-    const { result } = renderHook(() => useNoteColor(store, 'n1'))
+    const { result } = renderHook(() => useNoteColor(store, 'n1', flush))
 
     await act(() => result.current('n2', 'green'))
 
+    expect(flush).not.toHaveBeenCalled()
     expect(getNote).not.toHaveBeenCalled()
     expect(calls.current.length).toBe(0)
+    expect(calls.patches.length).toBe(0)
     expect(calls.reload).toBe(1)
+  })
+
+  it('当前条改色前 flush 失败：toast 并中止，不改色也不刷新', async () => {
+    const flush = vi.fn().mockResolvedValue(false)
+    const { store, calls } = fakeStore()
+    const { result } = renderHook(() => useNoteColor(store, 'n1', flush))
+
+    await act(() => result.current('n1', 'blue'))
+
+    expect(flush).toHaveBeenCalled()
+    expect(setColor).not.toHaveBeenCalled()
+    expect(calls.reload).toBe(0)
+    expect(calls.patches.length).toBe(0)
+    expect(calls.toasts[0]?.[0]).toBe('改色已取消')
   })
 
   it('失败只提示，不把异常抛出去', async () => {
     setColor.mockRejectedValue(new Error('数据库锁不可用'))
+    const flush = vi.fn().mockResolvedValue(true)
     const { store, calls } = fakeStore()
-    const { result } = renderHook(() => useNoteColor(store, 'n1'))
+    const { result } = renderHook(() => useNoteColor(store, 'n1', flush))
 
     await act(() => result.current('n1', null))
 
     expect(calls.toasts[0]?.[0]).toBe('设置颜色失败')
+    expect(calls.patches.length).toBe(0)
   })
 })

@@ -65,9 +65,20 @@ pub struct AppState {
     ///
     /// 放在内存而不是数据库：这是「此刻谁在看什么」，进程退出就该忘掉。
     pub active_note: Mutex<Option<String>>,
+    /// `active_note` 的声明代际：`set_active_note_inner` 每次调用都递增。
+    ///
+    /// 主窗隐藏后的 2 秒兜底会捕获隐藏时的代际，只清空代际未变的那一次。
+    /// 没有它：隐藏后用户立刻重新聚焦并切回同一条，2 秒后的定时器仍会
+    /// 把新声明清掉，贴纸被误解锁，覆盖窗口又回来了。
+    pub active_note_epoch: std::sync::atomic::AtomicU64,
     /// 进行中的 GitHub 设备流登录（device_code / interval / 过期时间）。
     /// 只活一次登录：取消、过期或成功后立刻清空。
     pub pending_auth: Mutex<Option<crate::core::github::PendingAuth>>,
+    /// GitHub 登录代际：每次发起或取消登录都递增。
+    ///
+    /// 后台轮询线程带着启动时的代际回来提交结果；代际变了说明用户已取消
+    /// 或重新发起，旧线程必须放弃，否则会把已取消的登录写成「已授权」。
+    pub login_epoch: std::sync::atomic::AtomicU64,
     /// 同一时刻只允许一次同步：并发同步会互相覆盖远端提交。
     pub sync_running: std::sync::atomic::AtomicBool,
 }
@@ -119,7 +130,9 @@ pub fn run() {
                 sticker_flush: Mutex::new(std::collections::HashMap::new()),
                 main_flush: Mutex::new(None),
                 active_note: Mutex::new(None),
+                active_note_epoch: std::sync::atomic::AtomicU64::new(0),
                 pending_auth: Mutex::new(None),
+                login_epoch: std::sync::atomic::AtomicU64::new(0),
                 sync_running: std::sync::atomic::AtomicBool::new(false),
             });
 
@@ -192,10 +205,10 @@ pub fn run() {
                     match crate::core::window_policy::close_action(window.label()) {
                         crate::core::window_policy::CloseAction::Hide => {
                             api.prevent_close();
-                            // 走统一路径：先请前端落盘，再放开贴纸的写入权。
-                            // 不能只 hide() —— 主窗藏起来后贴纸必须能写，
-                            // 否则关掉窗口那一刻起，那张贴纸就永远只读了。
-                            crate::tray::hide_main_window(window.app_handle());
+                            // 这里只阻止默认销毁，不直接隐藏：正文在 React state 里，
+                            // 后端没有可落盘的内容。Tauri 会同时发 tauri://close-requested，
+                            // 前端 onCloseRequested 统一做「flush 成功 → hide_main_window」；
+                            // 后端抢先 hide 会绕过失败时不关窗的闸门，也打乱贴纸解锁顺序。
                         }
                         crate::core::window_policy::CloseAction::Destroy => {
                             // 先补写几何（节流可能漏掉最后一次拖动），

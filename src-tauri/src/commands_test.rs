@@ -218,6 +218,180 @@ fn restore_backup_rejects_missing_file() {
     assert!(db.restore_backup(&missing).is_err());
 }
 
+// ---------- 隐藏兜底与 GitHub 登录代际 ----------
+
+#[test]
+fn hide_fallback_does_not_clear_note_redeclared_during_timeout() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+    let active = Mutex::new(None);
+    let epoch = AtomicU64::new(0);
+
+    assert_eq!(
+        crate::commands::commit_active_note(&active, &epoch, Some("n1".into())),
+        Some(true)
+    );
+    let hide_epoch = epoch.load(Ordering::SeqCst);
+
+    // 隐藏后 2 秒内用户重新聚焦并再次声明同一条：代际必须前进。
+    assert_eq!(
+        crate::commands::commit_active_note(&active, &epoch, Some("n1".into())),
+        Some(false)
+    );
+    assert_ne!(epoch.load(Ordering::SeqCst), hide_epoch);
+    assert!(
+        !crate::commands::expire_active_note(&active, &epoch, hide_epoch),
+        "旧代际的兜底不能清掉重新聚焦后的声明"
+    );
+    assert_eq!(active.lock().unwrap().as_deref(), Some("n1"));
+
+    // 隐藏期间切到另一条便笺，旧兜底同样失效。
+    assert_eq!(
+        crate::commands::commit_active_note(&active, &epoch, Some("n2".into())),
+        Some(true)
+    );
+    assert!(!crate::commands::expire_active_note(&active, &epoch, hide_epoch));
+    assert_eq!(active.lock().unwrap().as_deref(), Some("n2"));
+
+    // 代际未变时兜底仍然生效：前端卡死也不能让贴纸永久锁死。
+    let current = epoch.load(Ordering::SeqCst);
+    assert!(crate::commands::expire_active_note(&active, &epoch, current));
+    assert!(active.lock().unwrap().is_none());
+    assert!(
+        !crate::commands::expire_active_note(&active, &epoch, current),
+        "已经清空后不重复触发广播"
+    );
+}
+
+fn fake_pending(device_code: &str) -> crate::core::github::PendingAuth {
+    crate::core::github::PendingAuth {
+        client_id: "cid".into(),
+        device_code: device_code.into(),
+        user_code: "ABCD-1234".into(),
+        verification_uri: "https://github.com/login/device".into(),
+        verification_uri_complete: None,
+        interval: 5,
+        expires_at: i64::MAX,
+    }
+}
+
+#[test]
+fn cancelled_login_cannot_commit_token() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Mutex;
+    let slot = Mutex::new(Some(fake_pending("old-code")));
+    let epoch = AtomicU64::new(1);
+    // 模拟 github_login_cancel：清 pending + 推进代际。
+    *slot.lock().unwrap() = None;
+    let _ = crate::commands::bump_login_epoch(&epoch);
+
+    let mut side_effects = 0;
+    let committed = crate::commands::with_login_claim(&slot, &epoch, "old-code", 1, || {
+        side_effects += 1;
+    });
+    assert!(committed.is_none(), "取消后旧线程不能通过提交闸门");
+    assert_eq!(
+        side_effects, 0,
+        "失败时不能写 token / 改 sync_state.user / 发 authorized / bootstrap"
+    );
+}
+
+#[test]
+fn relogin_supersedes_old_poll_without_consuming_new_pending() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Mutex;
+    let slot = Mutex::new(None);
+    let epoch = AtomicU64::new(0);
+    let old_epoch = crate::commands::bump_login_epoch(&epoch);
+    assert!(crate::commands::install_pending_if_epoch(
+        &slot,
+        &epoch,
+        old_epoch,
+        fake_pending("old-code")
+    ));
+
+    // 用户重新发起登录：代际前进，槽位换成新设备码。
+    let new_epoch = crate::commands::bump_login_epoch(&epoch);
+    assert!(crate::commands::install_pending_if_epoch(
+        &slot,
+        &epoch,
+        new_epoch,
+        fake_pending("new-code")
+    ));
+
+    let mut side_effects = 0;
+    let stale = crate::commands::with_login_claim(&slot, &epoch, "old-code", old_epoch, || {
+        side_effects += 1;
+    });
+    assert!(stale.is_none(), "旧线程不能提交");
+    assert_eq!(side_effects, 0);
+    assert_eq!(
+        slot.lock().unwrap().as_ref().map(|p| p.device_code.as_str()),
+        Some("new-code"),
+        "旧线程不能消费或覆盖新登录的 pending"
+    );
+
+    assert_eq!(
+        crate::commands::with_login_claim(&slot, &epoch, "new-code", new_epoch, || 7),
+        Some(7),
+        "当前代际的登录仍能正常提交"
+    );
+    assert!(slot.lock().unwrap().is_none(), "提交成功才消费 pending");
+    assert!(
+        crate::commands::with_login_claim(&slot, &epoch, "new-code", new_epoch, || 8).is_none(),
+        "同一代际的 pending 只能被消费一次"
+    );
+}
+
+#[test]
+fn stale_start_response_cannot_reinstall_pending_after_cancel() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Mutex;
+    let slot = Mutex::new(None);
+    let epoch = AtomicU64::new(0);
+    let start_epoch = crate::commands::bump_login_epoch(&epoch);
+    // 网络请求还没返回，用户先取消（清空槽位并推进代际）。
+    *slot.lock().unwrap() = None;
+    let cancel_epoch = crate::commands::bump_login_epoch(&epoch);
+
+    assert!(!crate::commands::install_pending_if_epoch(
+        &slot,
+        &epoch,
+        start_epoch,
+        fake_pending("late-code")
+    ));
+    assert!(slot.lock().unwrap().is_none(), "已取消的登录不能把设备码写回 pending");
+
+    // 取消之后发起的登录仍能正常安装，不受旧响应影响。
+    assert!(crate::commands::install_pending_if_epoch(
+        &slot,
+        &epoch,
+        cancel_epoch,
+        fake_pending("fresh-code")
+    ));
+    assert_eq!(
+        slot.lock().unwrap().as_ref().map(|p| p.device_code.as_str()),
+        Some("fresh-code")
+    );
+}
+
+#[test]
+fn failed_start_clears_stale_pending_only_for_its_own_generation() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Mutex;
+    let slot = Mutex::new(Some(fake_pending("previous")));
+    let epoch = AtomicU64::new(0);
+    let first = crate::commands::bump_login_epoch(&epoch);
+    let second = crate::commands::bump_login_epoch(&epoch);
+
+    // 第一次尝试的失败回调姗姗来迟：不能误清新登录的 pending。
+    assert!(!crate::commands::clear_pending_for_epoch(&slot, &epoch, first));
+    assert!(slot.lock().unwrap().is_some());
+    // 当前尝试自己失败时，清掉可能残留的旧 pending，避免设置页挂着没人轮询的设备码。
+    assert!(crate::commands::clear_pending_for_epoch(&slot, &epoch, second));
+    assert!(slot.lock().unwrap().is_none());
+}
+
 #[test]
 fn every_registered_command_has_an_acl_allow_permission() {
     let lib = include_str!("lib.rs");

@@ -33,11 +33,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 function portOpen(port) {
   return new Promise((resolve) => {
     const s = net.connect({ port, host: '127.0.0.1' })
-    s.on('connect', () => {
+    const done = (v) => {
       s.destroy()
-      resolve(true)
-    })
-    s.on('error', () => resolve(false))
+      resolve(v)
+    }
+    s.setTimeout(800, () => done(false))
+    s.on('connect', () => done(true))
+    s.on('error', () => done(false))
   })
 }
 
@@ -107,7 +109,11 @@ async function findPage() {
     await sleep(500)
     if (!(await portOpen(PORT))) continue
     try {
-      const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json()
+      const list = await (
+        await fetch(`http://127.0.0.1:${PORT}/json/list`, {
+          signal: AbortSignal.timeout(3000),
+        })
+      ).json()
       // 只连主窗：贴纸窗也满足「localhost + page」，条件里不排除它会连错。
       const page = pickMainTarget(list)
       if (page && page.webSocketDebuggerUrl) return page
@@ -128,16 +134,15 @@ function check(name, ok, detail = '') {
 const main = async () => {
   // 只清理上一轮残留的测试实例。用户装着的正式版可以同时在跑
   // （e2e 构建换过 identifier，单实例机制不冲突），这里不碰它。
-  prepareTestApp()
+  prepareTestApp(EXE)
   await sleep(600)
   resetTestDataDir()
 
-  const child = spawn(EXE, [], { env: childEnv(), stdio: 'ignore' })
+  spawn(EXE, [], { env: childEnv(), stdio: 'ignore' })
   const page = await findPage()
   if (!page) {
     console.error('连不上前端页面')
-    child.kill()
-    killTestApp()
+    killTestApp(EXE)
     process.exit(1)
   }
   console.log('页面:', page.title, '|', page.url)
@@ -707,8 +712,7 @@ const main = async () => {
   console.log(`${results.length - bad.length}/${results.length} 通过`)
   for (const b of bad) console.log(`  失败: ${b.name} ${b.detail}`)
 
-  child.kill()
-  killTestApp()
+  killTestApp(EXE)
   await sleep(400)
   process.exit(bad.length === 0 ? 0 : 2)
 }
@@ -716,6 +720,6 @@ const main = async () => {
 main().catch((e) => {
   console.error(e)
   // 异常路径也要收尾，否则残留的测试实例会让下一次运行被单实例机制挡住
-  killTestApp()
+  killTestApp(EXE)
   process.exit(1)
 })

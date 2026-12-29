@@ -81,6 +81,35 @@ describe('批量整理是最高优先级的模态', () => {
   })
 })
 
+describe('模态弹层打开时所有快捷键都不接管', () => {
+  /* 确认框 / 右键菜单 / 设置 / 回收站 / 快速记录 / 批量删除确认 / 云恢复遮罩
+   * 打开时，按键属于那一层。最危险的是批量整理里按 Esc/Del 或 Ctrl+N，
+   * 穿透会把确认框背后的便笺删掉、新建或启动别的流程。 */
+  it.each<[string, ReturnType<typeof key>, Partial<KeyContext>]>([
+    ['Ctrl+K', key('k', { ctrlKey: true }), {}],
+    ['Ctrl+F', key('f', { ctrlKey: true }), {}],
+    ['Ctrl+N', key('n', { ctrlKey: true }), {}],
+    ['Ctrl+S', key('s', { ctrlKey: true }), {}],
+    ['Ctrl+Z', key('z', { ctrlKey: true }), { canUndo: true }],
+    ['Esc', key('Escape'), { selectionActive: true }],
+    ['Del 批量', key('Delete'), { selectionActive: true, selectionCount: 2 }],
+    ['Ctrl+N 批量', key('n', { ctrlKey: true }), { selectionActive: true }],
+    ['↓ 列表', key('ArrowDown'), { inList: true, focusedId: 'b' }],
+    ['Enter 列表', key('Enter'), { inList: true }],
+    ['Del 当前条', key('Delete'), { inList: true }],
+  ])('%s 在 modalOpen 下返回 none', (_label, e, over) => {
+    expect(resolveHotkey(e, base({ modalOpen: true, ...over }))).toEqual({ kind: 'none' })
+  })
+
+  it('待办抽屉不算模态：modalOpen 仍能处理列表导航', () => {
+    expect(resolveHotkey(key('ArrowDown'), base({ modalOpen: false, todosOpen: true, inList: true }))).toEqual({
+      kind: 'select',
+      id: 'c',
+      reveal: true,
+    })
+  })
+})
+
 describe('修饰键命令', () => {
   it('Ctrl+K 唤起快速记录', () => {
     expect(resolveHotkey(key('k', { ctrlKey: true }), base())).toEqual({ kind: 'capture' })
@@ -105,6 +134,24 @@ describe('修饰键命令', () => {
   it('Ctrl+Z 在正文里让给编辑器自己的撤销栈（否则会把刚打的字撤成删除恢复）', () => {
     expect(
       resolveHotkey(key('z', { ctrlKey: true }), base({ canUndo: true, tag: 'TEXTAREA' })).kind,
+    ).toBe('none')
+  })
+
+  it('Ctrl+Z 在任意输入框里都不接管（搜索框同样有自己的输入撤销）', () => {
+    expect(
+      resolveHotkey(key('z', { ctrlKey: true }), base({ canUndo: true, tag: 'INPUT', inSearch: false })).kind,
+    ).toBe('none')
+    expect(
+      resolveHotkey(key('z', { ctrlKey: true }), base({ canUndo: true, tag: 'INPUT', inSearch: true })).kind,
+    ).toBe('none')
+  })
+
+  it('Ctrl+Z 在 contenteditable 里也不接管', () => {
+    expect(
+      resolveHotkey(
+        key('z', { ctrlKey: true }),
+        base({ canUndo: true, isContentEditable: true, tag: 'DIV' }),
+      ).kind,
     ).toBe('none')
   })
 

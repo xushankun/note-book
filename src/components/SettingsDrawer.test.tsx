@@ -644,6 +644,60 @@ describe('SettingsDrawer 全局快捷键', () => {
     expect(String(toasts[0]?.[0])).toContain('已关闭')
   })
 
+  it('失焦不会隐式保存（只有「应用」/ Enter 才保存）', async () => {
+    const { toasts } = renderSettings(settings({ globalShortcut: 'Ctrl+Alt+N' }))
+    const input = screen.getByPlaceholderText('例如 Ctrl+Alt+N')
+
+    fireEvent.change(input, { target: { value: 'Ctrl+Shift+Space' } })
+    fireEvent.blur(input)
+    await Promise.resolve()
+
+    expect(api.updateSettings).not.toHaveBeenCalled()
+    expect(toasts).toHaveLength(0)
+  })
+
+  it('按 Enter 保存快捷键', async () => {
+    const { toasts } = renderSettings(settings({ globalShortcut: 'Ctrl+Alt+N' }))
+    const input = screen.getByPlaceholderText('例如 Ctrl+Alt+N')
+
+    fireEvent.change(input, { target: { value: 'Ctrl+Shift+Space' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    await waitFor(() =>
+      expect(api.updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ globalShortcut: 'Ctrl+Shift+Space' }),
+      ),
+    )
+    await waitFor(() => expect(toasts.length).toBeGreaterThan(0))
+    expect(String(toasts[0]?.[0])).toContain('Ctrl+Shift+Space')
+  })
+
+  it('Esc 恢复旧值、阻止冒泡不关抽屉，也不保存', () => {
+    const { toasts, onClose } = renderSettings(settings({ globalShortcut: 'Ctrl+Alt+N' }))
+    const input = screen.getByPlaceholderText('例如 Ctrl+Alt+N') as HTMLInputElement
+
+    fireEvent.change(input, { target: { value: 'Ctrl+Shift+Space' } })
+    expect(input.value).toBe('Ctrl+Shift+Space')
+    fireEvent.keyDown(input, { key: 'Escape' })
+
+    expect(input.value).toBe('Ctrl+Alt+N')
+    expect(api.updateSettings).not.toHaveBeenCalled()
+    expect(toasts).toHaveLength(0)
+    // 事件不能冒泡到外层 Drawer 的 document Esc 监听，否则用户只是想撤销输入却关了设置页
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('改动草稿后直接点「完成」不会偷偷保存', () => {
+    const { onClose } = renderSettings(settings({ globalShortcut: 'Ctrl+Alt+N' }))
+    const input = screen.getByPlaceholderText('例如 Ctrl+Alt+N')
+
+    fireEvent.change(input, { target: { value: 'Ctrl+Shift+Space' } })
+    fireEvent.click(screen.getByText('完成'))
+
+    expect(api.updateSettings).not.toHaveBeenCalled()
+    expect(onClose).toHaveBeenCalled()
+  })
+
   it('Ctrl+K / Ctrl+F / Ctrl+N / Del 这几条应用内快捷键都列出', () => {
     const { container } = renderSettings()
     const keys = Array.from(container.querySelectorAll('.val')).map((e) => e.textContent?.replace(/\s/g, ''))

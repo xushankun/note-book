@@ -185,6 +185,14 @@ export const EVENT_ACTIVE_CHANGED = 'note://active'
  */
 export const EVENT_MAIN_HIDDEN = 'app://main-hidden'
 
+/**
+ * 后端请求把主窗收进托盘（托盘左键 / 全局热键）。
+ *
+ * 不直接由 Rust 隐藏：前端必须先确认自动保存队列已落盘，失败时保持窗口可见并提示，
+ * 所以后端只发意图事件，真正 hide 统一走 App 的 closeToTray()。
+ */
+export const EVENT_HIDE_REQUESTED = 'app://hide-requested'
+
 /** 贴纸要求在主窗打开某条。由后端 `show_note_in_main` 定向发给主窗。 */
 export const EVENT_OPEN_NOTE = 'app://open-note'
 

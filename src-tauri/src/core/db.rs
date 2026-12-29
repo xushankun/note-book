@@ -31,6 +31,52 @@ pub struct Db {
     device_id: String,
 }
 
+/// RAII 临时目录：`%TEMP%` 下的解包/打包中间产物，离开作用域自动删除。
+///
+/// 之前 backup/restore 在出错路径上手工 cleanup，但中途任何一个 `?` 提前
+/// 返回都会漏掉那一次 —— 失败几次就在用户临时目录里攒一堆解包出来的
+/// notes.db 目录。用 Drop 兜住所有返回路径，新增错误分支也不会再泄漏。
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> AppResult<Self> {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_id()));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// RAII 临时文件：备份先写同目录临时文件，失败时由 Drop 清掉；
+/// 成功 rename 后文件已不在原地，Drop 的 remove_file 得到 NotFound 并忽略。
+struct TempFileGuard(PathBuf);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// 只给测试用：restore 的临时目录名固定前缀，扫描 %TEMP% 断言不泄漏时
+/// 需要把并发跑的其它恢复用例串行化，避免把别人正在用的目录当成泄漏。
+#[cfg(test)]
+pub(crate) static RESTORE_TMP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl Db {
     /// 打开默认位置的数据库：`%LOCALAPPDATA%\NotesBook\notes.db`
     pub fn open_default() -> AppResult<Self> {
@@ -1406,41 +1452,26 @@ impl Db {
         // repo/last_commit 可能指向另一个仓库或另一个 token。保留当前绑定，
         // 但清空上一次的结果/游标（本地数据已整体换过）。
         let my_sync = self.sync_state();
-        let tmp_dir = std::env::temp_dir().join(format!("notesbook-rs-{}", new_id()));
-        fs::create_dir_all(&tmp_dir)?;
-
-        let cleanup = |dir: &Path| {
-            let _ = fs::remove_dir_all(dir);
-        };
+        // 先验证 zip 外壳再建临时目录：src 不存在或根本不是 zip 时连目录都不建。
+        let file = fs::File::open(src)?;
+        let mut zipr = zip::ZipArchive::new(file)?;
+        // RAII guard：下面任意 `?` 提前返回都会删掉这个临时目录，不再手工 cleanup。
+        let tmp_dir = TempDirGuard::new("notesbook-rs")?;
 
         // ---- 1. 解包 ----
-        let unpacked = (|| -> AppResult<(PathBuf, serde_json::Value)> {
-            let file = fs::File::open(src)?;
-            let mut zipr = zip::ZipArchive::new(file)?;
-            zipr.extract(&tmp_dir)?;
-            drop(zipr);
+        zipr.extract(tmp_dir.path())?;
+        drop(zipr);
 
-            let manifest_path = tmp_dir.join("manifest.json");
-            if !manifest_path.exists() {
-                return Err(AppError::Invalid("备份文件缺少 manifest.json".into()));
-            }
-            let manifest: serde_json::Value =
-                serde_json::from_slice(&fs::read(&manifest_path)?)?;
+        let manifest_path = tmp_dir.path().join("manifest.json");
+        if !manifest_path.exists() {
+            return Err(AppError::Invalid("备份文件缺少 manifest.json".into()));
+        }
+        let manifest: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
 
-            let db_in_zip = tmp_dir.join("notes.db");
-            if !db_in_zip.exists() {
-                return Err(AppError::Invalid("备份文件缺少 notes.db".into()));
-            }
-            Ok((db_in_zip, manifest))
-        })();
-
-        let (incoming, manifest) = match unpacked {
-            Ok(v) => v,
-            Err(e) => {
-                cleanup(&tmp_dir);
-                return Err(e);
-            }
-        };
+        let incoming = tmp_dir.path().join("notes.db");
+        if !incoming.exists() {
+            return Err(AppError::Invalid("备份文件缺少 notes.db".into()));
+        }
 
         // 版本校验：高版本备份在旧应用上恢复会导致 schema 不认识
         let schema = manifest
@@ -1448,7 +1479,6 @@ impl Db {
             .and_then(|v| v.as_i64())
             .unwrap_or(1);
         if schema > SCHEMA_VERSION {
-            cleanup(&tmp_dir);
             return Err(AppError::Invalid(format!(
                 "备份由更新版本的应用创建（schema {schema} > {SCHEMA_VERSION}），请先升级应用"
             )));
@@ -1456,7 +1486,6 @@ impl Db {
 
         // ---- 2. 校验备份本体 ----
         if !Self::integrity_check(&incoming)? {
-            cleanup(&tmp_dir);
             return Err(AppError::Invalid("备份文件损坏，完整性校验未通过".into()));
         }
 
@@ -1487,7 +1516,8 @@ impl Db {
             Ok(())
         })();
 
-        cleanup(&tmp_dir);
+        // 临时目录里只有解包副本；结果已拿到，立刻清掉再跑 migrate/保存。
+        drop(tmp_dir);
 
         match result {
             Ok(()) => {
@@ -1521,9 +1551,8 @@ impl Db {
 
     /// 生成 .nbbackup（zip：notes.db + manifest.json）。
     pub fn backup(&self, dest: &Path) -> AppResult<BackupResult> {
-        let tmp_dir = std::env::temp_dir().join(format!("notesbook-bk-{}", new_id()));
-        fs::create_dir_all(&tmp_dir)?;
-        let snap = tmp_dir.join("notes.db");
+        let tmp_dir = TempDirGuard::new("notesbook-bk")?;
+        let snap = tmp_dir.path().join("notes.db");
 
         self.vacuum_into(&snap)?;
 
@@ -1539,32 +1568,50 @@ impl Db {
             "trashCount": info.trash_count,
             "integrity": if integrity_ok { "ok" } else { "failed" },
         });
-        let manifest_path = tmp_dir.join("manifest.json");
+        let manifest_path = tmp_dir.path().join("manifest.json");
         fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
 
-        if dest.exists() {
-            fs::remove_file(dest)?;
-        }
-        let file = fs::File::create(dest)?;
-        let mut zipw = zip::ZipWriter::new(file);
-        let opts: zip::write::FileOptions<'_, '_, ()> =
-            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        // 先写同目录临时文件再整体替换：
+        // - 直接往 dest 写，写到一半失败（磁盘满/崩溃）会把用户原有的备份截断；
+        // - 先删旧 dest 再 rename，rename 一旦失败就两头空（旧备份也没了）。
+        // 同目录保证同卷；Windows 上 std::fs::rename 会原子替换已存在的 dest，
+        // 失败时旧 dest 原样保留，临时文件由 guard 清理。
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = dest
+            .file_name()
+            .ok_or_else(|| AppError::Invalid("备份路径缺少文件名".into()))?;
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".{}.tmp", new_id()));
+        let tmp_path = parent.join(tmp_name);
+        let _tmp_guard = TempFileGuard::new(tmp_path.clone());
 
-        zipw.start_file("notes.db", opts)?;
         {
-            use std::io::Write;
-            let bytes = fs::read(&snap)?;
-            zipw.write_all(&bytes)?;
-        }
-        zipw.start_file("manifest.json", opts)?;
-        {
-            use std::io::Write;
-            zipw.write_all(&fs::read(&manifest_path)?)?;
-        }
-        zipw.finish()?;
+            let file = fs::File::create(&tmp_path)?;
+            let mut zipw = zip::ZipWriter::new(file);
+            let opts: zip::write::FileOptions<'_, '_, ()> =
+                zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-        let size = fs::metadata(dest)?.len();
-        let _ = fs::remove_dir_all(&tmp_dir);
+            zipw.start_file("notes.db", opts)?;
+            {
+                use std::io::Write;
+                let bytes = fs::read(&snap)?;
+                zipw.write_all(&bytes)?;
+            }
+            zipw.start_file("manifest.json", opts)?;
+            {
+                use std::io::Write;
+                zipw.write_all(&fs::read(&manifest_path)?)?;
+            }
+            zipw.finish()?;
+        }
+
+        // rename 前先取大小：rename 成功后再 stat dest 若失败，会误报备份失败。
+        let size = fs::metadata(&tmp_path)?.len();
+        fs::rename(&tmp_path, dest)?;
 
         Ok(BackupResult {
             path: dest.display().to_string(),
@@ -2536,6 +2583,103 @@ mod tests {
     }
 
     #[test]
+    fn temp_dir_guard_removes_directory_on_early_return() {
+        // 备份/恢复里任何 `?` 提前返回都不再手工 cleanup；靠 guard 的 Drop 兜底。
+        let path = {
+            let guard = TempDirGuard::new("nb-guard-test").unwrap();
+            let p = guard.path().to_path_buf();
+            fs::write(p.join("junk.db"), b"partial").unwrap();
+            assert!(p.exists());
+            p
+        };
+        assert!(!path.exists(), "RAII guard 必须在提前返回时清理临时目录");
+    }
+
+    #[test]
+    fn backup_atomically_replaces_existing_dest_and_leaves_no_temp_files() {
+        let mut db = tmp_db();
+        db.create("新备份里的便笺", None, false).unwrap();
+        let dir = tmp_dir();
+        let dest = dir.join("manual.nbbackup");
+        fs::write(&dest, b"old backup content").unwrap();
+
+        let r = db.backup(&dest).unwrap();
+        assert!(r.integrity_ok);
+        assert!(dest.exists());
+        // 替换后必须是完整可读的新 zip，而不是残留的旧文件或半个文件
+        let f = fs::File::open(&dest).unwrap();
+        let mut z = zip::ZipArchive::new(f).unwrap();
+        assert!(z.by_name("manifest.json").is_ok());
+        assert!(z.by_name("notes.db").is_ok());
+        // 同目录临时文件必须已被 rename 或清理，不能留在用户的备份目录里
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(leftovers, vec!["manual.nbbackup".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_backup_keeps_old_dest_and_cleans_temp_file() {
+        let mut db = tmp_db();
+        db.create("要备份的", None, false).unwrap();
+        let dir = tmp_dir();
+        // 用同名的已存在目录让最后的 rename 失败：临时文件已经写完，
+        // 正好验证失败路径保留旧 dest、且同目录不留 .tmp。
+        let dest = dir.join("blocked.nbbackup");
+        fs::create_dir_all(dest.join("marker")).unwrap();
+
+        assert!(db.backup(&dest).is_err(), "dest 被占用时备份应报错");
+        assert!(dest.join("marker").exists(), "失败时不能破坏旧 dest");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(leftovers, vec!["blocked.nbbackup".to_string()], "失败后不能留下同目录临时文件");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn restore_temp_dirs() -> std::collections::BTreeSet<String> {
+        fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with("notesbook-rs-"))
+            .collect()
+    }
+
+    #[test]
+    fn restore_failure_cleans_temp_dir() {
+        let _lock = RESTORE_TMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut db = tmp_db();
+        db.create("现有数据", None, false).unwrap();
+
+        // 合法 zip 但缺 manifest：解包已经发生，属于 restore 中途 `?` 提前返回
+        // 的路径；RAII guard 必须把 %TEMP% 下的解包目录清掉。
+        let src = std::env::temp_dir().join(format!("nb-restore-bad-{}.nbbackup", new_id()));
+        {
+            use std::io::Write;
+            let f = fs::File::create(&src).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default();
+            z.start_file("notes.db", opts).unwrap();
+            z.write_all(b"not a database").unwrap();
+            z.finish().unwrap();
+        }
+
+        let before = restore_temp_dirs();
+        assert!(db.restore_backup(&src).is_err(), "缺少 manifest 的备份必须被拒绝");
+        let after = restore_temp_dirs();
+        assert_eq!(after, before, "restore 中途失败不能把解包目录留在 %TEMP%");
+        assert_eq!(db.list("", None, false).unwrap().len(), 1, "拒绝备份后现有数据不变");
+        let _ = fs::remove_file(src);
+    }
+
+    #[test]
     fn wal_content_included_in_backup() {
         // 刚保存就备份，WAL 里还有未合并的写入；备份必须包含它
         let mut db = tmp_db();
@@ -2564,6 +2708,7 @@ mod tests {
     /// 本机的仓库绑定与凭据管理器里的 token 才是一套。
     #[test]
     fn restore_backup_keeps_device_local_sync_binding() {
+        let _lock = RESTORE_TMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut db = tmp_db();
         db.create("备份里的便笺", None, false).unwrap();
         let mut old = db.sync_state();

@@ -211,7 +211,7 @@ async function main() {
   if (!attach) {
     // 只清理上一轮残留的**测试实例**（路径匹配才杀）。用户装着的正式版
     // 可以同时在跑：e2e 构建换过 identifier，单实例机制不会互相干扰。
-    prepareTestApp()
+    prepareTestApp(EXE)
     await sleep(1200)
     // 只清测试自己的目录，真实便笺不受影响 —— 见 .shots/lib/testenv.mjs
     resetTestDataDir()
@@ -248,7 +248,7 @@ async function main() {
   }
   if (!wsUrl) {
     log(false, 'CDP 连接')
-    return finish(1)
+    return finish(1, { attach })
   }
   log(true, 'CDP 连接成功')
 
@@ -870,19 +870,46 @@ async function main() {
    *
    * 前面第 8 段只验证了「设颜色后出现色点」，没验证筛选能不能用。
    * 筛选是颜色标签功能真正的使用场景 —— 设了色却筛不掉等于没做。
+   *
+   * 旧断言写的是 `filtered >= 0 && filtered <= 7`：左边恒真，右边只是当时
+   * 夹具的条数，筛选完全不生效也能绿。第 8 段点的是 .ed-dot[2]（无颜色 / 黄 / 蓝），
+   * 也就是蓝色；现在先从 IPC 取「蓝色」的真实条数，
+   * 再精确比对 DOM 行数，并要求它确实小于全部条数（证明筛掉了别的颜色）。
    */
+  const allBeforeFilter = await ipc(cdp, 'list_notes', { query: '', includeTrash: false })
+  const blueBeforeFilter = await ipc(cdp, 'list_notes', {
+    query: '',
+    color: 'blue',
+    includeTrash: false,
+  })
+  const expectedFiltered = Array.isArray(blueBeforeFilter?.v) ? blueBeforeFilter.v.length : -1
+  const totalBeforeFilter = Array.isArray(allBeforeFilter?.v) ? allBeforeFilter.v.length : -1
   const colorFilter = await cdp.eval(`(()=>{
-    const dots = [...document.querySelectorAll('.foot-colors .fc-dot, .color-filter button, .side-actions .dot')];
-    if (!dots.length) return { ok: false, reason: '找不到颜色筛选控件' };
-    dots[2]?.click();
-    return { ok: true, count: dots.length };
+    const dot = [...document.querySelectorAll('.color-filter .cf-dot')]
+      .find(b => b.title === '只看蓝色');
+    if (!dot) return { ok: false, reason: '找不到「只看蓝色」筛选控件' };
+    dot.click();
+    return { ok: true, title: dot.title };
   })()`)
-  await sleep(1000)
+  if (expectedFiltered > 0) {
+    await waitFor(
+      cdp,
+      `document.querySelectorAll('.list .item').length === ${expectedFiltered}`,
+      5000,
+    )
+  }
   const filtered = await cdp.eval("document.querySelectorAll('.list .item').length")
   log(
-    colorFilter.ok && filtered >= 0 && filtered <= 7,
-    '按颜色筛选后列表可用',
-    colorFilter.ok ? `${filtered} 条（共 7 条）` : colorFilter.reason,
+    colorFilter.ok &&
+      blueBeforeFilter?.ok === true &&
+      allBeforeFilter?.ok === true &&
+      expectedFiltered > 0 &&
+      filtered === expectedFiltered &&
+      expectedFiltered < totalBeforeFilter,
+    '按蓝色筛选后列表条数 = IPC 查询结果（且确实筛掉了其他颜色）',
+    colorFilter.ok
+      ? `列表 ${filtered} 条 / IPC 蓝色 ${expectedFiltered} 条（全部 ${totalBeforeFilter} 条）`
+      : colorFilter.reason,
   )
 
   /* ---------- 12. 数据一致性 ---------- */
@@ -1202,7 +1229,8 @@ async function main() {
 function finish(code, opts = {}) {
   // attach 模式不要杀进程 —— 那个实例是别人（dev 编排脚本）启动的，
   // 由它自己回收。这里杀了会让编排脚本以为应用崩溃。
-  if (!opts.attach) killTestApp()
+  // 传入实际 EXE：用 --exe 驱动 release / 自定义产物时，默认 debug 路径匹配不到它。
+  if (!opts.attach) killTestApp(EXE)
   console.log('\n===== 汇总 =====')
   const passed = results.filter((r) => r.ok).length
   console.log(`${passed}/${results.length} 通过`)

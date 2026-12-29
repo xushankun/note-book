@@ -13,7 +13,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
 import type { Store } from './hooks/useStore'
-import type { AppInfo, Note, NoteSummary, Settings } from './types'
+import type { AppInfo, Note, NoteSummary, Settings, SnapshotInfo } from './types'
 
 /* ---------- mock 三个 hook ---------- */
 
@@ -86,7 +86,7 @@ const api = vi.hoisted(() => ({
   setColorMany: vi.fn(async () => 0),
   // GitHub 同步：App 挂载后定时调 syncMaybe；设置抽屉里的 SyncSection 挂载时读状态。
   syncMaybe: vi.fn(async () => null),
-  syncListSnapshots: vi.fn(async () => []),
+  syncListSnapshots: vi.fn(async (): Promise<SnapshotInfo[]> => []),
   syncRestoreSnapshot: vi.fn(),
   githubStatus: vi.fn(async () => ({
     configured: true,
@@ -207,6 +207,23 @@ const info = (): AppInfo => ({
   dbPath: 'D:/data/notes.db',
   noteCount: 0,
   trashCount: 0,
+})
+
+const syncStatus = (over: Record<string, unknown> = {}) => ({
+  configured: true,
+  clientIdFromConfig: false,
+  loggedIn: false,
+  user: null,
+  repo: null,
+  auto: true,
+  syncing: false,
+  lastSyncAt: null,
+  lastResult: null,
+  lastError: null,
+  lastMessage: null,
+  pending: null,
+  noteCount: 0,
+  ...over,
 })
 
 const note = (id: string, over: Partial<Note> = {}): Note => ({
@@ -340,6 +357,14 @@ beforeEach(() => {
   api.hideMainWindow.mockReset().mockResolvedValue(undefined)
   api.deleteNotes.mockReset().mockResolvedValue(0)
   api.setColorMany.mockReset().mockResolvedValue(0)
+  api.githubStatus.mockReset().mockResolvedValue(syncStatus())
+  api.syncListSnapshots.mockReset().mockResolvedValue([])
+  api.syncRestoreSnapshot.mockReset().mockResolvedValue({
+    backupPath: 'C:/data/pre.nbbackup',
+    noteCount: 1,
+    commit: 'c1',
+    message: '已从历史版本恢复',
+  })
   // 保存框默认返回"用户取消"。不 reset 的话上一个用例
   // mockResolvedValue 的路径会漏到下一个用例里。
   dialog.save.mockReset().mockResolvedValue(undefined)
@@ -1062,6 +1087,30 @@ describe('App 右键菜单与抽屉', () => {
     expect(actions.toast).toHaveBeenCalledWith('已复制')
   })
 
+  it('右键复制当前条前先 flush，再读库拿到落盘后的最新正文', async () => {
+    const order: string[] = []
+    h.autosave.flush.mockImplementation(async () => {
+      order.push('flush')
+      return true
+    })
+    api.getNote.mockImplementation(async () => {
+      order.push('get')
+      return note('n1', { content: '落盘后的最新正文' })
+    })
+    setStore({ notes: [summary('n1', { title: '甲' })], current: note('n1') })
+    const { container } = render(<App />)
+
+    const row = Array.from(container.querySelectorAll('.item')).find((b) => b.textContent?.includes('甲'))
+    fireEvent.contextMenu(row!, { clientX: 10, clientY: 10 })
+    await waitFor(() => expect(screen.getByText('复制正文')).toBeTruthy())
+    fireEvent.click(screen.getByText('复制正文'))
+
+    await waitFor(() =>
+      expect(navigator.clipboard.writeText).toHaveBeenCalledWith('落盘后的最新正文'),
+    )
+    expect(order).toEqual(['flush', 'get'])
+  })
+
   /* ---------- 另存为 TXT ----------
    *
    * 纯文本导出的价值全在「选中的那条」和「默认文件名」上：
@@ -1256,6 +1305,99 @@ describe('App 右键菜单与抽屉', () => {
     expect(actions.toast).toHaveBeenCalledWith('已保留未保存的修改', expect.any(String))
   })
 
+  it('同步完成事件：按新库重读设置、列表和当前便笺', async () => {
+    api.getSettings.mockResolvedValue({ ...settings(), theme: 'dark', fontSize: 'lg' })
+    api.getNote.mockResolvedValue(note('n1', { content: '远端新正文' }))
+    const { actions } = setStore({
+      notes: [summary('n1')],
+      current: note('n1', { content: '旧正文' }),
+    })
+    render(<App />)
+    await waitFor(() => expect(tauri.handlers['sync://done']).toBeTypeOf('function'))
+
+    const handler = tauri.handlers['sync://done'] as unknown as (e: { payload: unknown }) => void
+    await act(async () => {
+      handler({ payload: { pulled: 1, pushed: false, settingsChanged: true, message: '', removedIds: [] } })
+    })
+
+    await waitFor(() =>
+      expect(actions.setCurrent).toHaveBeenCalledWith(expect.objectContaining({ content: '远端新正文' })),
+    )
+    expect(actions.setSettings).toHaveBeenCalledWith(expect.objectContaining({ theme: 'dark' }))
+    expect(actions.reload).toHaveBeenCalled()
+    expect(api.getNote).toHaveBeenCalledWith('n1')
+  })
+
+  it('云端恢复：遮罩要等 App 重载当前便笺后才解除', async () => {
+    const order: string[] = []
+    let releaseNote!: (n: Note) => void
+    const noteGate = new Promise<Note>((r) => {
+      releaseNote = r
+    })
+    api.githubStatus.mockResolvedValue(
+      syncStatus({
+        loggedIn: true,
+        user: { login: 'alice', id: 1, name: 'Alice' },
+        repo: { owner: 'alice', name: 'notes', defaultBranch: 'main' },
+      }),
+    )
+    api.syncListSnapshots.mockResolvedValue([
+      { sha: 'abc1234def5678', shortSha: 'abc1234', message: '便笺同步：2 条', dateMs: Date.now() - 3_600_000 },
+    ])
+    api.syncRestoreSnapshot.mockImplementation(async () => {
+      order.push('restore')
+      return {
+        backupPath: 'C:/data/pre.nbbackup',
+        noteCount: 1,
+        commit: 'new1',
+        message: '已从历史版本恢复',
+      }
+    })
+    h.autosave.flush.mockImplementation(async () => {
+      order.push('flush')
+      return true
+    })
+    api.getSettings.mockResolvedValue({ ...settings(), theme: 'dark' })
+    api.getNote.mockImplementation(() => {
+      order.push('getNote')
+      return noteGate
+    })
+    h.autosave.isDirty.mockReturnValue(true)
+    h.autosave.discard.mockImplementation(() => {
+      order.push('discard')
+    })
+    const { actions } = setStore({
+      notes: [summary('n1', { title: '甲' })],
+      current: note('n1', { content: '旧正文' }),
+    })
+    const yes = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('设置'))
+    fireEvent.click((await screen.findByText('从云端恢复…')).closest('button')!)
+    const item = await screen.findByText(/abc1234 · 便笺同步：2 条/)
+    fireEvent.click(item.closest('button')!)
+
+    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n1'))
+    // 当前便笺还没重载完：遮罩必须还在，旧草稿此时不能写回刚恢复的库
+    expect(screen.getByText(/正在从云端恢复/)).toBeTruthy()
+    expect(order).toEqual(['flush', 'restore', 'discard', 'getNote'])
+    expect(actions.setCurrent).not.toHaveBeenCalled()
+
+    await act(async () => {
+      releaseNote(note('n1', { content: '云端恢复后的正文' }))
+    })
+    await waitFor(() =>
+      expect(actions.setCurrent).toHaveBeenCalledWith(
+        expect.objectContaining({ content: '云端恢复后的正文' }),
+      ),
+    )
+    await waitFor(() => expect(screen.queryByText(/正在从云端恢复/)).toBeNull())
+    expect(actions.setSettings).toHaveBeenCalledWith(expect.objectContaining({ theme: 'dark' }))
+    expect(actions.reload).toHaveBeenCalled()
+    yes.mockRestore()
+  })
+
   it('点回收站能打开回收站抽屉', async () => {
     setStore({ notes: [summary('n1')] })
     render(<App />)
@@ -1328,6 +1470,14 @@ describe('App 托盘与关窗', () => {
   })
 
   it('关窗时先落盘再隐藏（不是退出程序）', async () => {
+    const order: string[] = []
+    h.autosave.flush.mockImplementation(async () => {
+      order.push('flush')
+      return true
+    })
+    api.hideMainWindow.mockImplementation(async () => {
+      order.push('hide')
+    })
     setStore()
     render(<App />)
 
@@ -1344,6 +1494,7 @@ describe('App 托盘与关窗', () => {
     // 只有它能通知贴纸解锁。这条是「贴纸永远只读」那个 bug 的回归钉子。
     expect(api.hideMainWindow).toHaveBeenCalled()
     expect(tauri.hide).not.toHaveBeenCalled()
+    expect(order).toEqual(['flush', 'hide'])
   })
 
   it('关窗收进托盘前 flush 返回 false 则不隐藏窗口，并提示原因', async () => {
@@ -1360,6 +1511,68 @@ describe('App 托盘与关窗', () => {
     expect(api.hideMainWindow).not.toHaveBeenCalled()
     expect(actions.toast).toHaveBeenCalledWith('已取消关闭', expect.any(String))
   })
+
+  it('标题栏 × 与关窗共用统一 close：先 flush 再 hide', async () => {
+    const order: string[] = []
+    h.autosave.flush.mockImplementation(async () => {
+      order.push('flush')
+      return true
+    })
+    api.hideMainWindow.mockImplementation(async () => {
+      order.push('hide')
+    })
+    setStore()
+    render(<App />)
+    fireEvent.click(screen.getByTitle('关闭到托盘'))
+    await waitFor(() => expect(api.hideMainWindow).toHaveBeenCalled())
+    expect(order).toEqual(['flush', 'hide'])
+    expect(tauri.hide).not.toHaveBeenCalled()
+  })
+
+  it('标题栏 × 在 flush 失败时不隐藏窗口，并提示「已取消关闭」', async () => {
+    h.autosave.flush.mockResolvedValue(false)
+    const { actions } = setStore()
+    render(<App />)
+    fireEvent.click(screen.getByTitle('关闭到托盘'))
+    await waitFor(() => expect(actions.toast).toHaveBeenCalledWith('已取消关闭', expect.any(String)))
+    expect(api.hideMainWindow).not.toHaveBeenCalled()
+  })
+
+  it('fatal 页的标题栏关闭也走同一落盘闸门', async () => {
+    setStore({ fatal: '数据库打不开' })
+    render(<App />)
+    fireEvent.click(screen.getByTitle('关闭到托盘'))
+    await waitFor(() => expect(api.hideMainWindow).toHaveBeenCalled())
+    expect(h.autosave.flush).toHaveBeenCalled()
+    expect(tauri.hide).not.toHaveBeenCalled()
+  })
+
+  it('收到 app://hide-requested（托盘左键/全局热键）同样先落盘再隐藏', async () => {
+    const order: string[] = []
+    h.autosave.flush.mockImplementation(async () => {
+      order.push('flush')
+      return true
+    })
+    api.hideMainWindow.mockImplementation(async () => {
+      order.push('hide')
+    })
+    setStore()
+    render(<App />)
+    await waitFor(() => expect(tauri.handlers['app://hide-requested']).toBeTypeOf('function'))
+    act(() => tauri.handlers['app://hide-requested']?.())
+    await waitFor(() => expect(api.hideMainWindow).toHaveBeenCalled())
+    expect(order).toEqual(['flush', 'hide'])
+  })
+
+  it('收到 app://hide-requested 时 flush 失败：提示并保持显示', async () => {
+    h.autosave.flush.mockResolvedValue(false)
+    const { actions } = setStore()
+    render(<App />)
+    await waitFor(() => expect(tauri.handlers['app://hide-requested']).toBeTypeOf('function'))
+    act(() => tauri.handlers['app://hide-requested']?.())
+    await waitFor(() => expect(actions.toast).toHaveBeenCalledWith('已取消关闭', expect.any(String)))
+    expect(api.hideMainWindow).not.toHaveBeenCalled()
+  })
 })
 
 describe('App 切换遮罩', () => {
@@ -1375,7 +1588,15 @@ describe('App 切换遮罩', () => {
 })
 
 describe('App 右键菜单改色', () => {
-  it('点色块设置颜色并刷新；当前便笺会重新载入', async () => {
+  it('点色块先 flush 再设置颜色；当前便笺只 patch 颜色，不 getNote 覆盖正文', async () => {
+    const order: string[] = []
+    h.autosave.flush.mockImplementation(async () => {
+      order.push('flush')
+      return true
+    })
+    api.setColor.mockImplementation(async () => {
+      order.push('setColor')
+    })
     const { actions } = setStore({ current: note('n1'), notes: [summary('n1', { title: '甲' })] })
     const { container } = render(<App />)
 
@@ -1387,9 +1608,29 @@ describe('App 右键菜单改色', () => {
 
     fireEvent.click(menuBlue())
     await waitFor(() => expect(api.setColor).toHaveBeenCalledWith('n1', 'blue'))
+    expect(order).toEqual(['flush', 'setColor'])
     expect(actions.reload).toHaveBeenCalled()
-    // 改的是正在看的那条，要重新取正文让色点同步
-    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n1'))
+    // 只 patch 颜色，正文留在编辑器草稿里：回读整条会冲掉未落盘输入
+    expect(actions.patchCurrent).toHaveBeenCalledWith({ color: 'blue' })
+    expect(api.getNote).not.toHaveBeenCalled()
+  })
+
+  it('改色前 flush 失败：提示并中止，不改库也不 patch', async () => {
+    h.autosave.flush.mockResolvedValue(false)
+    const { actions } = setStore({ current: note('n1'), notes: [summary('n1', { title: '甲' })] })
+    const { container } = render(<App />)
+
+    const row = Array.from(container.querySelectorAll('.item')).find((b) => b.textContent?.includes('甲'))
+    fireEvent.contextMenu(row!, { clientX: 10, clientY: 10 })
+    const menuBlue = () => container.querySelector('.ctx [title="蓝"]') as HTMLElement
+    await waitFor(() => expect(menuBlue()).toBeTruthy())
+    fireEvent.click(menuBlue())
+
+    await waitFor(() =>
+      expect(actions.toast).toHaveBeenCalledWith('改色已取消', expect.any(String)),
+    )
+    expect(api.setColor).not.toHaveBeenCalled()
+    expect(actions.patchCurrent).not.toHaveBeenCalled()
   })
 
   it('改色失败要 toast', async () => {
@@ -1421,6 +1662,30 @@ describe('App 右键菜单改色', () => {
     fireEvent.click(screen.getByText('置顶'))
     await waitFor(() => expect(api.togglePin).toHaveBeenCalledWith('n2'))
     expect(actions.reload).toHaveBeenCalled()
+  })
+
+  it('菜单里置顶当前便笺：先 flush，只 patch pinned，不回读正文', async () => {
+    const order: string[] = []
+    h.autosave.flush.mockImplementation(async () => {
+      order.push('flush')
+      return true
+    })
+    api.togglePin.mockImplementation(async () => {
+      order.push('pin')
+      return true
+    })
+    const { actions } = setStore({ current: note('n1'), notes: [summary('n1', { title: '甲' })] })
+    const { container } = render(<App />)
+
+    const row = Array.from(container.querySelectorAll('.item')).find((b) => b.textContent?.includes('甲'))
+    fireEvent.contextMenu(row!, { clientX: 10, clientY: 10 })
+    await waitFor(() => expect(screen.getByText('置顶')).toBeTruthy())
+
+    fireEvent.click(screen.getByText('置顶'))
+    await waitFor(() => expect(api.togglePin).toHaveBeenCalledWith('n1'))
+    await waitFor(() => expect(actions.patchCurrent).toHaveBeenCalledWith({ pinned: true }))
+    expect(order).toEqual(['flush', 'pin'])
+    expect(api.getNote).not.toHaveBeenCalled()
   })
 })
 
@@ -1644,5 +1909,20 @@ describe('App 批量整理', () => {
     await waitFor(() => expect(actions.toast).toHaveBeenCalledWith('批量删除已取消', expect.any(String)))
     expect(api.deleteNotes).not.toHaveBeenCalled()
     expect(screen.getByText('已选 2 条')).toBeTruthy()
+  })
+
+  it('批量删除确认框打开后，快捷键不会穿透到底下的主界面', async () => {
+    setStore({ notes: [summary('n1'), summary('n2')] })
+    const { container } = render(<App />)
+
+    await enterSelection(container, '标题')
+    fireEvent.click(screen.getByText('全选'))
+    fireEvent.click(screen.getByTitle('移到回收站（可恢复）'))
+    await waitFor(() => expect(screen.getByText(/删除选中的 2 条/)).toBeTruthy())
+
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
+    fireEvent.keyDown(window, { key: 'n', ctrlKey: true })
+    expect(screen.queryByPlaceholderText('记点什么…')).toBeNull()
+    expect(api.createNote).not.toHaveBeenCalled()
   })
 })

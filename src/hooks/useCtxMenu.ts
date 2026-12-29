@@ -33,8 +33,13 @@ export interface CtxTarget {
 
 interface Deps {
   store: Store
-  /** 当前正在看得那条。置顶后需要重新拉它的完整内容 */
+  /** 当前正在看的那条：只有它身上可能有还没落盘的草稿。 */
   currentId: string | null
+  /**
+   * 把当前便笺的防抖队列冲出去。对当前条执行动作前必须先等它成功，
+   * 否则从库里读到的正文会缺最后几百毫秒，写回状态后还会覆盖脏草稿。
+   */
+  flush: () => Promise<boolean>
   /** 进入批量整理并选中这一条 */
   onEnterSelection: (id: string) => void
   /** 请求删除（由 App 弹确认框，确认后才真正删） */
@@ -52,6 +57,7 @@ interface Deps {
 export function useCtxMenu({
   store,
   currentId,
+  flush,
   onEnterSelection,
   onRequestDelete,
   close,
@@ -59,35 +65,48 @@ export function useCtxMenu({
 }: Deps) {
   const { state, actions } = store
 
+  /** 只有当前条可能带着未落盘草稿；失败时提示并让调用方中止动作。 */
+  const flushCurrent = useCallback(
+    async (id: string, cancelTitle: string): Promise<boolean> => {
+      if (id !== currentId) return true
+      if (await flush()) return true
+      actions.toast(cancelTitle, '当前内容还没写进磁盘，请稍后重试')
+      return false
+    },
+    [actions, currentId, flush],
+  )
+
   const togglePin = useCallback(
     async (id: string) => {
       try {
-        await api.togglePin(id)
+        if (!(await flushCurrent(id, '置顶已取消'))) return
+        const pinned = await api.togglePin(id)
+        // 只看当前条的图钉状态：只 patch pinned，不能回读正文覆盖脏草稿。
+        if (id === currentId) actions.patchCurrent({ pinned })
         await actions.reload()
-        // 正在看的那条被置顶了，编辑区顶部的图钉状态要跟着变。
-        // 用 getNote 重拉而不是 patchCurrent：置顶会改 updatedAt，
-        // patch 一个字段会让编辑区显示的时间和列表里的对不上。
-        if (id === currentId) actions.setCurrent(await api.getNote(id))
       } catch (e) {
         actions.toast('操作失败', String(e))
       }
     },
-    [actions, currentId],
+    [actions, currentId, flushCurrent],
   )
 
   const copyBody = useCallback(
     async (id: string) => {
+      if (!(await flushCurrent(id, '复制已取消'))) return
       const n = await api.getNote(id)
       if (!n) return
       await navigator.clipboard.writeText(n.content)
       actions.toast('已复制')
     },
-    [actions],
+    [actions, flushCurrent],
   )
 
   const saveTxt = useCallback(
     async (id: string) => {
       try {
+        // 落盘后再读库：否则导出的 TXT 会缺最后一段还没写进 DB 的正文。
+        if (!(await flushCurrent(id, '保存已取消'))) return
         // 先取内容再弹框：默认文件名要用标题，取不到就只能给「未命名」。
         // 顺带在用户取消保存时也白拿了一次数据（无副作用）。
         const n = await api.getNote(id)
@@ -108,12 +127,14 @@ export function useCtxMenu({
         actions.toast('保存失败', String(e))
       }
     },
-    [actions, saveAs],
+    [actions, flushCurrent, saveAs],
   )
 
   const stickToDesktop = useCallback(
     async (id: string) => {
       try {
+        // 贴纸窗从库里读正文，先把当前条未落盘的修改冲出去。
+        if (!(await flushCurrent(id, '贴到桌面已取消'))) return
         await api.openSticker(id)
       } catch (e) {
         // 上限已满、便笺在回收站等都在这里返回可读的原因，
@@ -121,7 +142,7 @@ export function useCtxMenu({
         actions.toast('贴到桌面失败', String(e))
       }
     },
-    [actions],
+    [actions, flushCurrent],
   )
 
   return useCallback(

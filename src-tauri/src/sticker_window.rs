@@ -45,13 +45,22 @@ fn saved_geometry(app: &AppHandle, note_id: &str) -> Option<Saved> {
         })
 }
 
+/// 只数真正存在的贴纸窗 label（纯函数，便于单测钉住口径）。
+fn count_sticker_labels<'a>(labels: impl IntoIterator<Item = &'a str>) -> i64 {
+    labels
+        .into_iter()
+        .filter(|label| crate::core::window_policy::is_sticker_label(label))
+        .count() as i64
+}
+
 /// 贴纸窗已有的数量，用来决定新窗口错开多少。
+///
+/// 必须按实际窗口数算，不能用 DB 的 `count_stickers()`：库里可能留着
+/// 回收站便笺的贴纸记录（窗口已关），也可能恢复途中建窗失败、或只是
+/// 记录存在而窗口尚未建出来。按库计数会让新贴纸的落点与屏幕上真实
+/// 叠放的窗口撞在一起或跳号。
 fn sticker_count(app: &AppHandle) -> i64 {
-    let Some(state) = app.try_state::<AppState>() else {
-        return 0;
-    };
-    let Ok(db) = state.db.lock() else { return 0 };
-    db.count_stickers().unwrap_or(0)
+    count_sticker_labels(app.webview_windows().keys().map(String::as_str))
 }
 
 /// 纯计算：在给定的显示器逻辑矩形里，算第 `index` 张贴纸的落点。
@@ -350,5 +359,14 @@ mod tests {
     fn tiny_monitor_never_goes_negative() {
         // 比贴纸还窄的屏：x 夹到显示器左边缘，不产生负偏移
         assert_eq!(place_in((0.0, 0.0, 200.0, 200.0), 0).0, 0.0);
+    }
+
+    #[test]
+    fn sticker_index_counts_only_open_sticker_windows() {
+        // 索引必须等于「此刻真实开着的贴纸窗数」：主窗、残缺 label、
+        // 其它前缀的窗口都不算；DB 里回收站便笺的记录也不能算进来。
+        let open = ["main", "sticker-", "sticker-n1", "sticker-n2", "stickerx-9"];
+        assert_eq!(count_sticker_labels(open), 2);
+        assert_eq!(count_sticker_labels(std::iter::empty()), 0);
     }
 }

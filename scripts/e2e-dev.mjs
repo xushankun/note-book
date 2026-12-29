@@ -85,11 +85,29 @@ async function until(fn, timeoutMs, interval = 200) {
   return false
 }
 
+/**
+ * 给 shell:true 的命令行参数加引号。
+ *
+ * Node 在 shell:true 时用空格把命令与参数拼成一条命令行；带空格的路径
+ * （如 C:\Program Files\...\node.exe）会被从中断开，报
+ * `'C:\Program' is not recognized`。只给需要保护的参数加引号。
+ */
+function quoteArg(a) {
+  const s = String(a)
+  if (process.platform === 'win32') {
+    if (!/[\s"&|<>^()]/.test(s)) return s
+    return '"' + s.replace(/"/g, '\\"') + '"'
+  }
+  if (!/[\s'"`$&|<>;()*?[\]{}!~]/.test(s)) return s
+  return "'" + s.replace(/'/g, "'\\''") + "'"
+}
+
 /** 跑一条命令并收集输出 */
 function run(cmd, args, opts = {}) {
   return new Promise((resolve) => {
     const t0 = Date.now()
-    const p = spawn(cmd, args, {
+    const line = [cmd, ...args].map(quoteArg).join(' ')
+    const p = spawn(line, {
       cwd: opts.cwd || ROOT,
       shell: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -137,7 +155,7 @@ async function killApp(proc) {
   }
   // 只杀仓库里的测试实例（按可执行文件路径），不按进程名 ——
   // 按名杀会把用户正在用的正式版一起带走，未保存的正文会丢。
-  killTestApp()
+  killTestApp(EXE)
 
   // 等 9222 释放。不等的话下一次启动会撞端口，表现为「连不上 CDP」。
   await until(async () => {
@@ -197,31 +215,47 @@ function needsBuild() {
   const exeTime = fs.statSync(EXE).mtimeMs
 
   const newer = []
-  const walk = (dir, exts) => {
+  /** 测试文件与测试专用 setup 不打进产物，改它们不该触发重编。 */
+  const TEST_FILE = /(?:^|[\\/])(?:[^\\/]*\.(?:test|spec)\.[^\\/]+|test-setup\.[^\\/]+)$/
+  const noteNewer = (p) => {
+    try {
+      if (fs.statSync(p).mtimeMs > exeTime) newer.push(path.relative(ROOT, p))
+    } catch {
+      /* 遍历途中文件被删（比如别的脚本在清临时目录）就跳过 */
+    }
+  }
+  const walkNewer = (dir, skip = null) => {
     if (!fs.existsSync(dir)) return
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       const p = path.join(dir, e.name)
-      if (e.isDirectory()) walk(p, exts)
-      else if (exts.some((x) => p.endsWith(x))) {
-        if (fs.statSync(p).mtimeMs > exeTime) newer.push(path.relative(ROOT, p))
+      if (e.isDirectory()) {
+        walkNewer(p, skip)
+        continue
       }
+      if (skip && skip(p)) continue
+      noteNewer(p)
     }
   }
-  walk(path.join(ROOT, 'src-tauri', 'src'), ['.rs'])
-  // build.rs、capabilities、Cargo.lock、图标和 NSIS 钩子也参与产物；只改
-  // 它们时旧 exe 仍是「最新」的假象，e2e 就会去测旧权限/旧资源。
-  walk(path.join(ROOT, 'src-tauri', 'icons'), ['.png', '.ico'])
-  walk(path.join(ROOT, 'src'), ['.ts', '.tsx'])
 
-  // 配置改动也必须重编（图标、窗口参数、identifier 都在里面）
+  // src 下全部运行时文件都算（.css / .json / 图片等都会被打进 dist），
+  // 不再只盯 .ts/.tsx —— 只改样式或 JSON 时旧 exe 会被误判成「最新」。
+  walkNewer(
+    path.join(ROOT, 'src'),
+    (p) => TEST_FILE.test(p),
+  )
+  // src-tauri 下所有会进二进制的输入：Rust 源码、图标、权限与能力清单、
+  // NSIS 钩子。只改它们时旧 exe 仍是「最新」的假象，e2e 就会去测旧权限/旧资源。
+  for (const dir of ['src', 'icons', 'capabilities', 'permissions', 'windows']) {
+    walkNewer(path.join(ROOT, 'src-tauri', dir))
+  }
+
+  // 单文件构建输入（含 cargo 镜像配置与 lockfile）。
   for (const cfg of [
     path.join(ROOT, 'src-tauri', 'tauri.conf.json'),
     path.join(ROOT, 'src-tauri', 'Cargo.toml'),
     path.join(ROOT, 'src-tauri', 'Cargo.lock'),
     path.join(ROOT, 'src-tauri', 'build.rs'),
-    path.join(ROOT, 'src-tauri', 'windows', 'hooks.nsh'),
-    path.join(ROOT, 'src-tauri', 'capabilities', 'default.json'),
-    path.join(ROOT, 'src-tauri', 'capabilities', 'sticker.json'),
+    path.join(ROOT, 'src-tauri', '.cargo', 'config.toml'),
     path.join(ROOT, 'index.html'),
     path.join(ROOT, 'sticker.html'),
     // **e2e 专用配置也要算**。它决定 `--remote-debugging-port` 有没有写进
@@ -235,9 +269,7 @@ function needsBuild() {
     // 现在只要 e2e 配置比 exe 新就重编。
     E2E_CONF,
   ]) {
-    if (fs.existsSync(cfg) && fs.statSync(cfg).mtimeMs > exeTime) {
-      newer.push(path.relative(ROOT, cfg))
-    }
+    if (fs.existsSync(cfg)) noteNewer(cfg)
   }
 
   // 构建输入还有三类，2026-12-12 补上。漏掉时会出现**没有报错**的假绿：
@@ -247,11 +279,11 @@ function needsBuild() {
   for (const cfg of [
     path.join(ROOT, 'vite.config.ts'),
     path.join(ROOT, 'package.json'),
+    path.join(ROOT, 'package-lock.json'),
     path.join(ROOT, 'tsconfig.json'),
+    path.join(ROOT, 'tsconfig.node.json'),
   ]) {
-    if (fs.existsSync(cfg) && fs.statSync(cfg).mtimeMs > exeTime) {
-      newer.push(path.relative(ROOT, cfg))
-    }
+    if (fs.existsSync(cfg)) noteNewer(cfg)
   }
 
   // dist/ 与 public/ 是目录，取里面最新的文件参与比较：dist 是内嵌进二进制的
@@ -286,7 +318,7 @@ async function main() {
   // 0. 清掉上一轮残留的测试实例。必须早于 resetTestDataDir ——
   //    进程还活着时删数据库会撞文件锁。只按可执行文件路径杀，
   //    用户装着的正式版不受影响（e2e 构建换过 identifier，不冲突）。
-  const stale = prepareTestApp()
+  const stale = prepareTestApp(EXE)
   if (stale) log(`  清掉 ${stale} 个残留的测试实例`)
 
   // 1. 清隔离数据目录（应用还没起来，删了不会撞文件锁）
@@ -393,6 +425,6 @@ async function main() {
 
 main().catch(async (e) => {
   console.error('\n编排失败：', e.message)
-  killTestApp()
+  killTestApp(EXE)
   process.exit(1)
 })

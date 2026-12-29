@@ -45,13 +45,17 @@ class CDP {
     this.ws = ws
     this.pending = new Map()
     ws.addEventListener('close', () => {
-      for (const [, { reject }] of this.pending) reject(new Error('CDP 连接断开'))
+      for (const [, entry] of this.pending) {
+        clearTimeout(entry.timer)
+        entry.reject(new Error('CDP 连接断开'))
+      }
       this.pending.clear()
     })
     ws.addEventListener('message', (ev) => {
       const m = JSON.parse(ev.data)
       if (m.id && this.pending.has(m.id)) {
-        const { resolve, reject } = this.pending.get(m.id)
+        const { resolve, reject, timer } = this.pending.get(m.id)
+        clearTimeout(timer)
         this.pending.delete(m.id)
         if (m.error) reject(new Error(JSON.stringify(m.error)))
         else resolve(m.result || {})
@@ -66,11 +70,23 @@ class CDP {
     })
     return new CDP(ws)
   }
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = 15000) {
     const id = ++mid
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject })
-      this.ws.send(JSON.stringify({ id, method, params }))
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id)
+          reject(new Error(`CDP 超时（${timeoutMs}ms）: ${method}`))
+        }
+      }, timeoutMs)
+      this.pending.set(id, { resolve, reject, timer })
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }))
+      } catch (e) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(e)
+      }
     })
   }
   async eval(expr) {
@@ -84,7 +100,10 @@ class CDP {
   }
 }
 
-const listTargets = () => fetch(`http://127.0.0.1:${PORT}/json/list`).then((r) => r.json())
+const listTargets = () =>
+  fetch(`http://127.0.0.1:${PORT}/json/list`, { signal: AbortSignal.timeout(3000) }).then((r) =>
+    r.json(),
+  )
 
 async function waitFor(fn, ms = 10000) {
   const end = Date.now() + ms
@@ -100,7 +119,7 @@ async function waitFor(fn, ms = 10000) {
 const INVOKE = 'window.__TAURI_INTERNALS__.invoke'
 
 async function main() {
-  prepareTestApp()
+  prepareTestApp(EXE)
   resetTestDataDir()
   const child = spawn(EXE, [], { env: childEnv(), stdio: 'ignore' })
 
@@ -423,8 +442,7 @@ async function main() {
   }
 
   // 关掉整个进程（不是撕掉贴纸），再重新启动 —— 记录必须还在
-  child.kill()
-  killTestApp()
+  killTestApp(EXE)
   await sleep(1500)
 
   const child2 = spawn(EXE, [], { env: childEnv(), stdio: 'ignore' })
@@ -468,8 +486,7 @@ async function main() {
       check('重启后贴纸仍可勾选（没有被误判为主窗正在编辑）', stillTogglable === true)
     }
   } finally {
-    child2.kill()
-    killTestApp()
+    killTestApp(EXE)
   }
 
   console.log('\n===== 汇总 =====')
@@ -481,6 +498,6 @@ async function main() {
 
 main().catch((e) => {
   console.error('失败：', e.message)
-  killTestApp()
+  killTestApp(EXE)
   process.exit(1)
 })

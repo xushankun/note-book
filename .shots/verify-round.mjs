@@ -10,15 +10,16 @@
  * 用法：node .shots/verify-round.mjs
  */
 
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import net from 'node:net'
 import { fileURLToPath } from 'node:url'
-import { resetTestDataDir, childEnv, ROOT, prepareTestApp } from './lib/testenv.mjs'
+import { resetTestDataDir, childEnv, prepareTestApp, killTestApp } from './lib/testenv.mjs'
+import { resolveExe } from './lib/exe.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
+const EXE = resolveExe()
 const OUT = path.join(__dirname, 'e2e')
 const PORT = 9222
 fs.mkdirSync(OUT, { recursive: true })
@@ -33,11 +34,13 @@ function log(ok, name, detail) {
 function portOpen(port) {
   return new Promise((resolve) => {
     const s = net.connect({ port, host: '127.0.0.1' })
-    s.on('connect', () => {
+    const done = (v) => {
       s.destroy()
-      resolve(true)
-    })
-    s.on('error', () => resolve(false))
+      resolve(v)
+    }
+    s.setTimeout(800, () => done(false))
+    s.on('connect', () => done(true))
+    s.on('error', () => done(false))
   })
 }
 
@@ -46,19 +49,40 @@ class Cdp {
     this.ws = ws
     this.id = 0
     this.waiters = new Map()
+    ws.addEventListener('close', () => {
+      for (const [, entry] of this.waiters) {
+        clearTimeout(entry.timer)
+        entry.reject(new Error('CDP 连接断开'))
+      }
+      this.waiters.clear()
+    })
     ws.addEventListener('message', (ev) => {
       const m = JSON.parse(ev.data)
-      if (m.id && this.waiters.has(m.id)) {
-        this.waiters.get(m.id)(m)
-        this.waiters.delete(m.id)
-      }
+      const entry = m.id ? this.waiters.get(m.id) : null
+      if (!entry) return
+      clearTimeout(entry.timer)
+      this.waiters.delete(m.id)
+      if (m.error) entry.reject(new Error(JSON.stringify(m.error)))
+      else entry.resolve(m.result || {})
     })
   }
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = 15000) {
     const id = ++this.id
     return new Promise((resolve, reject) => {
-      this.waiters.set(id, (m) => (m.error ? reject(new Error(JSON.stringify(m.error))) : resolve(m.result)))
-      this.ws.send(JSON.stringify({ id, method, params }))
+      const timer = setTimeout(() => {
+        if (this.waiters.has(id)) {
+          this.waiters.delete(id)
+          reject(new Error(`CDP 超时（${timeoutMs}ms）: ${method}`))
+        }
+      }, timeoutMs)
+      this.waiters.set(id, { resolve, reject, timer })
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }))
+      } catch (e) {
+        clearTimeout(timer)
+        this.waiters.delete(id)
+        reject(e)
+      }
     })
   }
   async eval(expr) {
@@ -112,35 +136,85 @@ async function pointerDrag(cdp, from, to) {
   })
 }
 
+/** 收尾：先杀自己 spawn 的进程树并等它退出，再按 exe 路径兜底清理残留测试实例。 */
+async function stopChild(proc) {
+  if (!proc) return
+  if (proc.exitCode === null) {
+    try {
+      execFileSync('taskkill', ['/F', '/T', '/PID', String(proc.pid)], {
+        stdio: 'ignore',
+        timeout: 10_000,
+      })
+    } catch {
+      /* 可能刚好自己退了 */
+    }
+    await new Promise((resolve) => {
+      if (proc.exitCode !== null) return resolve()
+      const timer = setTimeout(resolve, 5000)
+      proc.once('exit', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    })
+  }
+  // killTestApp 会按 exe 路径再收一遍（含 WebView2 子树）并等到进程消失
+  killTestApp(EXE)
+}
+
+async function getJson(url, timeoutMs = 3000) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
+  return res.json()
+}
+
 const main = async () => {
+  let child = null
+  let ws = null
+  let exitCode = 1
+  try {
   // 必须先清残留实例、再清数据目录。顺序反了会踩一个很难看懂的坑：
   // 上一层的进程还在退出过程中（taskkill 返回 0 只代表信号送达），
   // 它会在数据目录被删掉之后重新建库并写入 6 条种子便笺，接着本脚本
   // 启动的实例又写一遍 —— 于是「6 条示例」变成 12 条，断言以
   // 「条数不对」的形式失败，看上去像是产品多建了便笺。
   // 实测 2026-12-12：单独跑这一层永远是 14/14，只有跟在 regress 里才红。
-  prepareTestApp()
+  prepareTestApp(EXE)
   resetTestDataDir()
 
-  const child = spawn(EXE, [], { env: childEnv(), stdio: 'ignore', detached: false })
+  child = spawn(EXE, [], { env: childEnv(), stdio: 'ignore', detached: false })
   let target = null
   for (let i = 0; i < 60; i++) {
     await sleep(500)
     if (!(await portOpen(PORT))) continue
     try {
-      const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json()
+      const list = await getJson(`http://127.0.0.1:${PORT}/json/list`)
       target = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl)
       if (target) break
     } catch {}
   }
   if (!target) {
-    console.error('连不上 CDP')
-    child.kill()
-    process.exit(1)
+    throw new Error(`连不上 CDP（60 轮内没等到主窗 target；进程 exitCode=${child.exitCode}）`)
   }
 
-  const ws = new WebSocket(target.webSocketDebuggerUrl)
-  await new Promise((r) => ws.addEventListener('open', r, { once: true }))
+  ws = new WebSocket(target.webSocketDebuggerUrl)
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('CDP WebSocket 连接超时')), 10000)
+    ws.addEventListener(
+      'open',
+      () => {
+        clearTimeout(timer)
+        resolve()
+      },
+      { once: true },
+    )
+    ws.addEventListener(
+      'error',
+      () => {
+        clearTimeout(timer)
+        reject(new Error('CDP WebSocket 连接失败'))
+      },
+      { once: true },
+    )
+  })
   const cdp = new Cdp(ws)
   await cdp.send('Page.enable')
   await cdp.send('Runtime.enable')
@@ -338,12 +412,24 @@ const main = async () => {
     for (const f of failed) console.log(`  - ${f.name} ${f.detail ?? ''}`)
   }
 
-  child.kill()
-  await sleep(600)
-  process.exit(failed.length ? 1 : 0)
+  exitCode = failed.length ? 1 : 0
+  } catch (e) {
+    console.error('验收失败：', e?.message || e)
+    exitCode = 1
+  } finally {
+    // 无论断言失败、CDP 超时还是异常，都把本次启动的进程树收干净并等它退出，
+    // 否则下一个脚本会撞上单实例锁 / 端口占用。
+    try {
+      ws?.close()
+    } catch {}
+    await stopChild(child)
+    killTestApp(EXE)
+    process.exit(exitCode)
+  }
 }
 
 main().catch((e) => {
   console.error(e)
+  killTestApp(EXE)
   process.exit(1)
 })
