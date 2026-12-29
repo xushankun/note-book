@@ -40,9 +40,19 @@ interface Props {
   flushPending: () => Promise<boolean>
   /** 云端恢复进行中时为 true；App 用它暂时锁住编辑与快捷键。 */
   onCloudRestoreBusy?: (busy: boolean) => void
+  /** 云端恢复写库后、解除编辑锁前由 App 重读设置/列表/当前便笺。 */
+  onRestoreRefresh?: () => void | Promise<void>
 }
 
-export function SettingsDrawer({ store, onClose, onRestored, onAfterRestore, flushPending, onCloudRestoreBusy }: Props) {
+export function SettingsDrawer({
+  store,
+  onClose,
+  onRestored,
+  onAfterRestore,
+  flushPending,
+  onCloudRestoreBusy,
+  onRestoreRefresh,
+}: Props) {
   const { state, actions } = store
   const { settings, info } = state
   const [busy, setBusy] = useState<string | null>(null)
@@ -279,15 +289,16 @@ export function SettingsDrawer({ store, onClose, onRestored, onAfterRestore, flu
             placeholder="例如 Ctrl+Alt+N"
             spellCheck={false}
             onChange={(e) => setShortcutDraft(e.target.value)}
-            onBlur={() => void saveShortcut()}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault()
                 void saveShortcut()
               }
               if (e.key === 'Escape') {
+                // 只撤销这次未应用的草稿；阻止冒泡，别让外层 Drawer 跟着关掉。
+                e.preventDefault()
+                e.stopPropagation()
                 setShortcutDraft(settings.globalShortcut)
-                e.currentTarget.blur()
               }
             }}
           />
@@ -333,6 +344,7 @@ export function SettingsDrawer({ store, onClose, onRestored, onAfterRestore, flu
           if (!(await flushPending())) throw new Error('当前内容还没写进磁盘，请稍后重试')
         }}
         onRestoreBusyChange={onCloudRestoreBusy}
+        onRestoreRefresh={onRestoreRefresh}
       />
 
       <div className="sec">

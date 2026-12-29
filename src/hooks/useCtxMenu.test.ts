@@ -58,6 +58,7 @@ function fakeStore(over: Partial<Store['state']> = {}) {
   const actions = {
     reload: vi.fn().mockResolvedValue(undefined),
     setCurrent: vi.fn(),
+    patchCurrent: vi.fn(),
     toast: vi.fn(),
   }
   const store = {
@@ -71,12 +72,15 @@ function fakeStore(over: Partial<Store['state']> = {}) {
 function setup(over: {
   store?: Store
   currentId?: string | null
+  flush?: () => Promise<boolean>
   saveAs?: (o: unknown) => Promise<string | null | undefined>
 } = {}) {
   const { store, actions } = fakeStore()
+  const flush = over.flush ?? vi.fn().mockResolvedValue(true)
   const deps = {
     store: over.store ?? store,
     currentId: over.currentId ?? null,
+    flush,
     onEnterSelection: vi.fn(),
     onRequestDelete: vi.fn(),
     close: vi.fn(),
@@ -85,7 +89,7 @@ function setup(over: {
   const { result } = renderHook(() => useCtxMenu(deps))
   const items = result.current({ id: 'n1', x: 0, y: 0 })
   const byKey = (k: string) => items.find((i) => i.key === k)!
-  return { items, byKey, deps, actions }
+  return { items, byKey, deps, actions, flush }
 }
 
 beforeEach(() => {
@@ -130,17 +134,51 @@ describe('useCtxMenu 多选', () => {
 
 describe('useCtxMenu 置顶', () => {
   it('调命令并刷新列表', async () => {
-    const { byKey, actions } = setup()
+    const { byKey, actions, flush } = setup()
     byKey('pin').onClick()
     await vi.waitFor(() => expect(api.togglePin).toHaveBeenCalledWith('n1'))
     await vi.waitFor(() => expect(actions.reload).toHaveBeenCalled())
+    // 不是当前条：没有脏草稿可冲，不该打扰当前条的落盘队列
+    expect(flush).not.toHaveBeenCalled()
   })
 
-  it('置顶的正是当前便笺时，重新拉一次完整内容（图钉状态要跟着变）', async () => {
+  it('置顶的正是当前便笺时只 patch pinned，不回读正文覆盖脏草稿', async () => {
     const { byKey, actions } = setup({ currentId: 'n1' })
     byKey('pin').onClick()
-    await vi.waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n1'))
-    await vi.waitFor(() => expect(actions.setCurrent).toHaveBeenCalled())
+    await vi.waitFor(() => expect(actions.patchCurrent).toHaveBeenCalledWith({ pinned: true }))
+    expect(api.getNote).not.toHaveBeenCalled()
+    expect(actions.setCurrent).not.toHaveBeenCalled()
+  })
+
+  it('置顶当前便笺前先 flush，且 flush 先于 togglePin', async () => {
+    const order: string[] = []
+    const flush = vi.fn(async () => {
+      order.push('flush')
+      return true
+    })
+    api.togglePin.mockImplementation(async () => {
+      order.push('pin')
+      return true
+    })
+    const { byKey } = setup({ currentId: 'n1', flush })
+    byKey('pin').onClick()
+    await vi.waitFor(() => expect(api.togglePin).toHaveBeenCalledWith('n1'))
+    expect(order).toEqual(['flush', 'pin'])
+  })
+
+  it('置顶当前便笺前 flush 失败：toast 并中止，不改库也不刷新', async () => {
+    const { byKey, actions, flush } = setup({
+      currentId: 'n1',
+      flush: vi.fn().mockResolvedValue(false),
+    })
+    byKey('pin').onClick()
+    await vi.waitFor(() =>
+      expect(actions.toast).toHaveBeenCalledWith('置顶已取消', expect.any(String)),
+    )
+    expect(flush).toHaveBeenCalled()
+    expect(api.togglePin).not.toHaveBeenCalled()
+    expect(actions.reload).not.toHaveBeenCalled()
+    expect(actions.patchCurrent).not.toHaveBeenCalled()
   })
 
   it('置顶的不是当前便笺时不碰编辑区', async () => {
@@ -175,6 +213,40 @@ describe('useCtxMenu 复制正文', () => {
     const { byKey } = setup()
     byKey('copy').onClick()
     await vi.waitFor(() => expect(api.getNote).toHaveBeenCalled())
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it('复制当前条前先 flush，读库拿到落盘后的最新正文', async () => {
+    const order: string[] = []
+    const write = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: write }, configurable: true })
+    const flush = vi.fn(async () => {
+      order.push('flush')
+      return true
+    })
+    api.getNote.mockImplementation(async () => {
+      order.push('get')
+      return note('n1', { content: '落盘后的最新正文' })
+    })
+    const { byKey } = setup({ currentId: 'n1', flush })
+    byKey('copy').onClick()
+    await vi.waitFor(() => expect(write).toHaveBeenCalledWith('落盘后的最新正文'))
+    expect(order).toEqual(['flush', 'get'])
+  })
+
+  it('复制当前条前 flush 失败：toast 并中止，不读旧库也不写剪贴板', async () => {
+    const write = vi.fn()
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: write }, configurable: true })
+    api.getNote.mockResolvedValue(note('n1', { content: '旧正文' }))
+    const { byKey, actions } = setup({
+      currentId: 'n1',
+      flush: vi.fn().mockResolvedValue(false),
+    })
+    byKey('copy').onClick()
+    await vi.waitFor(() =>
+      expect(actions.toast).toHaveBeenCalledWith('复制已取消', expect.any(String)),
+    )
+    expect(api.getNote).not.toHaveBeenCalled()
     expect(write).not.toHaveBeenCalled()
   })
 })
@@ -232,6 +304,45 @@ describe('useCtxMenu 另存为 TXT', () => {
       expect(actions.toast).toHaveBeenCalledWith('保存失败', 'Error: disk full'),
     )
   })
+
+  it('当前条另存为 TXT 前先 flush，导出的是落盘后的最新内容', async () => {
+    const order: string[] = []
+    const flush = vi.fn(async () => {
+      order.push('flush')
+      return true
+    })
+    api.getNote.mockImplementation(async () => {
+      order.push('get')
+      return note('n1', { title: '周会记录', content: '最新正文' })
+    })
+    api.exportNoteTxt.mockImplementation(async () => {
+      order.push('export')
+    })
+    const saveAs = vi.fn(async () => {
+      order.push('dialog')
+      return 'D:/out/周会记录.txt'
+    })
+    const { byKey } = setup({ currentId: 'n1', flush, saveAs })
+    byKey('txt').onClick()
+    await vi.waitFor(() => expect(api.exportNoteTxt).toHaveBeenCalled())
+    expect(order).toEqual(['flush', 'get', 'dialog', 'export'])
+  })
+
+  it('当前条另存为 TXT 时 flush 失败：toast 并中止，不读旧文也不弹保存框', async () => {
+    const saveAs = vi.fn().mockResolvedValue('D:/out/a.txt')
+    const { byKey, actions } = setup({
+      currentId: 'n1',
+      flush: vi.fn().mockResolvedValue(false),
+      saveAs,
+    })
+    byKey('txt').onClick()
+    await vi.waitFor(() =>
+      expect(actions.toast).toHaveBeenCalledWith('保存已取消', expect.any(String)),
+    )
+    expect(api.getNote).not.toHaveBeenCalled()
+    expect(saveAs).not.toHaveBeenCalled()
+    expect(api.exportNoteTxt).not.toHaveBeenCalled()
+  })
 })
 
 describe('useCtxMenu 贴到桌面', () => {
@@ -248,6 +359,18 @@ describe('useCtxMenu 贴到桌面', () => {
     await vi.waitFor(() =>
       expect(actions.toast).toHaveBeenCalledWith('贴到桌面失败', 'Error: 最多同时贴 8 个'),
     )
+  })
+
+  it('当前条贴到桌面时 flush 失败：toast 并中止，不打开贴纸', async () => {
+    const { byKey, actions } = setup({
+      currentId: 'n1',
+      flush: vi.fn().mockResolvedValue(false),
+    })
+    byKey('sticker').onClick()
+    await vi.waitFor(() =>
+      expect(actions.toast).toHaveBeenCalledWith('贴到桌面已取消', expect.any(String)),
+    )
+    expect(api.openSticker).not.toHaveBeenCalled()
   })
 })
 

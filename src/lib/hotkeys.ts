@@ -79,12 +79,24 @@ function typingInField(ctx: KeyContext): boolean {
   return ctx.tag === 'INPUT' && !ctx.inSearch
 }
 
+/** 会接收文字输入的元素。Ctrl+Z 在这些元素里必须让给原生撤销栈。 */
+function isEditableField(ctx: KeyContext): boolean {
+  return ctx.isContentEditable || ctx.tag === 'TEXTAREA' || ctx.tag === 'INPUT'
+}
+
 export function resolveHotkey(
   e: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>,
   ctx: KeyContext,
 ): HotkeyIntent {
   const mod = e.ctrlKey || e.metaKey
   const key = e.key.toLowerCase()
+
+  /* ===== 0. 模态弹层优先于一切 =====
+   *
+   * 确认框 / 右键菜单 / 设置 / 回收站 / 快速记录 / 批量删除确认 / 云恢复遮罩开着时，
+   * 快捷键全部归弹层自己处理（Esc 取消、Tab 陷阱、按钮回车都在弹层内部），
+   * 不能让 Ctrl+K/N/S、方向键或 Delete 穿透到被遮住的主界面。 */
+  if (ctx.modalOpen) return NONE
 
   /* ===== 1. 批量整理是「模态」，优先于一切 =====
    *
@@ -107,9 +119,9 @@ export function resolveHotkey(
     if (key === 'n') return { kind: 'new' }
     // 肌肉记忆会按 Ctrl+S，接了它别让浏览器的保存对话框弹出来
     if (key === 's') return { kind: 'flush' }
-    /* Ctrl+Z 只在「不在正文里」时接管：正文自己有撤销栈，
-     * 抢过来会把用户刚打的字撤成一次删除恢复，是数据事故。 */
-    if (key === 'z' && ctx.canUndo && ctx.tag !== 'TEXTAREA') return { kind: 'undo' }
+    /* Ctrl+Z 只在「不在任何输入框里」时接管：INPUT / TEXTAREA / contenteditable
+     * 都有自己的撤销栈，抢过来会把用户刚打的字撤成一次删除恢复，是数据事故。 */
+    if (key === 'z' && ctx.canUndo && !isEditableField(ctx)) return { kind: 'undo' }
   }
 
   /* ===== 3. 列表键盘导航（无修饰键）=====
@@ -126,8 +138,7 @@ export function resolveHotkey(
 
     if (arrow) {
       if (typingInField(ctx)) return NONE
-      // 刻意不查 todosOpen：待办抽屉是侧栏不是模态层
-      if (ctx.modalOpen) return NONE
+      // 模态层已在最前面统一拦掉；刻意不查 todosOpen：待办抽屉是侧栏不是模态层
 
       if (e.key === 'Enter') {
         // 既不在搜索框也不在列表里（比如焦点在侧栏按钮上）→ 不接管
@@ -163,8 +174,8 @@ export function resolveHotkey(
      * 最容易错的不是删除本身，而是「什么情况下不该删」：
      *   1. 光标在正文/搜索框里 —— 用户按 Delete 是要删一个字，
      *      绝不能把整条便笺删了。这是数据丢失级事故。
-     *   2. 有弹层开着 —— 此时 Delete 的意图属于那一层，不该穿透到底下的列表。
-     *      **待办抽屉在这里要挡**，与方向键的处理刻意不同：删整条代价不可逆
+     *   2. 待办抽屉开着 —— 模态弹层已在最前面拦掉，这里只剩侧栏性质的待办抽屉
+     *      要单独挡，与方向键的处理刻意不同：删整条代价不可逆
      *      （虽有撤销条兜底），而待办抽屉开着时按 Delete 最多想删一个待办项。
      *      两个方向的代价不对称，宁可少接管。
      *   3. 没有选中任何便笺 —— 无事可做。
@@ -176,7 +187,7 @@ export function resolveHotkey(
        * 与"删掉整条便笺"完全是两件事。所有 INPUT 一律拦。 */
       if (ctx.isContentEditable) return NONE
       if (ctx.tag === 'TEXTAREA' || ctx.tag === 'INPUT') return NONE
-      if (ctx.modalOpen || ctx.todosOpen) return NONE
+      if (ctx.todosOpen) return NONE
       if (!ctx.hasCurrent || !ctx.currentId) return NONE
       return { kind: 'deleteCurrent' }
     }

@@ -24,6 +24,14 @@ pub const EVENT_CAPTURE: &str = "tray://capture";
 /// 主窗正在编辑、此处只读」—— 用户面对一张锁死的贴纸，而主窗里什么都没在写。
 pub const EVENT_MAIN_HIDDEN: &str = "app://main-hidden";
 
+/// 请求主窗先落盘再隐藏（托盘左键、全局热键）。载荷为空。
+///
+/// 为什么后端不直接调 `hide_main_window`：正文在 React state 里，后端没有
+/// 可落盘的东西；先 hide 再请前端 flush 的话，落盘失败时窗口已经消失，用户
+/// 看不到原因，贴纸也会提前拿到写入权。由前端收到本事件后统一执行
+/// 「flush 成功 → hide_main_window」，失败就保持窗口可见。
+pub const EVENT_HIDE_REQUESTED: &str = "app://hide-requested";
+
 /// 托盘点了「退出应用」。
 ///
 /// 后端不直接 `exit`，而是先请前端把防抖队列冲出去（`autosave.flush()`），
@@ -67,17 +75,25 @@ pub fn show_main_window(app: &AppHandle) {
 /// 极低概率的覆盖更让人难受，而且真卡死时主窗本来也存不进东西。
 pub fn hide_main_window(app: &AppHandle) {
     let Some(w) = app.get_webview_window("main") else { return };
+    // 在隐藏前捕获代际：隐藏后前端若重新聚焦并声明 active_note，代际会前进，
+    // 2 秒兜底据此知道自己已经过期（比较与清空在 active_note 锁内完成）。
+    let epoch = app.try_state::<AppState>().map(|state| {
+        state
+            .active_note_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+    });
     let _ = w.hide();
     let _ = app.emit(EVENT_MAIN_HIDDEN, ());
 
     checkpoint_quietly(app);
 
+    let Some(epoch) = epoch else { return };
     let handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(2));
-        // 前端已经处理过的话这里什么都不会变（set_active_note_inner 会提前 return）
+        // 前端已经释放过、或期间又发生新的声明，代际都会变，这里什么都不做。
         if let Some(state) = handle.try_state::<AppState>() {
-            crate::commands::set_active_note_inner(&handle, &state, None);
+            crate::commands::expire_active_note_fallback(&handle, &state, epoch);
         }
     });
 }
@@ -129,9 +145,9 @@ pub fn toggle_main_window(app: &AppHandle) {
     // 隐藏态：is_visible() 为 false，直接走「显示」分支
     let visible = w.is_visible().unwrap_or(false);
     if visible && w.is_focused().unwrap_or(false) {
-        // 走统一的隐藏路径：它会先让前端落盘、再放开贴纸的写入权。
+        // 由前端统一 flush 成功后再调 hide_main_window，失败时不隐藏。
         // 直接 w.hide() 会留下「贴纸永远只读」的坑（见 hide_main_window）。
-        hide_main_window(app);
+        request_hide_main_window(app);
         return;
     }
 
@@ -187,7 +203,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     let visible = w.is_visible().unwrap_or(false);
                     let focused = w.is_focused().unwrap_or(false);
                     if visible && focused {
-                        hide_main_window(app);
+                        request_hide_main_window(app);
                     } else {
                         show_main_window(app);
                     }
@@ -197,6 +213,12 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .build(app)?;
 
     Ok(())
+}
+
+/// 把隐藏意愿发给主窗，由前端完成 flush → hide_main_window 的握手。
+/// 主窗不存在时 `emit_to` 会返回错误，这里忽略即可（没有可隐藏的窗口）。
+fn request_hide_main_window(app: &AppHandle) {
+    let _ = app.emit_to("main", EVENT_HIDE_REQUESTED, ());
 }
 
 /// 恢复上次的窗口位置与尺寸。

@@ -236,35 +236,13 @@ function samePath(a, b) {
  * 单独跑多窗口层时上一个进程早就退干净了，所以一直 31/31 通过 —— 典型的
  * 「只在流水线里红」。每次失败都不一样、重跑又绿，正是这类竞态的特征。
  *
+ * `exe` 默认是仓库里的 debug 产物。用 `--exe` 跑 release / 安装目录里的产物时，
+ * 调用方必须把同一个路径传进来：既不能漏杀真正的被测实例，也不能误杀默认 debug 实例。
+ *
  * 返回被清理的测试实例数量。
  */
-export function prepareTestApp() {
-  const mine = listAppProcesses().filter((p) => samePath(p.exe || '', TEST_EXE))
-  for (const p of mine) {
-    try {
-      execFileSync('taskkill', ['/F', '/PID', String(p.pid)], { stdio: 'ignore' })
-    } catch {
-      /* 已经自己退了 */
-    }
-  }
-  if (mine.length > 0) {
-    // 轮询到真的没有残留为止，最多等 10s（正常几十毫秒就够）。
-    // 用同步 sleep：调用方都是同步启动的，改成 async 会牵动所有脚本。
-    const deadline = Date.now() + 10_000
-    while (Date.now() < deadline) {
-      const alive = listAppProcesses().filter((p) => samePath(p.exe || '', TEST_EXE))
-      if (alive.length === 0) break
-      for (const p of alive) {
-        try {
-          execFileSync('taskkill', ['/F', '/PID', String(p.pid)], { stdio: 'ignore' })
-        } catch {
-          /* 竞态：刚好自己退了 */
-        }
-      }
-      sleepSync(120)
-    }
-  }
-  return mine.length
+export function prepareTestApp(exe = TEST_EXE) {
+  return killMatchingApp(exe)
 }
 
 /** 同步 sleep。Node 没有内置的，用 Atomics.wait 做（不占 CPU）。 */
@@ -272,16 +250,56 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
-/** 只清理测试实例，用于脚本收尾。调用前请先 prepareTestApp 过判。 */
-export function killTestApp() {
-  for (const p of listAppProcesses()) {
-    if (!samePath(p.exe || '', TEST_EXE)) continue
-    try {
-      execFileSync('taskkill', ['/F', '/PID', String(p.pid)], { stdio: 'ignore' })
-    } catch {
-      /* 忽略 */
-    }
+/** 按 PID 杀整棵进程树（含 WebView2 子进程），不按进程名误伤用户实例。 */
+function killPidTree(pid) {
+  try {
+    execFileSync('taskkill', ['/F', '/T', '/PID', String(pid)], { stdio: 'ignore', timeout: 10_000 })
+  } catch {
+    /* 已经自己退了 */
   }
+}
+
+/**
+ * 杀掉路径匹配的测试实例并等到它们真的消失，最多等 10s。
+ *
+ * 用 /T 是因为 WebView2 的 renderer/gpu 是独立子进程：只杀父进程会留下孤儿，
+ * 数据目录句柄与单实例锁都可能还没释放。等待则是因为 taskkill 返回 0 只代表
+ * 信号送达，紧接着 spawn 新实例会撞上「还有另一个自己在跑」。
+ *
+ * 用同步 sleep：调用方都是同步启动/收尾的，改成 async 会牵动所有脚本。
+ */
+function killMatchingApp(exe, waitMs = 10_000) {
+  const target = path.resolve(exe)
+  const matching = () =>
+    listAppProcesses().filter((p) => p.exe && samePath(p.exe, target))
+  const mine = matching()
+  for (const p of mine) killPidTree(p.pid)
+  if (mine.length === 0) return 0
+
+  const deadline = Date.now() + waitMs
+  while (Date.now() < deadline) {
+    const alive = matching()
+    if (alive.length === 0) break
+    for (const p of alive) killPidTree(p.pid)
+    sleepSync(120)
+  }
+  const leftover = matching()
+  if (leftover.length > 0) {
+    console.error(
+      `[testenv] ${waitMs}ms 内仍有 ${leftover.length} 个测试实例未退出（PID ${leftover
+        .map((p) => p.pid)
+        .join(', ')}）`,
+    )
+  }
+  return mine.length
+}
+
+/**
+ * 只清理测试实例，用于脚本收尾。调用前请先 prepareTestApp 过判。
+ * 传入被测 exe 路径（默认 TEST_EXE），与 prepareTestApp 保持同一个目标。
+ */
+export function killTestApp(exe = TEST_EXE) {
+  return killMatchingApp(exe)
 }
 
 /** 应用实际使用的数据库路径（本轮数据目录下）。必须在 resetTestDataDir 之后调。 */

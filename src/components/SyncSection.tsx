@@ -18,6 +18,11 @@ interface Props {
   flushPending: () => Promise<void>
   /** 云端恢复开始/结束时通知 App 锁住编辑，避免恢复覆盖期间的输入被悄悄写回。 */
   onRestoreBusyChange?: (busy: boolean) => void
+  /**
+   * 云端恢复写完库后、解除编辑锁前，由 App 统一重读设置/列表/当前便笺。
+   * 必须等它结束再解除遮罩，否则旧草稿会在编辑器更新前写回刚恢复的库。
+   */
+  onRestoreRefresh?: () => void | Promise<void>
 }
 
 function lastDesc(s: SyncStatus): string {
@@ -34,7 +39,7 @@ function fmtRemain(ms: number): string {
   return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
 }
 
-export function SyncSection({ store, flushPending, onRestoreBusyChange }: Props) {
+export function SyncSection({ store, flushPending, onRestoreBusyChange, onRestoreRefresh }: Props) {
   const { actions } = store
   const [status, setStatus] = useState<SyncStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -222,6 +227,8 @@ export function SyncSection({ store, flushPending, onRestoreBusyChange }: Props)
           await flushPending()
           const r = await api.syncRestoreSnapshot(s.sha)
           await refresh()
+          // 先让 App 按恢复后的库重载当前便笺与设置；外层 finally 才解除 cloudRestoring。
+          await onRestoreRefresh?.()
           if (!alive.current) return
           setShowSnapshots(false)
           const backup = r.backupPath.split(/[\\/]/).pop() ?? r.backupPath

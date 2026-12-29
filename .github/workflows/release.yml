@@ -171,6 +171,7 @@ jobs:
         run: npx tauri build --debug --no-bundle -c .shots/tauri.e2e.conf.json
 
       - name: 真实窗口验收（e2e + 备份 + 视觉 + 多窗口 + 交互 + UIA）
+        timeout-minutes: 20
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -265,6 +266,7 @@ jobs:
           Write-Output "真实签名校验通过（$passed 条 verify_real_* 测试）：$sample"
 
       - name: 安装/升级验收（上一公开版本 → 当前安装包 → 安装后冒烟 → 卸载）
+        timeout-minutes: 15
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

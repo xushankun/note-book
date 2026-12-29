@@ -16,10 +16,11 @@ import http from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { resetTestDataDir, childEnv, removeTree, prepareTestApp, killTestApp } from './lib/testenv.mjs'
 import { pickMainTarget } from './lib/cdp-targets.mjs'
+import { resolveExe } from './lib/exe.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
-const EXE = path.join(ROOT, 'src-tauri', 'target', 'debug', 'notes-book.exe')
+const EXE = resolveExe()
 const TMP = path.join(ROOT, '.shots', 'bk')
 fs.mkdirSync(TMP, { recursive: true })
 
@@ -113,7 +114,7 @@ const UNZIP = path.join(ROOT, 'scripts', 'unzip.mjs')
 async function main() {
   // 只清理上一轮残留的测试实例。用户装着的正式版可以同时在跑
   // （e2e 构建换过 identifier，单实例机制不冲突），这里不碰它。
-  prepareTestApp()
+  prepareTestApp(EXE)
   await sleep(1200)
   const DATA = resetTestDataDir()
   // 逐文件清理，理由见 testenv.removeTree：一次性删一批会撞上外部护栏
@@ -282,7 +283,7 @@ async function main() {
 }
 
 function finish(forceFail = false) {
-  killTestApp()
+  killTestApp(EXE)
   console.log('\n===== 汇总 =====')
   const passed = results.filter((r) => r.ok).length
   console.log(`${passed}/${results.length} 通过`)

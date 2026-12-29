@@ -12,7 +12,7 @@
  * 也就是说，那四个脚本全绿、产物校验也全绿，用户装完依然是黑屏。
  * 这个缺口一直存在：打完 NSIS 之后没有任何一步真正运行过 release exe。
  *
- * 判据为什么是「窗口尺寸」而不是「渲染进程」：
+ * 第一道判据为什么是「窗口尺寸」而不是「渲染进程」：
  *
  * 这个脚本第一版用的是「子进程里有没有 `type=renderer`」，**它是错的**。
  * 2026-12-11 做了对照实验：把配置里的 `--no-sandbox` 去掉重新构建，renderer
@@ -27,15 +27,26 @@
  *   | 带 --no-sandbox   | 1177×863  | 便笺                          |
  *   | 去掉 --no-sandbox | 16×16     | com.shankun.notesbook.e2e-siw |
  *
- * 所以硬判据改为「窗口尺寸大于 200×200」。16×16 那个数不是偶然：WebView2 没渲染
+ * 所以第一道硬判据是「窗口尺寸大于 200×200」，第二道是上面的真实内容判据。
+ * 16×16 那个数不是偶然：WebView2 没渲染
  * 出页面时，Tauri 拿不到 CSS 尺寸，窗口就塌缩成默认最小值。取 200 是因为配置里
  * 的 minWidth/minHeight 是 640×420，正常窗口不可能低于它；而坏掉时是 16，留足余量。
  *
  * 为什么不判「窗口可见」：`lib.rs` 里有 2.5 秒兜底 —— 前端没调 `frontend_ready`
  * 就强制 `show()`。可见性恰恰是这个 bug 里最不能区分的信号（两种状态都 visible=true）。
  *
- * 为什么不判窗口标题：本机实测标题是对的，但 CI runner 是 headless 会话，
- * 标题偶尔取不到，不该据此误报。标题只记录。
+ * 为什么不判窗口标题：标题可能退化成 identifier、偶尔也取不到，不适合当硬判据。
+ * 标题只记录；界面到底渲染了什么由下面的内容判据确认。
+ *
+ * 2026-12-29 起再加一道「真实渲染内容」判据（不能只看窗口尺寸：正常大小的白屏
+ * 依然符合尺寸判据）：
+ *   1. 优先 UIA：读 WebView2 子窗口的可访问树，必须出现「新建一条 / 搜索标题和正文 /
+ *      示例便笺标题」这类只可能来自 React DOM 的文本。空壳窗口只有「便笺」，不算命中；
+ *      Chromium 首次被查询时才建树，所以调用方轮询到超时而不是查一次就判死。
+ *   2. UIA 未就绪/被环境拦截时，用 PrintWindow(PW_RENDERFULLCONTENT) 采样像素多样性：
+ *      正常界面 100+ 色、主色 ~64%；空白页只有 1~2 色（要求 >=20 色且主色 <=92%）。
+ * 两个探针只要有一个给出真实内容证据就通过；两个都拿不到证据则明确 FAIL ——
+ * 不因为「偶尔取不到」默默放行。
  *
  * 为什么不用 CDP 看页面 URL：这是最准的判据（正常是 `http://tauri.localhost/`，
  * 坏掉是 `about:blank`），但**正式发布包没有调试端口，也不应该有**。
@@ -182,6 +193,254 @@ Write-Output "$w x $h visible=$vis title=$($p.MainWindowTitle)"
   }
 }
 
+function parseProbeJson(out, fallbackReason) {
+  const line = String(out || '').trim().split(/\r?\n/).filter(Boolean).pop() || ''
+  try {
+    const obj = JSON.parse(line)
+    if (Array.isArray(obj.hits)) obj.hits = obj.hits.map(String)
+    else if (obj.hits) obj.hits = [String(obj.hits)]
+    else obj.hits = []
+    if (obj.sample && !Array.isArray(obj.sample)) obj.sample = [String(obj.sample)]
+    return obj
+  } catch {
+    return { ok: false, reason: fallbackReason, error: line.slice(0, 120) }
+  }
+}
+
+/**
+ * UIA 内容探测：确认 WebView2 的可访问树里真的出现了界面文本。
+ *
+ * 不能直接对主窗口 hwnd 调 AutomationElement.FromHandle：Tauri 主窗的 provider
+ * 只返回外壳 Pane（名字只有「便笺」），DOM 内容挂在 WebView2 子窗口上，而且
+ * Chromium 首次被 UIA 查询时才延迟建树（实测第一轮只有空壳，第二轮才有按钮/文本），
+ * 所以调用方必须轮询；并且只把「新建一条 / 搜索标题和正文 / 示例便笺标题」
+ * 这类只可能来自真实 DOM 的文本算命中 —— 空壳窗口本来就有「便笺」。
+ */
+function uiaContent(pid) {
+  const ps = `
+[Console]::OutputEncoding=[System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+try {
+  Add-Type -AssemblyName UIAutomationClient
+  Add-Type -AssemblyName UIAutomationTypes
+  $sig = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class NBWin {
+  public delegate bool EnumProc(IntPtr h, IntPtr p);
+  [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr p);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
+  public static IntPtr FindChildByClass(IntPtr parent, string cls) {
+    IntPtr found = IntPtr.Zero;
+    EnumChildWindows(parent, delegate(IntPtr h, IntPtr p) {
+      var sb = new StringBuilder(256); GetClassName(h, sb, sb.Capacity);
+      if (sb.ToString() == cls) { found = h; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+}
+'@
+  Add-Type -TypeDefinition $sig
+} catch {
+  Write-Output ('{"ok":false,"reason":"uia-unavailable","error":' + (ConvertTo-Json ([string]$_.Exception.Message) -Compress) + '}')
+  exit
+}
+$appPid = ${pid}
+$p = Get-Process -Id $appPid -ErrorAction SilentlyContinue
+if (-not $p -or $p.MainWindowHandle -eq 0) { Write-Output '{"ok":false,"reason":"no-hwnd"}'; exit }
+$hwnd = $p.MainWindowHandle
+$names = New-Object System.Collections.Generic.List[string]
+$stats = @{ buttons = 0; texts = 0; docs = 0; edits = 0; elements = 0 }
+function Add-Tree([System.Windows.Automation.AutomationElement]$root) {
+  if ($null -eq $root) { return }
+  $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+  $stats.elements += $all.Count
+  foreach ($el in $all) {
+    try {
+      $n = [string]$el.Current.Name
+      if ($n) { $names.Add($n) }
+      $ct = [string]$el.Current.ControlType.ProgrammaticName
+      if ($ct -eq 'ControlType.Button') { $stats.buttons++ }
+      elseif ($ct -eq 'ControlType.Text') { $stats.texts++ }
+      elseif ($ct -eq 'ControlType.Document') { $stats.docs++ }
+      elseif ($ct -eq 'ControlType.Edit') { $stats.edits++ }
+    } catch {}
+  }
+}
+function Find-Hits {
+  $joined = $names -join [Environment]::NewLine
+  $found = @()
+  foreach ($m in @('新建一条', '快速记录', '搜索标题和正文', '周三下班买牛奶', '会议纪要', 'PPT 大纲')) {
+    if ($joined.Contains($m)) { $found += $m }
+  }
+  return $found
+}
+try {
+  $web = [NBWin]::FindChildByClass($hwnd, 'WRY_WEBVIEW')
+  if ($web -ne [IntPtr]::Zero) {
+    Add-Tree ([System.Windows.Automation.AutomationElement]::FromHandle($web))
+  }
+  $hits = @(Find-Hits)
+  if ($hits.Count -eq 0) {
+    # 不同 Tauri/WebView2 版本的子窗口类名可能不同：再退到按 PID 找顶层窗口。
+    try {
+      $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$appPid)
+      $tops = [System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $cond)
+      foreach ($t in $tops) {
+        try { Add-Tree $t } catch {}
+      }
+    } catch {}
+    $hits = @(Find-Hits)
+  }
+  $sample = @($names | Select-Object -First 6)
+  $result = @{
+    ok = ($hits.Count -gt 0)
+    reason = if ($hits.Count -gt 0) { '' } else { 'uia-no-content' }
+    hits = @($hits)
+    sample = @($sample)
+    elements = [int]$stats.elements
+    buttons = [int]$stats.buttons
+    texts = [int]$stats.texts
+    docs = [int]$stats.docs
+    edits = [int]$stats.edits
+  }
+  Write-Output (ConvertTo-Json -InputObject $result -Compress -Depth 4)
+} catch {
+  Write-Output ('{"ok":false,"reason":"uia-error","error":' + (ConvertTo-Json ([string]$_.Exception.Message) -Compress) + '}')
+}
+`
+  try {
+    const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      encoding: 'utf8',
+      timeout: 8000,
+      windowsHide: true,
+    }).trim()
+    return parseProbeJson(out, 'uia-bad-output')
+  } catch (e) {
+    return { ok: false, reason: 'uia-timeout', error: String(e.message || '').slice(0, 120) }
+  }
+}
+
+/**
+ * PrintWindow 像素多样性：UIA 没就绪或不可用时的第二道证据。
+ *
+ * 必须传 PW_RENDERFULLCONTENT(2)，否则 WebView2 的直合成表面截出来是空白。
+ * 采样步长随窗口缩放（约 100x100 个点），正常界面有上百种颜色、主色占比 ~64%；
+ * 空白 page 只有 1~2 种颜色，所以要求 >=20 色且主色 <=92%。
+ */
+function pixelContent(pid) {
+  const ps = `
+[Console]::OutputEncoding=[System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+try {
+  Add-Type -AssemblyName System.Drawing
+  $sig = @'
+using System;
+using System.Runtime.InteropServices;
+public class NBPix {
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint f);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  public struct RECT { public int Left, Top, Right, Bottom; }
+}
+'@
+  Add-Type -TypeDefinition $sig -ReferencedAssemblies System.Drawing
+} catch {
+  Write-Output ('{"ok":false,"reason":"pixel-unavailable","error":' + (ConvertTo-Json ([string]$_.Exception.Message) -Compress) + '}')
+  exit
+}
+$appPid = ${pid}
+$p = Get-Process -Id $appPid -ErrorAction SilentlyContinue
+if (-not $p -or $p.MainWindowHandle -eq 0) { Write-Output '{"ok":false,"reason":"no-hwnd"}'; exit }
+$h = $p.MainWindowHandle
+$r = New-Object NBPix+RECT
+if (-not [NBPix]::GetWindowRect($h, [ref]$r)) { Write-Output '{"ok":false,"reason":"no-rect"}'; exit }
+$w = $r.Right - $r.Left
+$ht = $r.Bottom - $r.Top
+if ($w -lt 1 -or $ht -lt 1) { Write-Output '{"ok":false,"reason":"empty-size"}'; exit }
+$bmp = New-Object System.Drawing.Bitmap($w, $ht)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$hdc = $g.GetHdc()
+$ok = [NBPix]::PrintWindow($h, $hdc, 2)
+$g.ReleaseHdc($hdc)
+$g.Dispose()
+if (-not $ok) { $bmp.Dispose(); Write-Output '{"ok":false,"reason":"printwindow-failed"}'; exit }
+$step = [Math]::Max(6, [Math]::Ceiling([Math]::Min($w, $ht) / 100))
+$counts = @{}
+$total = 0
+for ($y = 0; $y -lt $ht; $y += $step) {
+  for ($x = 0; $x -lt $w; $x += $step) {
+    $c = $bmp.GetPixel($x, $y).ToArgb()
+    if ($counts.ContainsKey($c)) { $counts[$c] = [int]$counts[$c] + 1 } else { $counts[$c] = 1 }
+    $total++
+  }
+}
+$bmp.Dispose()
+$distinct = $counts.Count
+$max = 0
+foreach ($v in $counts.Values) { if ([int]$v -gt $max) { $max = [int]$v } }
+$ratio = if ($total -gt 0) { $max / $total } else { 1 }
+$good = ($distinct -ge 20 -and $ratio -le 0.92)
+$result = @{ ok = $good; reason = if ($good) { '' } else { 'pixel-blank' }; distinct = $distinct; total = $total; dominant = [Math]::Round($ratio, 3); w = $w; h = $ht; step = $step }
+Write-Output (ConvertTo-Json -InputObject $result -Compress)
+`
+  try {
+    const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      encoding: 'utf8',
+      timeout: 8000,
+      windowsHide: true,
+    }).trim()
+    return parseProbeJson(out, 'pixel-bad-output')
+  } catch (e) {
+    return { ok: false, reason: 'pixel-timeout', error: String(e.message || '').slice(0, 120) }
+  }
+}
+
+function describeUiaFailure(uia) {
+  if (uia.reason === 'uia-no-content') {
+    const sample = Array.isArray(uia.sample) && uia.sample.length
+      ? '（看到：' + uia.sample.slice(0, 3).join(' / ').slice(0, 60) + '）'
+      : ''
+    return 'UIA 树只有 ' + (uia.elements || 0) + ' 个元素，未发现界面文本' + sample
+  }
+  return 'UIA ' + (uia.reason || '失败') + (uia.error ? '：' + String(uia.error).slice(0, 100) : '')
+}
+
+function describePixelFailure(pix) {
+  if (pix.reason === 'pixel-blank') {
+    return 'PrintWindow 仅 ' + pix.distinct + ' 色 / 主色 ' +
+      (Number(pix.dominant || 1) * 100).toFixed(1) + '%'
+  }
+  return 'PrintWindow ' + (pix.reason || '失败') + (pix.error ? '：' + String(pix.error).slice(0, 100) : '')
+}
+
+/** 先看 UIA；UIA 未命中再看 PrintWindow 像素。两个都失败才 FAIL（fail-closed）。 */
+function probeContent(pid) {
+  const uia = uiaContent(pid)
+  if (uia.ok) {
+    return {
+      ok: true,
+      via: 'uia',
+      detail:
+        'UIA 命中 ' + uia.hits.map((h) => JSON.stringify(h)).join('、') +
+        '（控件 ' + uia.elements + '：按钮 ' + uia.buttons + ' / 文本 ' + uia.texts + '）',
+    }
+  }
+  const pix = pixelContent(pid)
+  if (pix.ok) {
+    return {
+      ok: true,
+      via: 'pixels',
+      detail:
+        'PrintWindow 采样 ' + pix.distinct + ' 色 / 主色 ' +
+        (Number(pix.dominant) * 100).toFixed(1) + '%（' + pix.w + 'x' + pix.h +
+        '，步长 ' + pix.step + 'px）；' + describeUiaFailure(uia),
+    }
+  }
+  return { ok: false, detail: describeUiaFailure(uia) + '；' + describePixelFailure(pix) }
+}
+
 /**
  * 从 app 主进程往下走，收集它自己的 webview2 子树。
  *
@@ -275,18 +534,21 @@ async function main() {
   let treeInfo = ''
   /** 最后一次量到的有效窗口信息；渲染成功就提前跳出，保留它。 */
   let win = { ok: false, raw: '从未取到' }
+  /** 真实内容判据：UIA 命中界面文本或 PrintWindow 像素多样性达标。 */
+  let content = { ok: false, detail: '窗口未出现，未执行内容探测' }
 
   // 轮询到超时。冷机上 WebView2 建窗口偏慢（实测 8~20s），不要一上来就判死。
   //
-  // 判据是「窗口尺寸够大」。注意这里**不能提前 break on renderer**：
+  // 判据是「窗口尺寸够大 + 内容真的渲染了」。注意这里**不能提前 break on renderer**：
   // renderer 起来时窗口可能还是 16×16，抢在渲染完成前读尺寸会假失败。
-  // 所以每轮都量，量到合格就立刻跳出，量到不合格就继续等到超时。
+  // 尺寸合格后还要等 UIA 把 WebView2 的可访问树建出来 / 页面画出颜色，两个都拿到
+  // 证据才跳出；只量到尺寸就跳出会漏掉「正常大小的白屏」。
   while ((Date.now() - startedAt) / 1000 < TIMEOUT_S) {
     await sleep(1000)
     const all = snapshot()
     const appProc = all.find((p) => p.name === IMAGE_NAME && p.pid === child.pid)
-    if (!appProc && all.filter((p) => p.name === IMAGE_NAME).length === 0) {
-      break // 进程已经没了，后面统一判
+    if (child.exitCode !== null || (!appProc && all.filter((p) => p.name === IMAGE_NAME).length === 0)) {
+      break // 本次启动的进程已经没了，后面统一判（含单实例锁撞车）
     }
     const tree = ownTree(all, child.pid)
     const webviews = tree.filter((p) => p.name === 'msedgewebview2.exe')
@@ -295,8 +557,12 @@ async function main() {
     const r = windowRect(child.pid)
     if (r.ok) {
       win = r
-      // 提前跳出：窗口已经渲染出正常尺寸，不必再等满 40 秒。
-      if (r.w >= MIN_SIDE && r.h >= MIN_SIDE) break
+      if (r.w >= MIN_SIDE && r.h >= MIN_SIDE) {
+        content = probeContent(child.pid)
+        if (content.ok) break
+      } else {
+        content = { ok: false, detail: `窗口尺寸 ${r.w}x${r.h} 未达标，未做内容探测` }
+      }
     }
   }
 
@@ -328,8 +594,8 @@ async function main() {
    * 默认最小值，同时标题退化成 identifier。两种状态都 `visible=true`，
    * 所以「可见」不能当判据，只有尺寸能分。
    *
-   * 取不到尺寸（`win.ok === false`）时不当失败处理：`Add-Type` 可能被安全策略拦，
-   * 那是环境限制而不是产物坏了。此时明确标注「本次未能验证」，让人知道这不是 PASS。 */
+   * 取不到尺寸（`win.ok === false`）时同样明确 FAIL：`Add-Type` 可能被安全策略拦，
+   * 那是环境限制而不是产物坏了，但「本次未能验证」不能算 PASS。 */
   if (!win.ok) {
     log(
       false,
@@ -349,11 +615,24 @@ async function main() {
     )
   }
 
+  /* 第二道核心判据：窗口里真的渲染出了界面内容，而不只是「窗口大小正常」。
+   * 探针只在窗口尺寸达标后跑；超时仍未拿到任何证据（UIA 无界面文本 + 像素多样性
+   * 不足/探针不可用）就明确 FAIL —— 不允许「取不到所以跳过」。 */
+  if (!content.ok) {
+    log(
+      false,
+      '窗口内渲染出真实内容（关键）',
+      `${content.detail || '未探测'} —— 没有真实界面内容的证据，本次失败（不要当成通过）`,
+    )
+  } else {
+    log(true, '窗口内渲染出真实内容（关键）', content.detail)
+  }
+
   // 子进程构成只记录：renderer 存在并不能证明页面渲染了（见文件头对照表），
   // 但排查时这个列表很有用 —— 比如 gpu-process 缺失往往意味着沙箱/显卡受限。
   console.log(`[ INFO] webview2 子进程: ${treeInfo || '（无）'}`)
 
-  // 窗口标题已经在上面的判据里带出来了，这里不再重复取一次。
+  // 标题与内容判据都已经在上面的断言里带出来了。
   return done(child.pid)
 }
 

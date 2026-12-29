@@ -102,6 +102,14 @@ describe('TitleBar', () => {
     expect(win.hide).not.toHaveBeenCalled()
   })
 
+  it('传入 onClose 时由 App 的统一动作接管关闭（自己不再直接 hide）', () => {
+    const onClose = vi.fn()
+    render(<TitleBar onClose={onClose} />)
+    fireEvent.click(screen.getByTitle('关闭到托盘'))
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(api.hideMainWindow).not.toHaveBeenCalled()
+  })
+
   it('挂载时读一次最大化状态', async () => {
     win.isMaximized.mockResolvedValue(true)
     render(<TitleBar />)

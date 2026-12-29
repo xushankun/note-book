@@ -92,10 +92,16 @@ function fakeStore() {
 function renderSection(
   flushPending = vi.fn().mockResolvedValue(undefined),
   onRestoreBusyChange?: (busy: boolean) => void,
+  onRestoreRefresh?: () => void | Promise<void>,
 ) {
   const { store, toasts } = fakeStore()
   const utils = render(
-    <SyncSection store={store} flushPending={flushPending} onRestoreBusyChange={onRestoreBusyChange} />,
+    <SyncSection
+      store={store}
+      flushPending={flushPending}
+      onRestoreBusyChange={onRestoreBusyChange}
+      onRestoreRefresh={onRestoreRefresh}
+    />,
   )
   return { ...utils, toasts, flushPending }
 }
@@ -378,6 +384,79 @@ describe('SyncSection 已绑定仓库', () => {
     } as never)
     await waitFor(() => expect(busy).toHaveBeenLastCalledWith(false))
     expect(busy.mock.calls).toEqual([[true], [false]])
+  })
+
+  it('云恢复在解除遮罩前先等 App 重载当前便笺', async () => {
+    // 顺序必须是：锁编辑 → flush → 恢复 → SyncSection 刷新状态 → App 重载界面 → 解除锁。
+    // 若先解除锁再重载，遮罩消失到编辑区换正文之间用户一敲键盘，旧草稿就会写回新库。
+    api.githubStatus.mockResolvedValue(bound)
+    api.syncListSnapshots.mockResolvedValue([
+      { sha: 'abc1234def5678', shortSha: 'abc1234', message: '便笺同步：2 条', dateMs: Date.now() - 3_600_000 },
+    ])
+    const order: string[] = []
+    const flushPending = vi.fn(async () => {
+      order.push('flush')
+    })
+    api.syncRestoreSnapshot.mockImplementation(async () => {
+      order.push('restore')
+      return {
+        backupPath: 'C:/data/pre.nbbackup',
+        noteCount: 2,
+        commit: 'new1',
+        message: '已从历史版本恢复：2 条便笺（abc1234）',
+      }
+    })
+    let releaseRefresh!: () => void
+    const refreshGate = new Promise<void>((r) => {
+      releaseRefresh = r
+    })
+    const onRestoreRefresh = vi.fn(async () => {
+      order.push('app-refresh')
+      await refreshGate
+    })
+    const busy = vi.fn((on: boolean) => order.push(`busy:${String(on)}`))
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    renderSection(flushPending, busy, onRestoreRefresh)
+
+    fireEvent.click(await screen.findByRole('button', { name: '从云端恢复…' }))
+    const item = await screen.findByText(/abc1234 · 便笺同步：2 条/)
+    fireEvent.click(item.closest('button')!)
+
+    await waitFor(() => expect(onRestoreRefresh).toHaveBeenCalled())
+    expect(api.syncRestoreSnapshot).toHaveBeenCalledWith('abc1234def5678')
+    expect(order).toEqual(['busy:true', 'flush', 'restore', 'app-refresh'])
+    // App 还没重载完，遮罩必须还锁着，成功提示也先别弹
+    expect(busy.mock.calls).toEqual([[true]])
+    expect(screen.getByRole('button', { name: '收起历史版本' })).toBeTruthy()
+
+    releaseRefresh()
+    await waitFor(() => expect(busy).toHaveBeenLastCalledWith(false))
+    expect(order).toEqual(['busy:true', 'flush', 'restore', 'app-refresh', 'busy:false'])
+  })
+
+  it('云恢复后 App 重载失败：仍解除遮罩并显示错误，不弹成功提示', async () => {
+    api.githubStatus.mockResolvedValue(bound)
+    api.syncListSnapshots.mockResolvedValue([
+      { sha: 'abc1234def5678', shortSha: 'abc1234', message: '便笺同步：2 条', dateMs: Date.now() - 3_600_000 },
+    ])
+    api.syncRestoreSnapshot.mockResolvedValue({
+      backupPath: 'C:/data/pre.nbbackup',
+      noteCount: 2,
+      commit: 'new1',
+      message: '已从历史版本恢复：2 条便笺（abc1234）',
+    })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const busy = vi.fn()
+    const onRestoreRefresh = vi.fn().mockRejectedValue(new Error('刷新界面失败'))
+    const { toasts } = renderSection(vi.fn().mockResolvedValue(undefined), busy, onRestoreRefresh)
+
+    fireEvent.click(await screen.findByRole('button', { name: '从云端恢复…' }))
+    const item = await screen.findByText(/abc1234 · 便笺同步：2 条/)
+    fireEvent.click(item.closest('button')!)
+
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('刷新界面失败'))
+    expect(busy.mock.calls).toEqual([[true], [false]])
+    expect(toasts).toHaveLength(0)
   })
 
   it('退出登录在底部，点击后回到登录按钮', async () => {

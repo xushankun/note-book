@@ -113,12 +113,22 @@ pub(crate) fn pretty<T: Serialize>(v: &T) -> AppResult<String> {
 
 type Rank = (i64, String, u8, String);
 
+/// 同步字段的确定性完整序列化，作为平局时的最终 tie-break。
+///
+/// 结构体字段顺序固定，serde_json 输出因此是确定的。必须覆盖全部同步字段：
+/// 若只比正文，同毫秒同设备（备份恢复/手工修过快照后可能出现）但颜色、置顶、
+/// 时间戳等不同的两条会各自保留本地版本，merge(A,B) 与 merge(B,A) 结果不同，
+/// 两台设备永远收敛不到一起。
+fn rank_payload<T: Serialize>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+}
+
 fn note_rank(n: &SyncNote) -> Rank {
-    (n.modified_at, n.device_id.clone(), 0, n.content.clone())
+    (n.modified_at, n.device_id.clone(), 0, rank_payload(n))
 }
 
 fn tomb_rank(t: &SyncTombstone) -> Rank {
-    (t.purged_at, t.device_id.clone(), 1, String::new())
+    (t.purged_at, t.device_id.clone(), 1, rank_payload(t))
 }
 
 enum Winner {
@@ -144,7 +154,8 @@ impl Winner {
 /// 合并便笺与墓碑。
 ///
 /// 便笺与墓碑在同一个 id 空间里比较（墓碑也占一个 id）：
-/// 时间晚者胜；同时间按设备 id、是否墓碑、正文的字典序决出唯一胜者。
+/// 时间晚者胜；同时间按设备 id、是否墓碑、全部同步字段的确定性序列化字典序
+/// 决出唯一胜者，保证交换律。
 /// 先决出胜者再丢弃过期墓碑 —— 反过来做会让更老的便笺复活。
 pub fn merge_notes(local: &NotesFile, remote: &NotesFile, now: i64) -> NotesFile {
     let mut map: BTreeMap<String, Winner> = BTreeMap::new();
@@ -1205,6 +1216,51 @@ mod tests {
         let m2 = merge_notes(&a, &c, 1000);
         assert_eq!(m2.notes[0].content, "bbb", "同设备同时间按正文确定性地取大");
         assert_eq!(merge_notes(&c, &a, 1000), m2);
+    }
+
+    #[test]
+    fn metadata_only_ties_are_commutative() {
+        // 同毫秒、同设备、同正文，只有元数据字段不同（备份恢复/手工修快照可能
+        // 造出）。tie-break 若不覆盖这些字段，merge(A,B) 保留 A 的本地版本、
+        // merge(B,A) 保留 B 的，两台设备永远收敛不到一起。
+        let base = note("n1", "same body", 100, "da");
+        let mut variants: Vec<(&str, SyncNote)> = Vec::new();
+        let mut color = base.clone();
+        color.color = Some("blue".into());
+        variants.push(("color", color));
+        let mut pinned = base.clone();
+        pinned.pinned = true;
+        variants.push(("pinned", pinned));
+        let mut created = base.clone();
+        created.created_at = 999;
+        variants.push(("created_at", created));
+        let mut updated = base.clone();
+        updated.updated_at = 999;
+        variants.push(("updated_at", updated));
+        let mut deleted = base.clone();
+        deleted.deleted_at = Some(500);
+        variants.push(("deleted_at", deleted));
+        let mut content = base.clone();
+        content.content = "other body".into();
+        variants.push(("content", content));
+        let mut modified = base.clone();
+        modified.modified_at = 101;
+        let a = notes_file(vec![base], vec![]);
+        for (field, variant) in variants {
+            let b = notes_file(vec![variant], vec![]);
+            let ab = merge_notes(&a, &b, 1000);
+            let ba = merge_notes(&b, &a, 1000);
+            assert_eq!(ab, ba, "仅 {field} 不同的平局合并必须可交换");
+            assert_eq!(ab.notes.len(), 1, "同一 id 只能留下一条（{field}）");
+            assert_eq!(merge_notes(&ab, &b, 1000), ab, "合并结果必须幂等（{field}）");
+            assert_eq!(merge_notes(&ab, &a, 1000), ab, "合并结果必须幂等（{field}）");
+        }
+        // 修改时间不同走正常 LWW，不受 tie-break 影响。
+        let newer = notes_file(vec![modified], vec![]);
+        let ab = merge_notes(&a, &newer, 1000);
+        let ba = merge_notes(&newer, &a, 1000);
+        assert_eq!(ab, ba);
+        assert_eq!(ab.notes[0].modified_at, 101, "时间晚者胜");
     }
 
     #[test]

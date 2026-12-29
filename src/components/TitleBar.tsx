@@ -12,7 +12,15 @@ import {
   IconRestoreDown,
 } from './icons'
 
-export function TitleBar() {
+interface Props {
+  /**
+   * 关闭到托盘。由 App 注入统一实现（先落盘再隐藏）；不传时退回仅隐藏，
+   * 保持标题栏可独立渲染（fatal 页与测试都依赖这个入口）。
+   */
+  onClose?: () => void | Promise<void>
+}
+
+export function TitleBar({ onClose }: Props = {}) {
   const [maxed, setMaxed] = useState(false)
   const win = getCurrentWindow()
 
@@ -111,9 +119,12 @@ export function TitleBar() {
         <button
           className="win-btn close"
           title="关闭到托盘"
-          // 走命令而不是 win.hide()：只有后端能通知贴纸「主窗不在了」。
-          // 直接 hide 会让贴纸永远停在只读态（WebView2 隐藏时不发 visibilitychange）。
-          onClick={() => void api.hideMainWindow()}
+          // App 注入的 onClose 会先 flush 再 hide；没有注入时退回后端命令。
+          // 无论哪条都必须走 hide_main_window：直接 win.hide() 会让贴纸永远停在只读态。
+          onClick={() => {
+            if (onClose) void onClose()
+            else void api.hideMainWindow()
+          }}
         >
           <IconClose />
         </button>

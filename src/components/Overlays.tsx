@@ -243,14 +243,50 @@ interface ConfirmProps {
 }
 
 export function Confirm({ title, body, ok, cancel = '取消', danger, onOk, onCancel }: ConfirmProps) {
+  const okRef = useRef<HTMLButtonElement>(null)
+  const cancelRef = useRef<HTMLButtonElement>(null)
+
+  // 打开即把焦点放在安全按钮上：危险操作默认落在「取消」，避免一次回车就永久删除。
+  useEffect(() => {
+    const target = danger ? cancelRef.current : okRef.current
+    target?.focus()
+  }, [danger])
+
+  /* 只接管 Esc 与 Tab，Enter 交给聚焦按钮的原生行为。
+   *
+   * 用 window 捕获阶段而不是 document 冒泡：外层 Drawer 也在 document 冒泡阶段
+   * 监听 Esc，只有先一步拦下并 stopPropagation，确认框里的 Esc 才不会连带关掉
+   * 抽屉；焦点即使短暂落在弹层外，Tab 仍能拉回安全按钮形成焦点陷阱。
+   * 这里刻意不处理 Enter —— 旧实现在 document 上无条件 Enter=确定，
+   * 会让「焦点不在确定按钮上」的一次回车直接执行不可逆操作。 */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCancel()
-      if (e.key === 'Enter') onOk()
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        onCancel()
+        return
+      }
+      if (e.key !== 'Tab') return
+      const focusables = [cancelRef.current, okRef.current].filter(
+        (b): b is HTMLButtonElement => b !== null,
+      )
+      if (focusables.length === 0) return
+      const current = focusables.indexOf(document.activeElement as HTMLButtonElement)
+      const next = e.shiftKey
+        ? current <= 0
+          ? focusables.length - 1
+          : current - 1
+        : current === -1 || current >= focusables.length - 1
+          ? 0
+          : current + 1
+      e.preventDefault()
+      focusables[next]?.focus()
     }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [onOk, onCancel])
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [onCancel])
 
   return (
     <div className="confirm-mask" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
@@ -258,10 +294,10 @@ export function Confirm({ title, body, ok, cancel = '取消', danger, onOk, onCa
         <div className="ct">{title}</div>
         {body && <div className="cb">{body}</div>}
         <div className="cf">
-          <button className="btn ghost" onClick={onCancel}>
+          <button ref={cancelRef} className="btn ghost" onClick={onCancel}>
             {cancel}
           </button>
-          <button className={`btn${danger ? ' primary' : ''}`} onClick={onOk}>
+          <button ref={okRef} className={`btn${danger ? ' primary' : ''}`} onClick={onOk}>
             {ok}
           </button>
         </div>

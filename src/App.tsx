@@ -7,11 +7,12 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { api } from './lib/api'
 import { perfMark } from './lib/perf'
 import {
+  EVENT_HIDE_REQUESTED,
   EVENT_NOTE_CHANGED,
   EVENT_OPEN_NOTE,
   EVENT_SYNC_DONE,
 } from './types'
-import type { ColorKey } from './types'
+import type { ColorKey, SyncDone } from './types'
 import { useStore } from './hooks/useStore'
 import { useAutosave } from './hooks/useAutosave'
 import { useActiveNoteSync } from './hooks/useActiveNoteSync'
@@ -64,8 +65,8 @@ export default function App() {
 
   const currentId = state.current?.id ?? null
   const autosave = useAutosave(store, currentId)
-  // 右键菜单改色：改的是当前条时要回读正文，否则工具栏颜色点会停在旧值。
-  const applyColor = useNoteColor(store, currentId)
+  // 右键菜单改色：改的是当前条时先落盘，再只 patch 颜色，避免回读覆盖脏草稿。
+  const applyColor = useNoteColor(store, currentId, autosave.flush)
 
   /* ---------- 正文同步 ---------- */
   useEffect(() => {
@@ -261,67 +262,74 @@ export default function App() {
     }
   }, [actions])
 
-  /* ---------- 同步完成 → 刷新界面 ----------
+  /* ---------- 同步/云恢复后 → 刷新界面 ----------
    *
-   * 后端同步会合并远端改动并落库，然后广播 sync://done。
-   * - 设置可能被远端改过（主题/字号），先重拉，setSettings 后 useStore 的
-   *   effect 会自动重新应用外观；
+   * 普通同步（sync://done）与云端恢复共用这一份刷新逻辑：
+   * - 当前便笺被另一台设备删除时先处理 removedIds：有未落盘草稿就另存为新便笺，
+   *   否则丢弃 pending 并清空编辑区（否则旧 id 会让后续保存一直失败）；
+   * - 设置可能被远端/快照改过（主题/字号），重拉并 setSettings；
    * - 列表总是重拉；
-   * - 当前便笺只有在编辑器没有未落盘输入时才重载：有 pending 输入时
-   *   用户刚打的字更新，等自动保存写回后下一次同步会把它们推上去。
+   * - 普通同步时，当前便笺只有在编辑器没有未落盘输入时才重载，避免冲掉用户
+   *   刚打的字；云恢复时整库已被快照覆盖，会带 forceReloadCurrent 丢弃残留
+   *   pending 并强制重载，绝不能让旧草稿写回新库。
+   *   sync://done 会显式带 settingsChanged；云恢复直接传 true，因为设置也被覆盖。
    *
-   * 用 ref 取最新值：监听只订阅一次，不必因为搜索词或当前便笺变化反复解绑重绑。
+   * 用 ref 取最新值：监听只订阅一次，且云恢复回调也能读到最新 currentId。
    */
   const latestRef = useRef({ currentId, actions, autosave, draft: draftRef.current })
   latestRef.current = { currentId, actions, autosave, draft: draftRef.current }
+  const refreshAfterSync = useCallback(
+    async (payload: {
+      settingsChanged?: boolean
+      removedIds?: string[]
+      /** 云恢复会整库覆盖：无论编辑器是否还有残留脏标记都强制重载当前条。 */
+      forceReloadCurrent?: boolean
+    } = {}) => {
+      const { currentId: id, actions: act, autosave: save, draft: draftText } = latestRef.current
+      try {
+        const removed = id != null && (payload.removedIds ?? []).includes(id)
+        if (removed) {
+          // 当前便笺被另一台设备删除（或墓碑生效）。
+          // 如果编辑器里有未落盘内容，不能让它反复 flush 不存在的 id 而把所有操作卡住：
+          // 内容还是用户的，另存为一条新便笺再放弃旧 pending，之后照常同步。
+          if (save.isDirty() && draftText.trim() !== '') {
+            const revived = await api.createNote(draftText, null, true)
+            save.discard()
+            act.setCurrent(revived)
+            act.toast('已保留未保存的修改', '原便笺已在其它设备删除，未落盘的正文已另存为新便笺')
+          } else {
+            save.discard()
+            act.setCurrent(null)
+          }
+        }
+        // 云恢复前已经 flush 过；若遮罩生效的瞬间仍残留 pending，也不能让它写回新库。
+        if (payload.forceReloadCurrent && id && !removed) save.discard()
+        if (payload.settingsChanged !== false) {
+          const settings = await api.getSettings()
+          act.setSettings(settings)
+        }
+        await act.reload()
+        if (id && !removed && (payload.forceReloadCurrent || !save.isDirty())) {
+          const fresh = await api.getNote(id)
+          act.setCurrent(fresh)
+        }
+      } catch {
+        /* 刷新失败不打断：下一次保存或同步会再刷新 */
+      }
+    },
+    [],
+  )
   useEffect(() => {
     let alive = true
-    const un = listen<{ pulled: number; pushed: boolean; settingsChanged: boolean; removedIds?: string[] }>(
-      EVENT_SYNC_DONE,
-      (ev) => {
-        if (!alive) return
-        void (async () => {
-          const { currentId: id, actions: act, autosave: save, draft: draftText } = latestRef.current
-          try {
-            const removed = id != null && (ev.payload.removedIds ?? []).includes(id)
-            if (removed) {
-              // 当前便笺被另一台设备删除（或墓碑生效）。
-              // 如果编辑器里有未落盘内容，不能让它反复 flush 不存在的 id 而把所有操作卡住：
-              // 内容还是用户的，另存为一条新便笺再放弃旧 pending，之后照常同步。
-              if (save.isDirty() && draftText.trim() !== '') {
-                const revived = await api.createNote(draftText, null, true)
-                if (!alive) return
-                save.discard()
-                act.setCurrent(revived)
-                act.toast('已保留未保存的修改', '原便笺已在其它设备删除，未落盘的正文已另存为新便笺')
-              } else {
-                save.discard()
-                act.setCurrent(null)
-              }
-            }
-            if (ev.payload.settingsChanged) {
-              const settings = await api.getSettings()
-              if (!alive) return
-              act.setSettings(settings)
-            }
-            await act.reload()
-            if (!alive) return
-            if (id && !removed && !save.isDirty()) {
-              const fresh = await api.getNote(id)
-              if (!alive) return
-              act.setCurrent(fresh)
-            }
-          } catch {
-            /* 刷新失败不打断：下一次保存或同步会再刷新 */
-          }
-        })()
-      },
-    )
+    const un = listen<SyncDone>(EVENT_SYNC_DONE, (ev) => {
+      if (!alive) return
+      void refreshAfterSync(ev.payload)
+    })
     return () => {
       alive = false
       void un.then((f) => f())
     }
-  }, [])
+  }, [refreshAfterSync])
 
   /* ---------- 整库恢复后重新从数据库读取整个界面状态 ----------
    * 只刷新列表不够：备份里的设置与当前便笺正文也可能跟现在不同。
@@ -493,7 +501,9 @@ export default function App() {
       const intent = resolveHotkey(e, {
         selectionActive: selection.active,
         selectionCount: selection.count,
-        modalOpen: !!(capture || confirmDel || ctx || settingsOpen || trashOpen || cloudRestoring),
+        modalOpen: !!(
+          capture || confirmDel || bulkConfirm || ctx || settingsOpen || trashOpen || cloudRestoring
+        ),
         todosOpen,
         hasCurrent: !!currentId,
         tag: ae?.tagName ?? null,
@@ -557,7 +567,9 @@ export default function App() {
   }, [
     actions,
     autosave,
+    bulkConfirm,
     capture,
+    cloudRestoring,
     confirmDel,
     createNew,
     currentId,
@@ -577,34 +589,58 @@ export default function App() {
   const openCapture = useCallback(() => setCapture(true), [])
   useTrayEvents(store, autosave, openCapture)
 
-  /* ---------- 关窗前落盘 ----------
+  /* ---------- 关闭/隐藏到托盘前落盘 ----------
    * 窗口位置/尺寸的持久化由 Rust 侧 on_window_event 负责（客户区口径），
-   * 前端不再重复上报，避免两个写入口互相覆盖。 */
+   * 前端不再重复上报，避免两个写入口互相覆盖。
+   *
+   * 三条入口共用这一条路径：标题栏 ×、窗口关闭请求（onCloseRequested）、
+   * Rust 托盘左键/全局热键发来的 app://hide-requested。先确认内容已落盘，
+   * 失败就保持窗口可见并提示 —— 绝不能让窗口消失让用户以为已经保存。 */
+  const closeToTray = useCallback(async () => {
+    let saved = false
+    try {
+      saved = await autosave.flush()
+    } catch {
+      saved = false
+    }
+    if (!saved) {
+      actions.toast('已取消关闭', '当前内容还没写进磁盘，请稍后重试')
+      return
+    }
+    // 走命令而不是 win.hide()：隐藏之后要让贴纸知道「主窗不在了」。
+    // 直接 hide 的话，WebView2 不会触发 visibilitychange，
+    // 贴纸会永远停在「主窗正在编辑」的只读态。见 api.hideMainWindow 的注释。
+    await api.hideMainWindow()
+  }, [actions, autosave])
+
   useEffect(() => {
     const win = getCurrentWindow()
     const un = win.onCloseRequested(async (e) => {
       e.preventDefault()
-      // 收进托盘前没落盘：别让窗口消失，那会让用户以为已经安全保存。
-      // 磁盘满这类问题应当当场看见；托盘退出那条路另有自己的闸门。
-      if (!(await autosave.flush())) {
-        actions.toast('已取消关闭', '当前内容还没写进磁盘，请稍后重试')
-        return
-      }
-      // 走命令而不是 win.hide()：隐藏之后要让贴纸知道「主窗不在了」。
-      // 直接 hide 的话，WebView2 不会触发 visibilitychange，
-      // 贴纸会永远停在「主窗正在编辑」的只读态。见 api.hideMainWindow 的注释。
-      await api.hideMainWindow()
+      await closeToTray()
     })
     return () => {
       void un.then((f) => f())
     }
-  }, [actions, autosave])
+  }, [closeToTray])
+
+  // Rust 把托盘左键/全局热键的隐藏改成发事件：同样先落盘再隐藏。
+  useEffect(() => {
+    let alive = true
+    const un = listen(EVENT_HIDE_REQUESTED, () => {
+      if (alive) void closeToTray()
+    })
+    return () => {
+      alive = false
+      void un.then((f) => f())
+    }
+  }, [closeToTray])
 
   /* ---------- 渲染 ---------- */
   if (state.fatal) {
     return (
       <div className="app" style={{ gridTemplateColumns: '1fr', gridTemplateRows: '34px 1fr' }}>
-        <TitleBar />
+        <TitleBar onClose={closeToTray} />
         <div style={{ display: 'grid', placeItems: 'center', padding: 40 }}>
           <div style={{ maxWidth: 460 }}>
             <div style={{ fontSize: 15, marginBottom: 8 }}>应用没能启动</div>
@@ -637,13 +673,14 @@ export default function App() {
     onRequestDelete: (id, title) => setConfirmDel({ id, title }),
     close: () => setCtx(null),
     saveAs: saveDialog,
+    flush: autosave.flush,
   })
 
   const ctxItems = ctx ? buildCtxItems(ctx) : []
 
   return (
     <div className="app">
-      <TitleBar />
+      <TitleBar onClose={closeToTray} />
 
       <Sidebar
         store={store}
@@ -703,6 +740,10 @@ export default function App() {
           onRestored={() => void actions.reload()}
           onAfterRestore={afterRestore}
           onCloudRestoreBusy={setCloudRestoring}
+          // 云恢复覆盖整库：等 App 按恢复后的库强制重载当前便笺与设置，再解除遮罩。
+          onRestoreRefresh={() =>
+            refreshAfterSync({ settingsChanged: true, forceReloadCurrent: true })
+          }
         />
       )}
 

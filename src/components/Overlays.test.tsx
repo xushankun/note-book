@@ -47,11 +47,65 @@ describe('Confirm 确认框', () => {
     expect(onCancel).toHaveBeenCalledTimes(1)
   })
 
-  it('Esc 取消', () => {
+  it('打开即聚焦安全按钮：普通确认聚焦确定，危险操作聚焦取消', () => {
+    const plain = render(<Confirm {...base} onOk={vi.fn()} onCancel={vi.fn()} />)
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '删除' }))
+    plain.unmount()
+
+    render(<Confirm {...base} danger onOk={vi.fn()} onCancel={vi.fn()} />)
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '取消' }))
+  })
+
+  it('Tab 在确认框按钮间循环，Shift+Tab 反向循环', () => {
+    render(<Confirm {...base} onOk={vi.fn()} onCancel={vi.fn()} />)
+    const cancel = screen.getByRole('button', { name: '取消' })
+    const ok = screen.getByRole('button', { name: '删除' })
+    expect(document.activeElement).toBe(ok)
+
+    fireEvent.keyDown(document.activeElement!, { key: 'Tab' })
+    expect(document.activeElement).toBe(cancel)
+    fireEvent.keyDown(document.activeElement!, { key: 'Tab' })
+    expect(document.activeElement).toBe(ok)
+    fireEvent.keyDown(document.activeElement!, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(cancel)
+  })
+
+  it('危险确认从取消按钮 Shift+Tab 能反向循环到确定按钮', () => {
+    render(<Confirm {...base} danger onOk={vi.fn()} onCancel={vi.fn()} />)
+    const cancel = screen.getByRole('button', { name: '取消' })
+    const ok = screen.getByRole('button', { name: '删除' })
+    expect(document.activeElement).toBe(cancel)
+
+    fireEvent.keyDown(cancel, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(ok)
+    fireEvent.keyDown(ok, { key: 'Tab' })
+    expect(document.activeElement).toBe(cancel)
+  })
+
+  it('Esc 取消，并阻止冒泡不关外层 Drawer', () => {
     const onCancel = vi.fn()
-    render(<Confirm {...base} onOk={vi.fn()} onCancel={onCancel} />)
+    const onDrawerClose = vi.fn()
+    render(
+      <Drawer title="回收站" onClose={onDrawerClose}>
+        <Confirm {...base} danger onOk={vi.fn()} onCancel={onCancel} />
+      </Drawer>,
+    )
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(onCancel).toHaveBeenCalledTimes(1)
+    expect(onDrawerClose).not.toHaveBeenCalled()
+  })
+
+  it('Esc 直接在 document 上派发时也不会连带关闭外层 Drawer', () => {
+    const onCancel = vi.fn()
+    const onDrawerClose = vi.fn()
+    render(
+      <Drawer title="回收站" onClose={onDrawerClose}>
+        <Confirm {...base} danger onOk={vi.fn()} onCancel={onCancel} />
+      </Drawer>,
+    )
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(onCancel).toHaveBeenCalledTimes(1)
+    expect(onDrawerClose).not.toHaveBeenCalled()
   })
 
   it('点遮罩取消，点内容区不取消', () => {
@@ -81,12 +135,20 @@ describe('Confirm 确认框', () => {
     expect(plain.container.querySelector('.cf .btn.primary')).toBeNull()
   })
 
-  it('Enter 会触发确定', () => {
-    // 注意：这意味着「永久删除」也能被 Enter 触发。行为如此，先钉住，
-    // 若要改成「危险操作禁用 Enter」需同时改这里和 TrashDrawer 的用例。
+  it('Enter 不再由 document 无条件触发确定，交给原生按钮 click', () => {
+    // 旧实现在 document 上监听 Enter=确定：焦点滑走后一次回车就会直接执行
+    // 不可逆操作。现在只保留按钮原生行为，点击（或浏览器里按钮聚焦时回车）
+    // 才会触发 onOk。
     const onOk = vi.fn()
-    render(<Confirm {...base} onOk={onOk} onCancel={vi.fn()} />)
+    const onCancel = vi.fn()
+    render(<Confirm {...base} danger onOk={onOk} onCancel={onCancel} />)
+    fireEvent.keyDown(document.activeElement!, { key: 'Enter' })
     fireEvent.keyDown(document, { key: 'Enter' })
+    expect(onOk).not.toHaveBeenCalled()
+    expect(onCancel).not.toHaveBeenCalled()
+
+    // jsdom 不会把 keydown 自动合成 click；按钮点击仍照常执行确定。
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
     expect(onOk).toHaveBeenCalledTimes(1)
   })
 

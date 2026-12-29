@@ -1,5 +1,8 @@
 //! 对前端暴露的命令层。这一层只做参数转换与状态加锁，业务逻辑在 core/。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::core::db::Db;
@@ -645,20 +648,64 @@ pub fn set_active_note(app: AppHandle, state: State<'_, AppState>, note_id: Opti
 /// 进程要退出。三处各写一遍加锁 + 广播，迟早会漏掉广播那一行 ——
 /// 而漏掉的表现是「贴纸永远只读」，从日志上完全看不出来。
 pub(crate) fn set_active_note_inner(app: &AppHandle, state: &AppState, note_id: Option<String>) {
-    {
-        let Ok(mut active) = state.active_note.lock() else {
+    match commit_active_note(&state.active_note, &state.active_note_epoch, note_id.clone()) {
+        Some(true) => {
+            // 广播出去，让贴纸窗重新判断自己的只读态
+            let _ = app.emit(EVENT_ACTIVE_CHANGED, serde_json::json!({ "noteId": note_id }));
+        }
+        Some(false) => {}
+        None => {
             // 锁中毒时按「没人看」处理：宁可让贴纸可写一次（行级读改写本身是
             // 原子的，最坏是一次多余的勾选），也不要把它永久锁死。
             let _ = app.emit(EVENT_ACTIVE_CHANGED, serde_json::json!({ "noteId": null }));
-            return;
-        };
-        if *active == note_id {
-            return;
         }
-        *active = note_id.clone();
     }
-    // 广播出去，让贴纸窗重新判断自己的只读态
-    let _ = app.emit(EVENT_ACTIVE_CHANGED, serde_json::json!({ "noteId": note_id }));
+}
+
+/// 更新 `active_note` 并在锁内递增代际。返回 `Some(值是否变化)`；锁中毒返回 `None`。
+///
+/// 代际每次调用都递增，哪怕值没变：同一条便笺被重新声明（例如主窗隐藏后
+/// 又聚焦回来）也必须让旧的 2 秒兜底失效，否则它会把这声重新声明当成
+/// 「前端已经处理过」而误解锁贴纸。
+pub(crate) fn commit_active_note(
+    active: &Mutex<Option<String>>,
+    epoch: &AtomicU64,
+    note_id: Option<String>,
+) -> Option<bool> {
+    let Ok(mut guard) = active.lock() else {
+        epoch.fetch_add(1, Ordering::SeqCst);
+        return None;
+    };
+    epoch.fetch_add(1, Ordering::SeqCst);
+    if *guard == note_id {
+        return Some(false);
+    }
+    *guard = note_id;
+    Some(true)
+}
+
+/// 隐藏主窗 2 秒后的兜底清理：只有代际仍等于隐藏时捕获的值才清空。
+///
+/// 代际比较与清空都在 `active_note` 锁内完成；`commit_active_note` 在同一把
+/// 锁内递增代际，所以不存在「定时器刚比较完 → 用户重新聚焦声明 → 定时器
+/// 继续清空」的竞态窗口。返回是否真的清空（决定要不要广播）。
+pub(crate) fn expire_active_note(active: &Mutex<Option<String>>, epoch: &AtomicU64, expected: u64) -> bool {
+    let Ok(mut guard) = active.lock() else { return false };
+    if epoch.load(Ordering::SeqCst) != expected {
+        return false;
+    }
+    if guard.is_none() {
+        return false;
+    }
+    *guard = None;
+    true
+}
+
+/// 供托盘隐藏后的 2 秒兜底调用：期间没有新的 `active_note` 声明才解锁贴纸。
+pub(crate) fn expire_active_note_fallback(app: &AppHandle, state: &AppState, epoch: u64) {
+    if expire_active_note(&state.active_note, &state.active_note_epoch, epoch) {
+        let _ = app.emit(EVENT_ACTIVE_CHANGED, serde_json::json!({ "noteId": null }));
+    }
 }
 
 /// 贴纸窗「在主窗打开这条」。
@@ -955,9 +1002,17 @@ fn token_required() -> Result<String, String> {
         .ok_or_else(|| "还没有登录 GitHub".to_string())
 }
 
+/// 推进登录代际并返回新值。发起与取消都要调用：旧线程回来时代际对不上就必须放弃。
+pub(crate) fn bump_login_epoch(epoch: &AtomicU64) -> u64 {
+    epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+}
+
 /// 当前内存里的 pending 是否还是这一次登录（后台轮询据此判断是否已被取消/替换）。
-fn is_current_pending(app: &AppHandle, device_code: &str) -> bool {
+fn is_current_pending(app: &AppHandle, device_code: &str, epoch: u64) -> bool {
     let state = app.state::<AppState>();
+    if state.login_epoch.load(Ordering::SeqCst) != epoch {
+        return false;
+    }
     state
         .pending_auth
         .lock()
@@ -966,19 +1021,84 @@ fn is_current_pending(app: &AppHandle, device_code: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn clear_pending(app: &AppHandle, device_code: &str) -> bool {
-    let state = app.state::<AppState>();
-    let Ok(mut slot) = state.pending_auth.lock() else {
-        return false;
+/// 在 pending 槽上完成一次原子「提交」：槽里必须仍是本次设备码，且登录代际
+/// 未被取消/重登推前；条件满足时清空槽位并在锁内执行 `commit`。
+///
+/// 为什么 `commit` 必须在锁里：只做「先查后写」的话，取消可以在检查通过之后、
+/// `save_token` 之前插进来，旧线程仍会把已取消的登录写成已授权。锁内完成
+/// 让取消与提交严格二选一；返回 `None` 表示这次登录已经作废，调用方必须
+/// 直接放弃（不写 token、不改 sync_state.user、不发事件、不 bootstrap）。
+pub(crate) fn with_login_claim<R>(
+    slot: &Mutex<Option<crate::core::github::PendingAuth>>,
+    epoch: &AtomicU64,
+    device_code: &str,
+    expected_epoch: u64,
+    commit: impl FnOnce() -> R,
+) -> Option<R> {
+    let Ok(mut pending) = slot.lock() else {
+        return None;
     };
-    let same = slot
+    if epoch.load(Ordering::SeqCst) != expected_epoch {
+        return None;
+    }
+    let same = pending
         .as_ref()
         .map(|p| p.device_code == device_code)
         .unwrap_or(false);
-    if same {
-        *slot = None;
+    if !same {
+        return None;
     }
-    same
+    *pending = None;
+    Some(commit())
+}
+
+/// 安装新 pending：只有代际仍是本次登录时才写入，避免网络请求期间用户取消
+/// 或重新发起后，旧响应把槽位占回去。返回是否安装成功。
+pub(crate) fn install_pending_if_epoch(
+    slot: &Mutex<Option<crate::core::github::PendingAuth>>,
+    epoch: &AtomicU64,
+    expected_epoch: u64,
+    pending: crate::core::github::PendingAuth,
+) -> bool {
+    let Ok(mut guard) = slot.lock() else {
+        return false;
+    };
+    if epoch.load(Ordering::SeqCst) != expected_epoch {
+        return false;
+    }
+    *guard = Some(pending);
+    true
+}
+
+/// 发起失败时清掉可能残留的旧 pending：只在代际仍属于本次尝试时才清，
+/// 否则槽位已经归取消后的状态或新登录管。
+pub(crate) fn clear_pending_for_epoch(
+    slot: &Mutex<Option<crate::core::github::PendingAuth>>,
+    epoch: &AtomicU64,
+    expected_epoch: u64,
+) -> bool {
+    let Ok(mut guard) = slot.lock() else {
+        return false;
+    };
+    if epoch.load(Ordering::SeqCst) != expected_epoch {
+        return false;
+    }
+    *guard = None;
+    true
+}
+
+/// 被轮询线程用于终态清理：只有槽位仍是本次设备码且代际未变才清空并返回 true，
+/// 调用方据此决定是否广播 expired/denied/error，旧线程不能干扰新登录。
+fn clear_pending(app: &AppHandle, device_code: &str, epoch: u64) -> bool {
+    let state = app.state::<AppState>();
+    with_login_claim(
+        &state.pending_auth,
+        &state.login_epoch,
+        device_code,
+        epoch,
+        || (),
+    )
+    .is_some()
 }
 
 /// 自动把设备码写进剪贴板并打开浏览器。
@@ -1018,13 +1138,27 @@ pub async fn github_login_start(
         "还没有配置 GitHub OAuth App 的 client_id。请先注册 OAuth App（勾选 Enable Device Flow）并在上方填入"
             .to_string()
     })?;
+    // 每次发起都推进代际，且放在网络请求之前：上一次还在等设备码/轮询的线程
+    // 据此知道自己已过期；用户在这次请求返回前取消，也能让它作废。
+    let epoch = bump_login_epoch(&state.login_epoch);
     let cid2 = cid.clone();
-    let dc = tauri::async_runtime::spawn_blocking(move || {
+    let polled = tauri::async_runtime::spawn_blocking(move || {
         crate::core::github::Github::new().device_code_start(&cid2)
     })
-    .await
-    .map_err(|e| format!("登录任务失败：{e}"))?
-    .map_err(|e| e.to_string())?;
+    .await;
+    let dc = match polled {
+        Ok(Ok(dc)) => dc,
+        Ok(Err(e)) => {
+            // 网络失败不能把上一次的 pending 留在槽里：它的轮询线程已被新代际
+            // 作废，不清掉设置页会一直挂着一个没人轮询的设备码。
+            clear_pending_for_epoch(&state.pending_auth, &state.login_epoch, epoch);
+            return Err(e.to_string());
+        }
+        Err(e) => {
+            clear_pending_for_epoch(&state.pending_auth, &state.login_epoch, epoch);
+            return Err(format!("登录任务失败：{e}"));
+        }
+    };
 
     let now = chrono::Utc::now().timestamp_millis();
     let pending = crate::core::github::PendingAuth {
@@ -1036,19 +1170,15 @@ pub async fn github_login_start(
         interval: dc.interval.max(5),
         expires_at: now + dc.expires_in * 1000,
     };
-    {
-        let mut slot = state
-            .pending_auth
-            .lock()
-            .map_err(|e| format!("登录状态锁不可用：{e}"))?;
-        *slot = Some(pending.clone());
+    if !install_pending_if_epoch(&state.pending_auth, &state.login_epoch, epoch, pending.clone()) {
+        // 请求期间用户已取消或又发起了新登录：旧响应不能再弹浏览器、起轮询。
+        return Err("登录已取消或被新的登录取代".into());
     }
     let _ = crate::core::clipboard::set_text(&pending.user_code);
     open_login_page(&pending);
 
     let handle = app.clone();
-    let thread_pending = pending.clone();
-    std::thread::spawn(move || poll_login_blocking(handle, thread_pending));
+    std::thread::spawn(move || poll_login_blocking(handle, pending, epoch));
 
     Ok(crate::model::DeviceLogin {
         user_code: dc.user_code,
@@ -1059,18 +1189,18 @@ pub async fn github_login_start(
 }
 
 /// 后台轮询设备流，直到授权成功 / 过期 / 拒绝 / 被取消。
-/// 每次 sleep 之后先确认内存里的 pending 还是自己，避免旧线程覆盖新一次登录。
-fn poll_login_blocking(app: AppHandle, pending: crate::core::github::PendingAuth) {
+/// 每次 sleep 之后先确认内存里的 pending 还是自己且代际未变，避免旧线程覆盖新一次登录。
+fn poll_login_blocking(app: AppHandle, pending: crate::core::github::PendingAuth, epoch: u64) {
     use crate::core::github::{Github, TokenPoll};
     let mut interval = pending.interval.max(5);
     loop {
         std::thread::sleep(std::time::Duration::from_secs(interval as u64));
-        if !is_current_pending(&app, &pending.device_code) {
+        if !is_current_pending(&app, &pending.device_code, epoch) {
             return;
         }
         let now = chrono::Utc::now().timestamp_millis();
         if now > pending.expires_at {
-            if clear_pending(&app, &pending.device_code) {
+            if clear_pending(&app, &pending.device_code, epoch) {
                 let _ = app.emit(EVENT_GITHUB_LOGIN, serde_json::json!({ "status": "expired" }));
             }
             return;
@@ -1081,19 +1211,19 @@ fn poll_login_blocking(app: AppHandle, pending: crate::core::github::PendingAuth
                 interval = next.max(5);
             }
             Ok(TokenPoll::Expired) => {
-                if clear_pending(&app, &pending.device_code) {
+                if clear_pending(&app, &pending.device_code, epoch) {
                     let _ = app.emit(EVENT_GITHUB_LOGIN, serde_json::json!({ "status": "expired" }));
                 }
                 return;
             }
             Ok(TokenPoll::Denied) => {
-                if clear_pending(&app, &pending.device_code) {
+                if clear_pending(&app, &pending.device_code, epoch) {
                     let _ = app.emit(EVENT_GITHUB_LOGIN, serde_json::json!({ "status": "denied" }));
                 }
                 return;
             }
             Ok(TokenPoll::Error(message)) => {
-                if clear_pending(&app, &pending.device_code) {
+                if clear_pending(&app, &pending.device_code, epoch) {
                     let _ = app.emit(
                         EVENT_GITHUB_LOGIN,
                         serde_json::json!({ "status": "error", "message": message }),
@@ -1113,33 +1243,47 @@ fn poll_login_blocking(app: AppHandle, pending: crate::core::github::PendingAuth
                 }
                 match user_res {
                     Ok(user) => {
-                        if let Err(e) = crate::core::secret::save_token(&token) {
-                            if clear_pending(&app, &pending.device_code) {
+                        // 网络返回后先做原子提交：用户可能已在轮询或 get_user 的两次
+                        // 重试期间点了取消/重新登录。只有 pending 仍是本次设备码且
+                        // 代际未变时才写 token、改 sync_state.user、广播 authorized；
+                        // 否则整个放弃，不碰任何持久状态，也不 bootstrap。
+                        let state = app.state::<AppState>();
+                        let committed = with_login_claim(
+                            &state.pending_auth,
+                            &state.login_epoch,
+                            &pending.device_code,
+                            epoch,
+                            || -> Result<(), String> {
+                                crate::core::secret::save_token(&token)?;
+                                if let Ok(db) = state.db.lock() {
+                                    let mut st = db.sync_state();
+                                    st.user = Some(user.clone());
+                                    let _ = db.save_sync_state(&st);
+                                }
+                                Ok(())
+                            },
+                        );
+                        match committed {
+                            // 已取消/被新登录取代：不写 token、不改 user、不发事件、不 bootstrap。
+                            None => {}
+                            Some(Err(e)) => {
                                 let _ = app.emit(
                                     EVENT_GITHUB_LOGIN,
-                                    serde_json::json!({ "status": "error", "message": e.to_string() }),
+                                    serde_json::json!({ "status": "error", "message": e }),
                                 );
                             }
-                            return;
+                            Some(Ok(())) => {
+                                let _ = app.emit(
+                                    EVENT_GITHUB_LOGIN,
+                                    serde_json::json!({ "status": "authorized", "user": user }),
+                                );
+                                // 授权后自动走完剩下的路：没有仓库就绑定/新建默认私有仓库，再首次同步
+                                bootstrap_after_login(&app, &token, &user.login);
+                            }
                         }
-                        {
-                            let state = app.state::<AppState>();
-                            if let Ok(db) = state.db.lock() {
-                                let mut st = db.sync_state();
-                                st.user = Some(user.clone());
-                                let _ = db.save_sync_state(&st);
-                            };
-                        }
-                        clear_pending(&app, &pending.device_code);
-                        let _ = app.emit(
-                            EVENT_GITHUB_LOGIN,
-                            serde_json::json!({ "status": "authorized", "user": user }),
-                        );
-                        // 授权后自动走完剩下的路：没有仓库就绑定/新建默认私有仓库，再首次同步
-                        bootstrap_after_login(&app, &token, &user.login);
                     }
                     Err(e) => {
-                        if clear_pending(&app, &pending.device_code) {
+                        if clear_pending(&app, &pending.device_code, epoch) {
                             let _ = app.emit(
                                 EVENT_GITHUB_LOGIN,
                                 serde_json::json!({ "status": "error", "message": e.to_string() }),
@@ -1230,19 +1374,28 @@ pub fn github_login_cancel(state: State<'_, AppState>) -> Result<(), String> {
         .lock()
         .map_err(|e| format!("登录状态锁不可用：{e}"))?;
     *slot = None;
+    // 取消必须同时推进代际：仅清空槽位挡不住已经拿到 token、正处在
+    // get_user 重试或准备 save_token 的旧线程（见 with_login_claim）。
+    let _ = bump_login_epoch(&state.login_epoch);
     Ok(())
 }
 
 /// 设置页挂载时读一次：登录态、绑定仓库、上次同步结果。
 #[tauri::command]
 pub fn github_status(state: State<'_, AppState>) -> Result<crate::model::SyncStatus, String> {
-    let db = state.db.lock().map_err(db_lock_err)?;
-    let st = db.sync_state();
+    // 先在短作用域里取完库状态并释放 db 锁，再去锁 pending_auth。
+    // 授权提交线程会持 pending_auth 锁写 sync_state；这里若在持 db 锁时
+    // 等 pending_auth，会与它构成 ABBA 死锁。
+    let (st, note_count) = {
+        let db = state.db.lock().map_err(db_lock_err)?;
+        let st = db.sync_state();
+        let note_count = db.app_info().map(|i| i.note_count).unwrap_or(0);
+        (st, note_count)
+    };
     let token = crate::core::secret::load_token().ok().flatten();
     let logged_in = token.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false)
         && st.user.is_some();
     let configured = crate::core::github::client_id(st.client_id.as_deref()).is_some();
-    let note_count = db.app_info().map(|i| i.note_count).unwrap_or(0);
     let pending = state.pending_auth.lock().ok().and_then(|slot| {
         slot.as_ref().map(|p| crate::model::PendingLogin {
             user_code: p.user_code.clone(),
@@ -1272,10 +1425,17 @@ pub fn github_status(state: State<'_, AppState>) -> Result<crate::model::SyncSta
 /// 退出登录：只删本地凭据与绑定，本地便笺一条不动。
 #[tauri::command]
 pub fn github_logout(state: State<'_, AppState>) -> Result<(), String> {
-    crate::core::secret::delete_token().map_err(|e| e.to_string())?;
-    if let Ok(mut slot) = state.pending_auth.lock() {
+    // 先作废进行中的登录（清 pending + 推进代际），再删 token：
+    // 顺序反了的话，轮询线程可能刚好在删 token 之后完成提交，把登录态又写回来。
+    {
+        let mut slot = state
+            .pending_auth
+            .lock()
+            .map_err(|e| format!("登录状态锁不可用：{e}"))?;
         *slot = None;
+        let _ = bump_login_epoch(&state.login_epoch);
     }
+    crate::core::secret::delete_token().map_err(|e| e.to_string())?;
     let db = state.db.lock().map_err(db_lock_err)?;
     let mut st = db.sync_state();
     st.user = None;
