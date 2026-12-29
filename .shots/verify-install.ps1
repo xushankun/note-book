@@ -70,7 +70,8 @@ function Invoke-Setup {
     for ($i = 0; $i -lt 20 -and (Get-TestAppProcs $exe); $i++) { Start-Sleep -Milliseconds 250; Stop-TestApp $exe }
     Start-Sleep -Milliseconds 300
     $ver = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
-    Write-Output ("$Label 安装完成：$exe（ProductVersion=$ver）")
+    # 日志不能走成功输出流：函数返回值会被调用方当路径用，混入日志会变成数组。
+    Write-Host ("$Label 安装完成：$exe（ProductVersion=$ver）")
     return $exe
 }
 
