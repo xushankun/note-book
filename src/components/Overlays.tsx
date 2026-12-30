@@ -1,6 +1,6 @@
 /** 通用弹层件：右键菜单、确认框、Toast、撤销条、抽屉。 */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import type { ColorKey } from '../types'
 import { COLORS, COLOR_LABEL } from '../types'
 import {
@@ -245,6 +245,18 @@ interface ConfirmProps {
 export function Confirm({ title, body, ok, cancel = '取消', danger, onOk, onCancel }: ConfirmProps) {
   const okRef = useRef<HTMLButtonElement>(null)
   const cancelRef = useRef<HTMLButtonElement>(null)
+  /** 打开前的触发焦点；卸载时归还，否则键盘用户会被丢到 body 上。 */
+  const restoreRef = useRef<Element | null>(null)
+
+  // 记录与归还单独一个 effect：danger 变化只影响初始聚焦目标，不该重录触发元素。
+  useEffect(() => {
+    restoreRef.current = document.activeElement
+    return () => {
+      const el = restoreRef.current as HTMLElement | null
+      // 触发元素可能随列表刷新/弹层一起卸载；仍连接才能安全归还。
+      if (el && el.isConnected && typeof el.focus === 'function') el.focus()
+    }
+  }, [])
 
   // 打开即把焦点放在安全按钮上：危险操作默认落在「取消」，避免一次回车就永久删除。
   useEffect(() => {
@@ -282,6 +294,8 @@ export function Confirm({ title, body, ok, cancel = '取消', danger, onOk, onCa
           ? 0
           : current + 1
       e.preventDefault()
+      // 阻止事件再走到外层 Drawer 的焦点陷阱，否则两套循环会互相抢焦点。
+      e.stopPropagation()
       focusables[next]?.focus()
     }
     window.addEventListener('keydown', onKey, true)
@@ -369,9 +383,54 @@ interface DrawerProps {
 }
 
 export function Drawer({ title, onClose, children, footer }: DrawerProps) {
+  const titleId = useId()
+  const rootRef = useRef<HTMLDivElement>(null)
+  const closeRef = useRef<HTMLButtonElement>(null)
+  const restoreRef = useRef<Element | null>(null)
+
+  // 打开记录触发焦点并聚焦首个安全控件（关闭按钮）；关闭/卸载时归还。
+  useEffect(() => {
+    restoreRef.current = document.activeElement
+    const root = rootRef.current
+    const active = document.activeElement
+    // 子层（例如同时挂载的 Confirm）的 effect 会先跑并聚焦自己的安全按钮；
+    // 焦点已经在抽屉内部时不要再抢回关闭按钮。
+    if (!root || !active || !root.contains(active)) closeRef.current?.focus()
+    return () => {
+      const el = restoreRef.current as HTMLElement | null
+      if (el && el.isConnected && typeof el.focus === 'function') el.focus()
+    }
+  }, [])
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
+      // 嵌套 Confirm 已在 window 捕获阶段 preventDefault / stopPropagation，
+      // 外层不能再处理同一个 Esc/Tab，否则会误关抽屉或抢走焦点。
+      if (e.defaultPrevented) return
+      if (e.key === 'Escape') {
+        onClose()
+        return
+      }
+      if (e.key !== 'Tab') return
+      const root = rootRef.current
+      if (!root) return
+      const focusables = Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => el.tabIndex >= 0 && el.getAttribute('aria-hidden') !== 'true')
+      if (focusables.length === 0) return
+      const active = document.activeElement
+      const current = active ? focusables.indexOf(active as HTMLElement) : -1
+      const next = e.shiftKey
+        ? current <= 0
+          ? focusables.length - 1
+          : current - 1
+        : current === -1 || current >= focusables.length - 1
+          ? 0
+          : current + 1
+      e.preventDefault()
+      focusables[next]?.focus()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
@@ -380,10 +439,16 @@ export function Drawer({ title, onClose, children, footer }: DrawerProps) {
   return (
     <>
       <div className="modal-mask" onMouseDown={onClose} />
-      <div className="drawer" role="dialog" aria-label={title}>
+      <div
+        ref={rootRef}
+        className="drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+      >
         <div className="drawer-head">
-          <span className="h">{title}</span>
-          <button className="icon-btn" onClick={onClose} title="关闭">
+          <span className="h" id={titleId}>{title}</span>
+          <button ref={closeRef} className="icon-btn" onClick={onClose} title="关闭">
             <IconX size={ICON.sm} />
           </button>
         </div>

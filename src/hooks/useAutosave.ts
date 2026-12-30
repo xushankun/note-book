@@ -5,7 +5,7 @@
  *  - 清空正文按普通保存处理；空白便笺只在切走时由调用方清理
  */
 
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { api } from '../lib/api'
 import {
   DEBOUNCE_MS,
@@ -38,6 +38,12 @@ export interface Autosave {
 
 export function useAutosave(store: Store, noteId: string | null): Autosave {
   const { actions } = store
+  /* actions 的身份会随查询条件变化（useStore 的 actions 依赖 reload）；
+   * 但保存回调不应该跟着换身份 —— 否则 App 里依赖 autosave 的关窗/隐藏
+   * 监听会每次查询都重挂一遍，中间的空窗会丢事件。这里用 ref 取最新 actions，
+   * 让 flush/onChange 等回调在组件生命周期内保持稳定。 */
+  const actionsRef = useRef(actions)
+  actionsRef.current = actions
   const timer = useRef<number | null>(null)
   const dirty = useRef(false)
   /** 待落盘内容与便笺 id 绑定，防串稿。逻辑见 lib/autosave.ts */
@@ -83,11 +89,11 @@ export function useAutosave(store: Store, noteId: string | null): Autosave {
               if (changed) {
                 // 只有当前正在看这条时才回填 UI，否则会覆盖用户已经切过去的新便笺
                 if (shouldPatchCurrent(idRef.current, job.id)) {
-                  actions.patchCurrent({ content: job.content, updatedAt: Date.now() })
+                  actionsRef.current.patchCurrent({ content: job.content, updatedAt: Date.now() })
                 }
-                void actions.reload()
+                void actionsRef.current.reload()
               }
-              actions.saveState('saved', null, Date.now())
+              actionsRef.current.saveState('saved', null, Date.now())
               ok = true
               break
             } catch (e) {
@@ -97,7 +103,7 @@ export function useAutosave(store: Store, noteId: string | null): Autosave {
                   pending.current.restore(job)
                   dirty.current = true
                 }
-                actions.saveState('fail', String(e))
+                actionsRef.current.saveState('fail', String(e))
                 break
               }
               await new Promise((r) => setTimeout(r, retryDelay(attempt)))
@@ -129,19 +135,19 @@ export function useAutosave(store: Store, noteId: string | null): Autosave {
       // 只在还是自己这一轮时清掉：空队列的轮次可能在 await 恢复前就被下一轮覆盖
       if (running.current === round) running.current = null
     }
-  }, [actions])
+  }, [])
 
   const onChange = useCallback(
     (content: string) => {
       if (!pending.current.push(idRef.current, content)) return
       dirty.current = true
-      actions.saveState('saving')
+      actionsRef.current.saveState('saving')
       clearTimer()
       timer.current = window.setTimeout(() => {
         void doSave().catch(() => {})
       }, DEBOUNCE_MS)
     },
-    [actions, doSave],
+    [doSave],
   )
 
   const flush = useCallback(async (): Promise<boolean> => {
@@ -197,5 +203,6 @@ export function useAutosave(store: Store, noteId: string | null): Autosave {
     }
   }, [doSave])
 
-  return { onChange, flush, isDirty, discard }
+  // 返回对象同样要稳定：App 的 closeToTray/tray 事件依赖它，不能每次渲染都换。
+  return useMemo(() => ({ onChange, flush, isDirty, discard }), [onChange, flush, isDirty, discard])
 }

@@ -15,6 +15,7 @@ mod tray;
 #[cfg(test)]
 mod commands_test;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 use tauri::{Manager, WindowEvent};
@@ -30,6 +31,14 @@ use crate::core::db::Db;
 /// 不区分的话，退出应用会把所有贴纸记录清空 —— 用户下次开机会发现
 /// 自己贴的便笺全没了，而且没有任何提示。
 pub static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 前端是否已经挂好关闭/隐藏事件监听并上报就绪（`frontend_ready` 命令置 true）。
+///
+/// 在此之前后端不能只发 `app://hide-requested` 或只 `prevent_close`：事件没有
+/// 接收者，用户点 ×、点托盘或按热键看起来完全没反应。未就绪时两条隐藏路径都
+/// 由后端直接 `hide_main_window` 兜底；就绪后仍走「前端 flush 成功 → hide」的
+/// 握手，保留落盘失败时不关窗的闸门（见 tray::hide_main_window 的注释）。
+pub static FRONTEND_READY: AtomicBool = AtomicBool::new(false);
 
 /// 全局应用状态。数据库连接放在 Mutex 里，
 /// 因为 rusqlite::Connection 不是 Sync，且写操作需要串行化。
@@ -81,6 +90,10 @@ pub struct AppState {
     pub login_epoch: std::sync::atomic::AtomicU64,
     /// 同一时刻只允许一次同步：并发同步会互相覆盖远端提交。
     pub sync_running: std::sync::atomic::AtomicBool,
+    /// 更新下载的单飞标记：并发下载会争抢同一份 pending 与安装包缓存。
+    pub update_downloading: std::sync::atomic::AtomicBool,
+    /// 更新安装的单飞标记：重复点击会拉起多个安装器，或与下载并发改缓存。
+    pub update_installing: std::sync::atomic::AtomicBool,
 }
 
 /// 单实例 + 托盘 + 关窗隐藏 + 窗口尺寸持久化。
@@ -134,6 +147,8 @@ pub fn run() {
                 pending_auth: Mutex::new(None),
                 login_epoch: std::sync::atomic::AtomicU64::new(0),
                 sync_running: std::sync::atomic::AtomicBool::new(false),
+                update_downloading: std::sync::atomic::AtomicBool::new(false),
+                update_installing: std::sync::atomic::AtomicBool::new(false),
             });
 
             // 清掉「已经装过」的更新缓存。
@@ -205,10 +220,16 @@ pub fn run() {
                     match crate::core::window_policy::close_action(window.label()) {
                         crate::core::window_policy::CloseAction::Hide => {
                             api.prevent_close();
-                            // 这里只阻止默认销毁，不直接隐藏：正文在 React state 里，
+                            // 前端监听还没就绪时，prevent_close 之后没人会来 hide，
+                            // 用户点 × 会表现为「关不掉」：这里直接走 hide_main_window
+                            // 兜底（贴纸解锁、WAL checkpoint 都在里面）。
+                            // 就绪后则只阻止默认销毁，不直接隐藏：正文在 React state 里，
                             // 后端没有可落盘的内容。Tauri 会同时发 tauri://close-requested，
                             // 前端 onCloseRequested 统一做「flush 成功 → hide_main_window」；
                             // 后端抢先 hide 会绕过失败时不关窗的闸门，也打乱贴纸解锁顺序。
+                            if !crate::FRONTEND_READY.load(std::sync::atomic::Ordering::SeqCst) {
+                                crate::tray::hide_main_window(window.app_handle());
+                            }
                         }
                         crate::core::window_policy::CloseAction::Destroy => {
                             // 先补写几何（节流可能漏掉最后一次拖动），

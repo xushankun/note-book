@@ -24,6 +24,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -274,24 +275,50 @@ pub fn clear_pending(data_dir: &Path) -> AppResult<()> {
     Ok(())
 }
 
-/// 清掉除「当前待安装版本」以外的旧安装包。
+/// 清掉除「当前待安装版本」以外的旧安装包，以及所有残留的 `.part`。
 ///
-/// 每次下载新版本前调用。不做的话，用户连着跳过三个版本，
+/// 新包提交成功之后与启动清理时调用。不做的话，用户连着跳过三个版本，
 /// updates/ 下就堆了三个 2MB 的 exe，而且没人会去清。
+///
+/// `.part` 只可能是崩溃 / 断电 / 强杀留下的半成品：正常下载要么由 `PartGuard`
+/// 删掉，要么 commit 转正；且更新下载有单飞锁、提交后才会走到这里，因此可以
+/// 无条件清掉全部 `.part`，不必按版本区分。
 pub fn prune_old(data_dir: &Path, keep_version: Option<&str>) {
     let dir = updates_dir(data_dir);
     let Ok(entries) = fs::read_dir(&dir) else { return };
     let keep = keep_version.map(installer_name);
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        if !name.ends_with(".exe") {
+        let is_part = name.ends_with(".part");
+        if !name.ends_with(".exe") && !is_part {
             continue;
         }
-        if Some(name.as_str()) == keep.as_deref() {
+        // 待安装的正式 exe 要保留；`.part` 是临时文件，一律清理。
+        if !is_part && Some(name.as_str()) == keep.as_deref() {
             continue;
         }
         let _ = fs::remove_file(e.path());
     }
+}
+
+/// 新安装包下载完成后的提交顺序：先写 pending.json，成功后才清理旧包。
+///
+/// 为什么必须先 `save_pending` 再 `prune_old`：`prune_old(dir, Some(新版本))`
+/// 会删掉除新版本以外的全部 `.exe`，其中就包括旧 `pending.json` 正指着的那个
+/// 安装包。反过来先 prune 后 save，一旦 save 失败（磁盘满、pending.json 被
+/// 占用等），旧记录还在、旧安装包却已被删，用户原本「已就绪、可立即安装」的
+/// 更新被弄坏，只能重新下载。
+///
+/// `pending.notes` 在这里一并写入；返回最终落盘的 pending 供前端使用。
+pub fn commit_downloaded(
+    data_dir: &Path,
+    mut pending: PendingUpdate,
+    notes: String,
+) -> AppResult<PendingUpdate> {
+    pending.notes = notes;
+    save_pending(data_dir, &pending)?;
+    prune_old(data_dir, Some(&pending.version));
+    Ok(pending)
 }
 
 /// 安装包文件名。与 CI 产出的资产名一致，便于人工对照。
@@ -631,6 +658,56 @@ pub fn check(current: &str, data_dir: &Path) -> AppResult<UpdateCheck> {
 
 // ---------- 下载 ----------
 
+/// 更新下载 / 安装的忙标记守卫：把 `AtomicBool` 从 false 原子地抢到 true，
+/// Drop 时复位。
+///
+/// 与 `sync::SyncRunGuard` 同一个 RAII 思路：`download_update` / `install_update`
+/// 里有多个 `?` 与 `spawn_blocking` 失败分支，靠手写复位迟早漏一条；守卫保证
+/// 正常返回、提前报错、panic 展开都会释放，用户不会卡在「正在下载」点不动。
+pub struct UpdateBusyGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> UpdateBusyGuard<'a> {
+    pub fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        if flag.swap(true, Ordering::SeqCst) {
+            None
+        } else {
+            Some(Self { flag })
+        }
+    }
+}
+
+impl Drop for UpdateBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 进程内 `.part` 序号：与 pid、纳秒时间戳一起保证同版本重试 / 多进程不撞名。
+static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 生成本次下载专用的 `.part` 路径。
+///
+/// 为什么不能固定叫 `<安装包>.part`：上次异常退出残留的同名 `.part` 会被新下载
+/// 直接截断覆盖；若两次下载并发（或旧进程未退干净），后结束的那个还可能把
+/// 另一份临时文件当成自己的删掉。带 pid + 时间 + 序号的唯一名让 `PartGuard`
+/// 只清理自己创建的文件，残留交给 `prune_old` 统一扫。
+fn unique_part_path(dir: &Path, version: &str) -> PathBuf {
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dir.join(format!(
+        "{}.{}.{}.{}.part",
+        installer_name(version),
+        std::process::id(),
+        nanos,
+        seq
+    ))
+}
+
 /// 下载中的临时文件；不显式转正，析构时就被删掉。
 ///
 /// 原来「失败不留半成品」是靠每个失败分支手写一遍 `remove_file` —— 五处。
@@ -691,8 +768,9 @@ pub fn download(
     let name = installer_name(version);
     let final_path = dir.join(&name);
     // 临时文件由 PartGuard 托管：任何一步失败（含以后的第 N 步）它在析构时
-    // 自动删掉，不需要每个分支记得写 remove_file。
-    let part = PartGuard::new(dir.join(format!("{name}.part")));
+    // 自动删掉，不需要每个分支记得写 remove_file。路径带唯一后缀，不与
+    // 残留或并发的 `.part` 撞名。
+    let part = PartGuard::new(unique_part_path(&dir, version));
 
     // 下载**不设**总时限：慢网下大包本来就该慢慢下，
     // 设总时限等于惩罚网速慢的用户。只防「连不上」与「连上了不吐数据」。
@@ -715,7 +793,7 @@ pub fn download(
         .unwrap_or(size);
 
     let mut reader = res.body_mut().as_reader();
-    // create 会截断上次残留的同名 .part，不需要先 remove
+    // 路径是本次下载独占的，create 不会碰到别人的临时文件。
     let mut out = fs::File::create(part.path())?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut written: u64 = 0;
@@ -1286,6 +1364,28 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// 崩溃/强杀留下的 `.part` 也要被 prune 清掉；待安装的正式包不能误删。
+    #[test]
+    fn prune_old_cleans_part_files_and_keeps_target() {
+        let dir = tmp_dir("prune_part");
+        let ud = updates_dir(&dir);
+        fs::create_dir_all(&ud).unwrap();
+        let keep = ud.join(installer_name("0.1.2"));
+        let stale_part = ud.join("note-book_0.1.3_x64-setup.exe.123.456.0.part");
+        fs::write(&keep, b"keep").unwrap();
+        fs::write(&stale_part, b"partial").unwrap();
+        fs::write(ud.join("stray.part"), b"partial").unwrap();
+        fs::write(ud.join("pending.json"), b"{}").unwrap();
+
+        prune_old(&dir, Some("0.1.2"));
+
+        assert!(keep.exists(), "待安装的正式包必须保留");
+        assert!(!stale_part.exists(), "带唯一后缀的残留 .part 必须清理");
+        assert!(!ud.join("stray.part").exists(), "任意残留 .part 都应清理");
+        assert!(ud.join("pending.json").exists(), "非安装包/临时文件不能误删");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // ---------- 升级后清理残留缓存 ----------
 
     /// 造一个「已下载待安装」的现场，返回 (dir, installer 路径)。
@@ -1305,6 +1405,69 @@ mod tests {
         };
         save_pending(dir, &p).unwrap();
         installer
+    }
+
+    /// 新包提交顺序：先让新 pending 生效，再清旧包和残留 `.part`。
+    #[test]
+    fn commit_downloaded_switches_pending_then_prunes_old_and_parts() {
+        let dir = tmp_dir("commit_ok");
+        let old_installer = seed_pending(&dir, "0.1.4");
+        let ud = updates_dir(&dir);
+        let new_installer = ud.join(installer_name("0.1.5"));
+        let new_bytes = b"new-installer";
+        fs::write(&new_installer, new_bytes).unwrap();
+        let stale_part = ud.join("note-book_0.1.5_x64-setup.exe.999.1.0.part");
+        fs::write(&stale_part, b"partial").unwrap();
+
+        let p = PendingUpdate {
+            version: "0.1.5".into(),
+            installer: new_installer.display().to_string(),
+            size: new_bytes.len() as u64,
+            sha256: None,
+            notes: String::new(),
+            downloaded_at: 0,
+            signature: None,
+        };
+        let saved = commit_downloaded(&dir, p, "更新说明".into()).unwrap();
+        assert_eq!(saved.notes, "更新说明");
+
+        let got = load_pending(&dir).expect("新 pending 应已生效");
+        assert_eq!(got.version, "0.1.5");
+        assert_eq!(got.notes, "更新说明");
+        assert!(new_installer.exists());
+        assert!(!old_installer.exists(), "新 pending 提交成功后才清理旧包");
+        assert!(!stale_part.exists(), "提交时应顺手清理残留 .part");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// save_pending 失败时旧 pending 与旧安装包必须原封不动，否则用户原本
+    /// 已就绪、能立即安装的更新会被弄坏（见 commit_downloaded 的注释）。
+    #[test]
+    fn commit_downloaded_keeps_old_pending_when_save_fails() {
+        let dir = tmp_dir("commit_fail");
+        let old_installer = seed_pending(&dir, "0.1.4");
+        let new_installer = updates_dir(&dir).join(installer_name("0.1.5"));
+        let new_bytes = b"new-installer";
+        fs::write(&new_installer, new_bytes).unwrap();
+        let p = PendingUpdate {
+            version: "0.1.5".into(),
+            installer: new_installer.display().to_string(),
+            size: new_bytes.len() as u64,
+            sha256: None,
+            notes: String::new(),
+            downloaded_at: 0,
+            signature: None,
+        };
+        // 把 save_pending 的临时文件路径占成目录，让 fs::write 必然失败。
+        fs::create_dir_all(pending_path(&dir).with_extension("json.tmp")).unwrap();
+
+        let err = commit_downloaded(&dir, p, "notes".into()).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        let still = load_pending(&dir).expect("save 失败时旧 pending 必须仍可读");
+        assert_eq!(still.version, "0.1.4");
+        assert!(old_installer.exists(), "save 失败时绝不能先删旧安装包");
+        assert!(new_installer.exists(), "新包留待启动清理，不能在这里误删");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 核心回归：升级到 v0.1.4 后重启，v0.1.4 自己的安装包必须被清掉。
@@ -1412,6 +1575,45 @@ mod tests {
         assert!(dest.exists(), "commit 之后应转正");
         assert!(!tmp.exists(), "转正后不该留下 .part");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 每次下载的 `.part` 必须唯一，且仍以 `.part` 结尾（供 prune 识别）。
+    #[test]
+    fn unique_part_paths_do_not_collide_and_end_with_part() {
+        let dir = PathBuf::from("updates");
+        let a = unique_part_path(&dir, "0.1.2");
+        let b = unique_part_path(&dir, "0.1.2");
+        assert_ne!(a, b, "同一版本连续下载不能复用同一个临时文件");
+        assert_eq!(b.extension().and_then(|e| e.to_str()), Some("part"));
+        let name = a.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            name.starts_with("note-book_0.1.2_x64-setup.exe."),
+            "文件名应保留安装包名便于排查，实际：{name}"
+        );
+    }
+
+    /// 更新忙标记只允许一个持有者；任何退出路径（Drop / panic 展开）都要释放。
+    #[test]
+    fn update_busy_guard_is_single_flight_and_releases_on_drop_or_panic() {
+        let flag = AtomicBool::new(false);
+        let first = UpdateBusyGuard::try_acquire(&flag).expect("首个应拿到");
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(UpdateBusyGuard::try_acquire(&flag).is_none(), "忙时不能重入");
+        assert!(flag.load(Ordering::SeqCst), "失败的抢锁不能清掉别人的标记");
+        drop(first);
+        assert!(!flag.load(Ordering::SeqCst), "Drop 后必须释放");
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = UpdateBusyGuard::try_acquire(&flag).expect("应能再次拿到");
+            panic!("模拟下载中途失败");
+        }));
+        assert!(panicked.is_err());
+        assert!(!flag.load(Ordering::SeqCst), "panic 后标志不能卡在 true");
+
+        let again = UpdateBusyGuard::try_acquire(&flag).expect("释放后应能再次获取");
+        assert!(flag.load(Ordering::SeqCst));
+        drop(again);
+        assert!(!flag.load(Ordering::SeqCst));
     }
 
     /// 可重试判定不许读错误文案。

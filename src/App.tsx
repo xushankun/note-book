@@ -12,7 +12,7 @@ import {
   EVENT_OPEN_NOTE,
   EVENT_SYNC_DONE,
 } from './types'
-import type { ColorKey, SyncDone } from './types'
+import type { ColorKey, Note, SyncDone } from './types'
 import { useStore } from './hooks/useStore'
 import { useAutosave } from './hooks/useAutosave'
 import { useActiveNoteSync } from './hooks/useActiveNoteSync'
@@ -51,6 +51,10 @@ export default function App() {
   const [todosOpen, setTodosOpen] = useState(false)
   /** 云端恢复进行中：锁住编辑器和快捷键，避免恢复覆盖窗口里继续打字。 */
   const [cloudRestoring, setCloudRestoring] = useState(false)
+  /* frontendReady 要等关闭/隐藏监听注册落地后再调：Rust 在此之前对关窗/隐藏
+   * 只能走兜底路径。这两个状态在下面监听 effect 的 Promise 落地后置 true。 */
+  const [closeListenerReady, setCloseListenerReady] = useState(false)
+  const [hideListenerReady, setHideListenerReady] = useState(false)
   const [ctx, setCtx] = useState<{ id: string; x: number; y: number } | null>(null)
   const [confirmDel, setConfirmDel] = useState<{ id: string; title: string } | null>(null)
 
@@ -76,7 +80,7 @@ export default function App() {
 
   /* ---------- 首屏就绪后显示窗口 ---------- */
   useEffect(() => {
-    if (state.loading) return
+    if (state.loading || !closeListenerReady || !hideListenerReady) return
     const t = setTimeout(() => {
       // 打点放在 frontendReady 之前：这一步之后窗口才会显示，
       // 所以它就是「界面可用」的时间点。
@@ -84,7 +88,7 @@ export default function App() {
       void api.frontendReady().catch(() => {})
     }, 40)
     return () => clearTimeout(t)
-  }, [state.loading])
+  }, [state.loading, closeListenerReady, hideListenerReady])
 
   /* ---------- 让编辑区跟随列表 ----------
    * 若当前打开的便笺已不在列表结果里，编辑区还停在旧便笺会让用户以为
@@ -264,57 +268,132 @@ export default function App() {
 
   /* ---------- 同步/云恢复后 → 刷新界面 ----------
    *
-   * 普通同步（sync://done）与云端恢复共用这一份刷新逻辑：
+   * 普通同步（sync://done）与云端恢复共用同一份刷新逻辑：
    * - 当前便笺被另一台设备删除时先处理 removedIds：有未落盘草稿就另存为新便笺，
    *   否则丢弃 pending 并清空编辑区（否则旧 id 会让后续保存一直失败）；
    * - 设置可能被远端/快照改过（主题/字号），重拉并 setSettings；
-   * - 列表总是重拉；
-   * - 普通同步时，当前便笺只有在编辑器没有未落盘输入时才重载，避免冲掉用户
-   *   刚打的字；云恢复时整库已被快照覆盖，会带 forceReloadCurrent 丢弃残留
-   *   pending 并强制重载，绝不能让旧草稿写回新库。
-   *   sync://done 会显式带 settingsChanged；云恢复直接传 true，因为设置也被覆盖。
+   * - 列表总是重读；当前便笺只有在列表里仍存在、且编辑器没有未落盘输入时才重载，
+   *   避免冲掉用户刚打的字；云恢复时整库已被快照覆盖，会带 forceReloadCurrent 丢弃
+   *   残留 pending 并强制重载，绝不能让旧草稿写回新库；
+   * - 云恢复通过 throwOnError 走会抛错的路径：SyncSection 据此显示错误、不弹成功提示。
+   *   失败时先 discard + 清空编辑区，保证旧草稿不会再被保存回新库。
    *
-   * 用 ref 取最新值：监听只订阅一次，且云恢复回调也能读到最新 currentId。
+   * 刷新后直接用 setNotes（会推进 useStore 的请求序号）落列表，不再走会吞掉
+   * listNotes 错误的 actions.reload：恢复失败必须让 SyncSection 看见错误；同时
+   * 作废恢复前还在飞的旧列表响应，避免迟到的旧列表把当前便笺带偏。
+   *
+   * 用 ref 取最新值：监听只订阅一次，且云恢复回调也能读到最新 currentId/筛选条件。
    */
-  const latestRef = useRef({ currentId, actions, autosave, draft: draftRef.current })
-  latestRef.current = { currentId, actions, autosave, draft: draftRef.current }
+  const latestRef = useRef({
+    currentId,
+    actions,
+    autosave,
+    draft: draftRef.current,
+    query: state.query,
+    filterColor: state.filterColor,
+  })
+  latestRef.current = {
+    currentId,
+    actions,
+    autosave,
+    draft: draftRef.current,
+    query: state.query,
+    filterColor: state.filterColor,
+  }
   const refreshAfterSync = useCallback(
-    async (payload: {
-      settingsChanged?: boolean
-      removedIds?: string[]
-      /** 云恢复会整库覆盖：无论编辑器是否还有残留脏标记都强制重载当前条。 */
-      forceReloadCurrent?: boolean
-    } = {}) => {
-      const { currentId: id, actions: act, autosave: save, draft: draftText } = latestRef.current
+    async (
+      payload: {
+        settingsChanged?: boolean
+        removedIds?: string[]
+        /** 云恢复会整库覆盖：无论编辑器是否还有残留脏标记都强制重载当前条。 */
+        forceReloadCurrent?: boolean
+        /** 云恢复由 SyncSection await 并显示错误：失败必须向上抛，不能在 App 吞掉。 */
+        throwOnError?: boolean
+      } = {},
+    ) => {
+      const {
+        currentId: id,
+        actions: act,
+        autosave: save,
+        draft: draftText,
+        query,
+        filterColor,
+      } = latestRef.current
+      const removed = id != null && (payload.removedIds ?? []).includes(id)
+      /** 当前条被删除但编辑器里有未落盘内容时另存出来的新便笺。 */
+      let revived: Note | null = null
       try {
-        const removed = id != null && (payload.removedIds ?? []).includes(id)
         if (removed) {
           // 当前便笺被另一台设备删除（或墓碑生效）。
           // 如果编辑器里有未落盘内容，不能让它反复 flush 不存在的 id 而把所有操作卡住：
           // 内容还是用户的，另存为一条新便笺再放弃旧 pending，之后照常同步。
           if (save.isDirty() && draftText.trim() !== '') {
-            const revived = await api.createNote(draftText, null, true)
+            revived = await api.createNote(draftText, null, true)
             save.discard()
             act.setCurrent(revived)
             act.toast('已保留未保存的修改', '原便笺已在其它设备删除，未落盘的正文已另存为新便笺')
           } else {
             save.discard()
             act.setCurrent(null)
+            draftRef.current = ''
+            setDraft('')
           }
         }
         // 云恢复前已经 flush 过；若遮罩生效的瞬间仍残留 pending，也不能让它写回新库。
-        if (payload.forceReloadCurrent && id && !removed) save.discard()
+        // 不限定 id：当前条为空时也可能残留上一份 pending。
+        if (payload.forceReloadCurrent) save.discard()
         if (payload.settingsChanged !== false) {
           const settings = await api.getSettings()
           act.setSettings(settings)
         }
-        await act.reload()
-        if (id && !removed && (payload.forceReloadCurrent || !save.isDirty())) {
-          const fresh = await api.getNote(id)
-          act.setCurrent(fresh)
+        // 普通同步沿用原 reload 的失败提示，避免列表静默停在旧数据；
+        // 云恢复则原样抛给 SyncSection 显示错误（由它决定遮罩与提示）。
+        const notes = await api.listNotes(query, filterColor, false).catch((e) => {
+          if (!payload.throwOnError) act.toast('列表加载失败', String(e))
+          throw e
+        })
+        act.setNotes(notes)
+        if (removed) {
+          // 关键：刷新后不再补一个 setCurrent(null)。列表非空时应显式选中最新第一条
+          // （与自动跟随一致），否则它会和自动跟随异步选出的第一条互相覆盖，
+          // 最终停在列表有内容但编辑区空白的竞态里。
+          const keepRevived = revived != null && notes.some((n) => n.id === revived?.id)
+          if (!keepRevived) {
+            const target = notes[0]?.id ?? null
+            if (target) {
+              const fresh = await api.getNote(target)
+              act.setCurrent(fresh)
+            } else {
+              act.setCurrent(null)
+            }
+          }
+        } else {
+          const stillListed = id != null && notes.some((n) => n.id === id)
+          const shouldReloadCurrent =
+            payload.forceReloadCurrent || (id != null && !save.isDirty())
+          if (shouldReloadCurrent) {
+            // 当前 id 已不在恢复/同步后的列表里（或被筛选掉）时选最新第一条：
+            // 不能停在「列表有内容但编辑区空白」。
+            const target = stillListed ? id : notes[0]?.id ?? null
+            if (target) {
+              const fresh = await api.getNote(target)
+              act.setCurrent(fresh)
+            } else {
+              act.setCurrent(null)
+            }
+          }
         }
-      } catch {
-        /* 刷新失败不打断：下一次保存或同步会再刷新 */
+      } catch (e) {
+        if (payload.throwOnError) {
+          // 库已经恢复成功但界面刷新失败：旧草稿绝不能留到下一次自动保存写回新库。
+          // 先丢弃 pending 并清空编辑区，再把错误原样抛给 SyncSection 显示。
+          save.discard()
+          act.setCurrent(null)
+          draftRef.current = ''
+          setDraft('')
+          throw e
+        }
+        /* 普通同步刷新失败不打断：下一次保存或同步会再刷新 */
       }
     },
     [],
@@ -323,6 +402,9 @@ export default function App() {
     let alive = true
     const un = listen<SyncDone>(EVENT_SYNC_DONE, (ev) => {
       if (!alive) return
+      // 云恢复自己会 await onRestoreRefresh；这里再刷一次会让恢复重复刷新，
+      // 两次异步刷新还可能互相覆盖当前便笺。source:'restore' 只由 SyncSection 驱动。
+      if (ev.payload.source === 'restore') return
       void refreshAfterSync(ev.payload)
     })
     return () => {
@@ -613,28 +695,55 @@ export default function App() {
     await api.hideMainWindow()
   }, [actions, autosave])
 
+  /* 两个监听都只用 ref 取最新 closeToTray，effect 自身依赖 [] 只注册一次。
+   * 不能把 closeToTray 放进依赖：它依赖 actions/autosave，而 actions 随查询变化、
+   * autosave 对象也会随渲染更新；那样每敲一个字就会解绑再重绑，中间的空窗里
+   * 关窗/隐藏事件会丢，只能靠 Rust 兜底。 */
+  const closeToTrayRef = useRef(closeToTray)
+  closeToTrayRef.current = closeToTray
+
   useEffect(() => {
+    let alive = true
     const win = getCurrentWindow()
     const un = win.onCloseRequested(async (e) => {
       e.preventDefault()
-      await closeToTray()
+      await closeToTrayRef.current()
     })
+    // 注册 Promise 落地（无论成功失败）才算监听就绪：失败也不能让首屏永远不显示，
+    // Rust 在此之前对关闭/隐藏仍有兜底。
+    void Promise.resolve(un).then(
+      () => {
+        if (alive) setCloseListenerReady(true)
+      },
+      () => {
+        if (alive) setCloseListenerReady(true)
+      },
+    )
     return () => {
-      void un.then((f) => f())
+      alive = false
+      void Promise.resolve(un).then((f) => f()).catch(() => {})
     }
-  }, [closeToTray])
+  }, [])
 
   // Rust 把托盘左键/全局热键的隐藏改成发事件：同样先落盘再隐藏。
   useEffect(() => {
     let alive = true
     const un = listen(EVENT_HIDE_REQUESTED, () => {
-      if (alive) void closeToTray()
+      if (alive) void closeToTrayRef.current()
     })
+    void un.then(
+      () => {
+        if (alive) setHideListenerReady(true)
+      },
+      () => {
+        if (alive) setHideListenerReady(true)
+      },
+    )
     return () => {
       alive = false
-      void un.then((f) => f())
+      void un.then((f) => f()).catch(() => {})
     }
-  }, [closeToTray])
+  }, [])
 
   /* ---------- 渲染 ---------- */
   if (state.fatal) {
@@ -742,7 +851,11 @@ export default function App() {
           onCloudRestoreBusy={setCloudRestoring}
           // 云恢复覆盖整库：等 App 按恢复后的库强制重载当前便笺与设置，再解除遮罩。
           onRestoreRefresh={() =>
-            refreshAfterSync({ settingsChanged: true, forceReloadCurrent: true })
+            refreshAfterSync({
+              settingsChanged: true,
+              forceReloadCurrent: true,
+              throwOnError: true,
+            })
           }
         />
       )}

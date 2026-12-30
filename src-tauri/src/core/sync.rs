@@ -25,6 +25,20 @@ pub const SETTINGS_PATH: &str = "notes-book/settings.json";
 /// 墓碑保留 180 天，过期后清掉，否则墓碑表只增不减。
 /// 代价是离线超过 180 天的设备可能把已删便笺带回来 —— 个人便笺可接受。
 pub const TOMBSTONE_RETENTION_MS: i64 = 180 * 86_400_000;
+/// 同步 JSON（notes.json / settings.json）单文件字节上限。
+///
+/// GitHub blob 读取以 base64 返回，约膨胀 4/3。旧实现只有响应读取上限、没有推送上限，
+/// 结果 raw 超过约 15MiB 时 push 能成功，但之后任何设备拉取都会因为 base64 响应超限失败。
+/// 12MiB 保证「base64 + JSON 外壳 + GitHub 换行」仍远低于 `github::MAX_RESPONSE_BYTES`
+/// （24MiB），并给已推送的略超限旧文件留出读取余量。
+pub const MAX_SYNC_JSON_BYTES: usize = 12 * 1024 * 1024;
+/// 远端时间戳允许比本机快 24 小时：设备时钟可能不准，但太远的未来时间戳会在 LWW 里
+/// 永久压过所有正常修改，且会让墓碑长期无法过期。
+const MAX_CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1000;
+/// 设备 id 会参与 LWW tie-break 和同步文件体积；限制长度与字符集，避免脏数据/超大字段。
+/// 空字符串兼容早期快照（当时还没有 deviceId 字段）。
+const MAX_DEVICE_ID_LEN: usize = 128;
+const ALLOWED_NOTE_COLORS: [&str; 6] = ["yellow", "blue", "green", "pink", "orange", "purple"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -181,7 +195,12 @@ pub fn merge_notes(local: &NotesFile, remote: &NotesFile, now: i64) -> NotesFile
         match w {
             Winner::Note(n) => notes.push(n),
             Winner::Tomb(t) => {
-                if now - t.purged_at <= TOMBSTONE_RETENTION_MS {
+                // 远端/本地手改过的极端时间戳可能让 `now - purged_at` 溢出；
+                // 溢出时按「无法证明仍在保留期」处理（丢弃），绝不能让 panic 拖垮同步。
+                let keep = now
+                    .checked_sub(t.purged_at)
+                    .is_some_and(|age| age <= TOMBSTONE_RETENTION_MS);
+                if keep {
                     tombstones.push(t);
                 }
             }
@@ -374,6 +393,10 @@ impl RemoteState {
 }
 
 fn parse_notes_file(text: &str) -> Result<NotesFile, GhError> {
+    parse_notes_file_at(text, chrono::Utc::now().timestamp_millis())
+}
+
+fn parse_notes_file_at(text: &str, now: i64) -> Result<NotesFile, GhError> {
     let mut f: NotesFile = serde_json::from_str(text).map_err(|e| {
         GhError::Invalid(format!(
             "仓库里的 notes-book/notes.json 无法解析：{e}"
@@ -390,21 +413,88 @@ fn parse_notes_file(text: &str) -> Result<NotesFile, GhError> {
     // 超过保存上限的正文或带路径/控制字符的 id。id 会拼进贴纸窗口 label，
     // 超长正文会在下次本地保存时被拒，进而卡住。解析时统一拒绝。
     for n in &f.notes {
-        if !valid_sync_id(&n.id) {
-            return Err(GhError::Invalid(format!("notes.json 里有非法便笺 id：{:?}", n.id)));
-        }
-        if n.content.chars().count() > crate::core::db::MAX_CONTENT_CHARS {
-            return Err(GhError::Invalid(format!("notes.json 里的便笺 {} 超过字符上限", n.id)));
-        }
+        validate_remote_note(n, now)?;
     }
     for t in &f.tombstones {
-        if !valid_sync_id(&t.id) {
-            return Err(GhError::Invalid(format!("notes.json 里有非法墓碑 id：{:?}", t.id)));
-        }
+        validate_remote_tombstone(t, now)?;
     }
     f.notes.sort_by(|a, b| a.id.cmp(&b.id));
     f.tombstones.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(f)
+}
+
+/// 校验远端时间戳：非负，且不晚于当前时间 + 24 小时。
+/// i64::MIN/MAX 这类极值都必须拒绝，否则 LWW 排序和墓碑保留期（now - purged_at）会失真或溢出。
+fn check_timestamp(label: &str, ts: i64, now: i64) -> Result<(), GhError> {
+    let max = now.saturating_add(MAX_CLOCK_SKEW_MS);
+    if ts < 0 || ts > max {
+        return Err(GhError::Invalid(format!(
+            "{label} 时间戳非法（{ts}）：不能为负，也不能晚于当前时间 24 小时以上"
+        )));
+    }
+    Ok(())
+}
+
+/// 空 deviceId 兼容旧快照；非空时限制长度和字符集（与同步 id 同一套安全字符）。
+fn check_device_id(label: &str, id: &str) -> Result<(), GhError> {
+    if id.is_empty() {
+        return Ok(());
+    }
+    let valid = id.len() <= MAX_DEVICE_ID_LEN
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !valid {
+        return Err(GhError::Invalid(format!(
+            "{label} 的 deviceId 非法：最长 {MAX_DEVICE_ID_LEN} 个字符，且只能包含字母、数字、'-'、'_'、'.'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_remote_note(n: &SyncNote, now: i64) -> Result<(), GhError> {
+    if !valid_sync_id(&n.id) {
+        return Err(GhError::Invalid(format!("notes.json 里有非法便笺 id：{:?}", n.id)));
+    }
+    if n.content.chars().count() > crate::core::db::MAX_CONTENT_CHARS {
+        return Err(GhError::Invalid(format!("notes.json 里的便笺 {} 超过字符上限", n.id)));
+    }
+    if let Some(color) = n.color.as_deref() {
+        if !ALLOWED_NOTE_COLORS.contains(&color) {
+            let shown: String = color.chars().take(32).collect();
+            return Err(GhError::Invalid(format!(
+                "notes.json 里的便笺 {} 颜色非法：{shown:?}（只允许 yellow/blue/green/pink/orange/purple）",
+                n.id
+            )));
+        }
+    }
+    // 本地 trash 会同时清掉 pinned；远端若出现「已删除且置顶」的脏状态，落库后
+    // 贴纸窗/回收站展示会和本地操作语义不一致，整份拒绝而不是悄悄校正。
+    if n.deleted_at.is_some() && n.pinned {
+        return Err(GhError::Invalid(format!(
+            "notes.json 里的便笺 {} 状态不一致：回收站里的便笺不能置顶",
+            n.id
+        )));
+    }
+    let label = format!("notes.json 里的便笺 {}", n.id);
+    check_timestamp(&format!("{label} 的 createdAt"), n.created_at, now)?;
+    check_timestamp(&format!("{label} 的 updatedAt"), n.updated_at, now)?;
+    check_timestamp(&format!("{label} 的 modifiedAt"), n.modified_at, now)?;
+    if let Some(deleted_at) = n.deleted_at {
+        check_timestamp(&format!("{label} 的 deletedAt"), deleted_at, now)?;
+    }
+    check_device_id(&label, &n.device_id)?;
+    Ok(())
+}
+
+fn validate_remote_tombstone(t: &SyncTombstone, now: i64) -> Result<(), GhError> {
+    if !valid_sync_id(&t.id) {
+        return Err(GhError::Invalid(format!("notes.json 里有非法墓碑 id：{:?}", t.id)));
+    }
+    let label = format!("notes.json 里的墓碑 {}", t.id);
+    check_timestamp(&format!("{label} 的 purgedAt"), t.purged_at, now)?;
+    check_device_id(&label, &t.device_id)?;
+    Ok(())
 }
 
 fn valid_sync_id(id: &str) -> bool {
@@ -416,6 +506,10 @@ fn valid_sync_id(id: &str) -> bool {
 }
 
 fn parse_settings_file(text: &str) -> Result<SettingsFile, GhError> {
+    parse_settings_file_at(text, chrono::Utc::now().timestamp_millis())
+}
+
+fn parse_settings_file_at(text: &str, now: i64) -> Result<SettingsFile, GhError> {
     let mut f: SettingsFile = serde_json::from_str(text).map_err(|e| {
         GhError::Invalid(format!(
             "仓库里的 notes-book/settings.json 无法解析：{e}"
@@ -428,7 +522,23 @@ fn parse_settings_file(text: &str) -> Result<SettingsFile, GhError> {
         )));
     }
     f.format = FORMAT;
+    let s = &f.settings;
+    validate_remote_stamp("settings.json 里的 theme", s.theme.as_ref(), now)?;
+    validate_remote_stamp("settings.json 里的 fontSize", s.font_size.as_ref(), now)?;
+    validate_remote_stamp("settings.json 里的 fontFamily", s.font_family.as_ref(), now)?;
+    validate_remote_stamp("settings.json 里的 sidebarWidth", s.sidebar_width.as_ref(), now)?;
     Ok(f)
+}
+
+fn validate_remote_stamp<T>(
+    label: &str,
+    stamp: Option<&Stamped<T>>,
+    now: i64,
+) -> Result<(), GhError> {
+    let Some(stamp) = stamp else { return Ok(()) };
+    check_timestamp(&format!("{label} 的 modifiedAt"), stamp.modified_at, now)?;
+    check_device_id(label, &stamp.device_id)?;
+    Ok(())
 }
 
 /// 拉取远端当前快照。空仓库 / 还没有 notes-book 目录都视为空快照，不是错误。
@@ -511,6 +621,9 @@ pub fn push_remote(
     settings_text: &str,
     message: &str,
 ) -> Result<String, GhError> {
+    // 所有推送路径（普通同步、登录首同步、云端恢复重推）都经过这里；在第一个
+    // create_blob 之前统一拦截，保证超限时远端不会产生半截 blob / tree / commit。
+    ensure_sync_payload_within_limit(notes_text, settings_text)?;
     let notes_sha = client.create_blob(token, &repo.owner, &repo.name, notes_text)?;
     let settings_sha = client.create_blob(token, &repo.owner, &repo.name, settings_text)?;
     let entries = [
@@ -531,6 +644,26 @@ pub fn push_remote(
         None => client.create_branch_ref(token, &repo.owner, &repo.name, &repo.default_branch, &commit)?,
     }
     Ok(commit)
+}
+
+fn check_sync_json_size(path: &str, text: &str) -> Result<(), GhError> {
+    if text.len() > MAX_SYNC_JSON_BYTES {
+        let limit_mib = MAX_SYNC_JSON_BYTES / (1024 * 1024);
+        return Err(GhError::Invalid(format!(
+            "同步文件 {path} 过大（{} 字节，超过上限 {} 字节 / {limit_mib} MiB），已取消推送；请清理部分便笺或回收站后重试",
+            text.len(),
+            MAX_SYNC_JSON_BYTES
+        )));
+    }
+    Ok(())
+}
+
+/// notes.json / settings.json 两个同步文件使用同一套体积上限。
+/// 调用方：`run_inner`（推送前本地可校验处）与 `push_remote`（直接/恢复推送的兜底）。
+fn ensure_sync_payload_within_limit(notes_text: &str, settings_text: &str) -> Result<(), GhError> {
+    check_sync_json_size(NOTES_PATH, notes_text)?;
+    check_sync_json_size(SETTINGS_PATH, settings_text)?;
+    Ok(())
 }
 
 // ---------- 编排 ----------
@@ -626,23 +759,33 @@ fn run_inner(
 
         // 网络请求不持锁；合并与落库在同一把锁内用**当前**本地数据重算，
         // 这样同步途中用户继续打字，新内容也会被纳入合并，不会丢。
-        let (merged_notes, merged_settings, apply) = {
+        let (merged_notes, notes_text, settings_text, remote_changed, apply) = {
             let mut db = db_lock.lock().map_err(lock_err)?;
             let local_notes = local_notes_file(&db)?;
             let local_settings = local_settings_file(&db)?;
             let merged_notes = merge_notes(&local_notes, &remote.notes_file, now);
             let merged_settings = merge_settings(&local_settings, &remote.settings_file);
+            let notes_text = pretty(&merged_notes)?;
+            let settings_text = pretty(&merged_settings)?;
+            let remote_changed = remote.notes_text.as_deref() != Some(notes_text.as_str())
+                || remote.settings_text.as_deref() != Some(settings_text.as_str());
+            // 超限时要在落本地与创建远端 blob 之前失败。远端未变化时不拦：
+            // 这样旧版本推到远端的略超限文件仍能被拉取/读取，不会把用户锁在错误里。
+            if remote_changed {
+                ensure_sync_payload_within_limit(&notes_text, &settings_text)?;
+            }
             let apply = apply_merge(&mut db, &merged_notes, &merged_settings)?;
             let mut st = db.sync_state();
             st.last_attempt_at = Some(now);
             db.save_sync_state(&st)?;
-            (merged_notes, merged_settings, apply)
+            (
+                merged_notes,
+                notes_text,
+                settings_text,
+                remote_changed,
+                apply,
+            )
         };
-
-        let notes_text = pretty(&merged_notes)?;
-        let settings_text = pretty(&merged_settings)?;
-        let remote_changed = remote.notes_text.as_deref() != Some(notes_text.as_str())
-            || remote.settings_text.as_deref() != Some(settings_text.as_str());
 
         let mut pushed = false;
         let mut commit = remote.head.clone();
@@ -1189,6 +1332,223 @@ mod tests {
         assert!(parse_notes_file(bad_tomb).is_err());
     }
 
+    fn remote_note_json() -> serde_json::Value {
+        serde_json::json!({
+            "id": "n1",
+            "content": "x",
+            "createdAt": 100,
+            "updatedAt": 100,
+            "modifiedAt": 100,
+            "deviceId": "dev-a"
+        })
+    }
+
+    fn notes_json(note: serde_json::Value) -> String {
+        serde_json::json!({"format": 1, "notes": [note], "tombstones": []}).to_string()
+    }
+
+    #[test]
+    fn parse_notes_file_validates_timestamps_device_color_and_state() {
+        let now = 1_800_000_000_000i64;
+        let base = remote_note_json();
+        assert!(parse_notes_file_at(&notes_json(base.clone()), now).is_ok());
+
+        // 恰好 now + 24h 仍允许（时钟略快），多 1ms 就必须拒绝。
+        let mut at_limit = base.clone();
+        at_limit["modifiedAt"] = serde_json::json!(now + MAX_CLOCK_SKEW_MS);
+        assert!(parse_notes_file_at(&notes_json(at_limit), now).is_ok());
+        for (field, value) in [
+            ("createdAt", now + MAX_CLOCK_SKEW_MS + 1),
+            ("updatedAt", now + MAX_CLOCK_SKEW_MS + 1),
+            ("modifiedAt", now + MAX_CLOCK_SKEW_MS + 1),
+            ("modifiedAt", -1),
+            ("createdAt", i64::MIN),
+            ("updatedAt", i64::MAX),
+            ("modifiedAt", i64::MAX),
+        ] {
+            let mut note = base.clone();
+            note[field] = serde_json::json!(value);
+            let err = parse_notes_file_at(&notes_json(note), now)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("时间戳"), "{field}={value} 应被拒绝：{err}");
+        }
+
+        // 合法颜色枚举 / null；非法颜色整份拒绝。
+        for color in ALLOWED_NOTE_COLORS {
+            let mut note = base.clone();
+            note["color"] = serde_json::json!(color);
+            assert!(parse_notes_file_at(&notes_json(note), now).is_ok(), "颜色 {color} 应合法");
+        }
+        let mut no_color = base.clone();
+        no_color["color"] = serde_json::Value::Null;
+        assert!(parse_notes_file_at(&notes_json(no_color), now).is_ok());
+        for bad_color in ["red", "", "Yellow", "blue ", "unknown"] {
+            let mut note = base.clone();
+            note["color"] = serde_json::json!(bad_color);
+            let err = parse_notes_file_at(&notes_json(note), now)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("颜色"), "颜色 {bad_color:?} 应被拒绝：{err}");
+        }
+
+        // deviceId：空值兼容旧数据；合法字符/长度边界允许；超长或非法字符拒绝。
+        let mut empty_dev = base.clone();
+        empty_dev["deviceId"] = serde_json::json!("");
+        assert!(parse_notes_file_at(&notes_json(empty_dev), now).is_ok());
+        let mut missing_dev = base.clone();
+        missing_dev.as_object_mut().unwrap().remove("deviceId");
+        assert!(parse_notes_file_at(&notes_json(missing_dev), now).is_ok());
+        let mut max_dev = base.clone();
+        max_dev["deviceId"] = serde_json::json!("a".repeat(MAX_DEVICE_ID_LEN));
+        assert!(parse_notes_file_at(&notes_json(max_dev), now).is_ok());
+        let too_long_dev = "a".repeat(MAX_DEVICE_ID_LEN + 1);
+        for bad_dev in [too_long_dev.as_str(), "has space", "设备", "a/b", "a:b", "a\nb"] {
+            let mut note = base.clone();
+            note["deviceId"] = serde_json::json!(bad_dev);
+            let err = parse_notes_file_at(&notes_json(note), now)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("deviceId"), "deviceId {bad_dev:?} 应被拒绝：{err}");
+        }
+
+        // 回收站里的便笺不能置顶；deletedAt 自身也必须落在时间戳范围内。
+        let mut deleted = base.clone();
+        deleted["deletedAt"] = serde_json::json!(200);
+        assert!(parse_notes_file_at(&notes_json(deleted.clone()), now).is_ok());
+        deleted["pinned"] = serde_json::json!(true);
+        let err = parse_notes_file_at(&notes_json(deleted), now)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("状态不一致") && err.contains("置顶"), "{err}");
+        for value in [now + MAX_CLOCK_SKEW_MS + 1, -1, i64::MAX, i64::MIN] {
+            let mut note = base.clone();
+            note["deletedAt"] = serde_json::json!(value);
+            let err = parse_notes_file_at(&notes_json(note), now)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("时间戳"), "deletedAt={value} 应被拒绝：{err}");
+        }
+
+        // 墓碑的 purgedAt / deviceId 同样校验；完全缺省 deviceId 的旧墓碑仍可读。
+        let ok_tomb = serde_json::json!({
+            "format": 1, "notes": [],
+            "tombstones": [{"id": "t1", "purgedAt": 0}]
+        })
+        .to_string();
+        assert!(parse_notes_file_at(&ok_tomb, now).is_ok());
+        for value in [now + MAX_CLOCK_SKEW_MS + 1, -1, i64::MAX, i64::MIN] {
+            let bad_tomb = serde_json::json!({
+                "format": 1, "notes": [],
+                "tombstones": [{"id": "t1", "purgedAt": value, "deviceId": "d"}]
+            })
+            .to_string();
+            let err = parse_notes_file_at(&bad_tomb, now)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("时间戳"), "purgedAt={value} 应被拒绝：{err}");
+        }
+        let bad_tomb_dev = serde_json::json!({
+            "format": 1, "notes": [],
+            "tombstones": [{"id": "t1", "purgedAt": 100, "deviceId": "bad id"}]
+        })
+        .to_string();
+        let err = parse_notes_file_at(&bad_tomb_dev, now)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("deviceId"), "{err}");
+    }
+
+    #[test]
+    fn parse_settings_file_validates_stamps_and_keeps_legacy_compatibility() {
+        let now = 1_800_000_000_000i64;
+        // 旧数据：deviceId 缺省/为空、modifiedAt 为 0 都应继续可读。
+        let legacy = r#"{"format":1,"settings":{"theme":{"value":"dark","modifiedAt":0}}}"#;
+        assert!(parse_settings_file_at(legacy, now).is_ok());
+        let valid = serde_json::json!({
+            "format": 1,
+            "settings": {
+                "theme": {"value": "dark", "modifiedAt": 100, "deviceId": "dev-a"},
+                "fontSize": {"value": "lg", "modifiedAt": 200, "deviceId": ""},
+                "fontFamily": {"value": "system", "modifiedAt": 0, "deviceId": "dev.b_1"},
+                "sidebarWidth": {"value": 258, "modifiedAt": now + MAX_CLOCK_SKEW_MS, "deviceId": "d"}
+            }
+        })
+        .to_string();
+        assert!(parse_settings_file_at(&valid, now).is_ok());
+
+        for field in ["theme", "fontSize", "fontFamily", "sidebarWidth"] {
+            for (modified, device, expected) in [
+                (now + MAX_CLOCK_SKEW_MS + 1, "d", "时间戳"),
+                (-1, "d", "时间戳"),
+                (i64::MAX, "d", "时间戳"),
+                (i64::MIN, "d", "时间戳"),
+                (100, "bad device", "deviceId"),
+                (100, "设备", "deviceId"),
+            ] {
+                let mut stamp = serde_json::json!({"modifiedAt": modified, "deviceId": device});
+                stamp["value"] = if field == "sidebarWidth" {
+                    serde_json::json!(258)
+                } else {
+                    serde_json::json!("system")
+                };
+                let mut settings = serde_json::json!({"format": 1, "settings": {}});
+                settings["settings"][field] = stamp;
+                let err = parse_settings_file_at(&settings.to_string(), now)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains(expected),
+                    "{field} modifiedAt={modified} deviceId={device:?}：{err}"
+                );
+            }
+        }
+
+        // 超长 deviceId 同样拒绝。
+        let long_dev = "d".repeat(MAX_DEVICE_ID_LEN + 1);
+        let over = serde_json::json!({
+            "format": 1,
+            "settings": {"theme": {"value": "dark", "modifiedAt": 100, "deviceId": long_dev}}
+        })
+        .to_string();
+        let err = parse_settings_file_at(&over, now)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("deviceId"), "{err}");
+
+        let err = parse_settings_file_at("{", now).unwrap_err().to_string();
+        assert!(err.contains("settings.json") && err.contains("无法解析"), "{err}");
+    }
+
+    #[test]
+    fn tombstone_retention_handles_extreme_timestamps_without_overflow() {
+        let local = notes_file(vec![], vec![tomb("min", i64::MIN, "d")]);
+        let remote = notes_file(vec![], vec![tomb("max", i64::MAX, "d")]);
+        let merged = merge_notes(&local, &remote, 1000);
+        let ids: BTreeSet<&str> = merged.tombstones.iter().map(|t| t.id.as_str()).collect();
+        assert!(!ids.contains("min"), "i64::MIN 墓碑无法计算保留期，应视为过期而不是 panic");
+        assert!(ids.contains("max"), "未来极端墓碑在合并里不能因溢出误删或 panic");
+        let merged2 = merge_notes(
+            &notes_file(vec![], vec![tomb("t", i64::MAX, "d")]),
+            &notes_file(vec![], vec![]),
+            i64::MIN,
+        );
+        assert!(merged2.tombstones.is_empty());
+
+        let kept = merge_notes(
+            &notes_file(vec![], vec![tomb("t", 0, "d")]),
+            &notes_file(vec![], vec![]),
+            TOMBSTONE_RETENTION_MS,
+        );
+        assert_eq!(kept.tombstones.len(), 1, "恰好 180 天的墓碑仍保留");
+        let expired = merge_notes(
+            &notes_file(vec![], vec![tomb("t", 0, "d")]),
+            &notes_file(vec![], vec![]),
+            TOMBSTONE_RETENTION_MS + 1,
+        );
+        assert!(expired.tombstones.is_empty(), "超过 180 天的墓碑过期");
+    }
+
     #[test]
     fn merge_is_commutative_and_idempotent() {
         let a = notes_file(vec![note("n1", "a1", 100, "da"), note("n2", "a2", 300, "da")], vec![tomb("n3", 200, "da")]);
@@ -1467,6 +1827,148 @@ mod tests {
         assert!(tree_body.get("base_tree").is_none(), "空仓库没有 base_tree");
         assert_eq!(tree_body["tree"][0]["path"], NOTES_PATH);
         drop(reqs);
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// 63 条上限正文的便笺，序列化后约 12.6MB，略高于 12MiB 的同步上限：
+    /// 用来同时覆盖「旧远端略超限仍可读」与「本地/恢复载荷超限必须拒绝」。
+    fn oversized_notes_file() -> NotesFile {
+        let notes = (0..63)
+            .map(|i| {
+                note(
+                    &format!("big-{i}"),
+                    &"x".repeat(crate::core::db::MAX_CONTENT_CHARS),
+                    1000,
+                    "dev-a",
+                )
+            })
+            .collect();
+        notes_file(notes, vec![])
+    }
+
+    #[test]
+    fn push_remote_enforces_sync_json_size_at_boundary_without_blobs() {
+        let valid_settings = pretty(&SettingsFile::default()).unwrap();
+
+        // 恰好等于上限（12MiB）允许推送；超 1 字节必须在 create_blob 之前拒绝。
+        let fake = FakeGit::new();
+        let gh = Github::with_transport(Box::new(fake.clone()));
+        let at_limit = "x".repeat(MAX_SYNC_JSON_BYTES);
+        let sha = push_remote(
+            &gh,
+            "tok",
+            &repo(),
+            &RemoteState::empty(),
+            &at_limit,
+            &valid_settings,
+            "msg",
+        )
+        .unwrap();
+        assert!(!sha.is_empty());
+        let blob_posts = fake
+            .seen()
+            .iter()
+            .filter(|r| r.method == "POST" && r.url.ends_with("/git/blobs"))
+            .count();
+        assert_eq!(blob_posts, 2, "刚好到上限时 notes/settings 各创建一个 blob");
+
+        let fake = FakeGit::new();
+        let gh = Github::with_transport(Box::new(fake.clone()));
+        let over_notes = "x".repeat(MAX_SYNC_JSON_BYTES + 1);
+        let err = push_remote(
+            &gh,
+            "tok",
+            &repo(),
+            &RemoteState::empty(),
+            &over_notes,
+            &valid_settings,
+            "msg",
+        )
+        .unwrap_err();
+        assert!(matches!(err, GhError::Invalid(_)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("过大") && msg.contains("notes.json") && msg.contains("上限"),
+            "超限错误应明确指向 notes.json 与上限：{msg}"
+        );
+        assert!(fake.seen().is_empty(), "notes.json 超限不能调用 create_blob 或其它写接口");
+
+        let fake = FakeGit::new();
+        let gh = Github::with_transport(Box::new(fake.clone()));
+        let over_settings = "x".repeat(MAX_SYNC_JSON_BYTES + 1);
+        let err = push_remote(
+            &gh,
+            "tok",
+            &repo(),
+            &RemoteState::empty(),
+            "{}",
+            &over_settings,
+            "msg",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("过大") && msg.contains("settings.json") && msg.contains("上限"),
+            "settings.json 超限也必须明确拒绝：{msg}"
+        );
+        assert!(fake.seen().is_empty(), "settings.json 超限同样不能创建任何 blob");
+    }
+
+    #[test]
+    fn fetch_remote_reads_legacy_slightly_oversized_file() {
+        let big = oversized_notes_file();
+        let big_text = pretty(&big).unwrap();
+        assert!(
+            big_text.len() > MAX_SYNC_JSON_BYTES,
+            "夹具必须超过新的推送上限：{}",
+            big_text.len()
+        );
+        assert!(
+            big_text.len() < MAX_SYNC_JSON_BYTES + 2 * 1024 * 1024,
+            "只应略超，确保 base64 后仍在读取上限内"
+        );
+        let settings = settings_of("light", 100, "old-device");
+        let fake = FakeGit::new();
+        let head = fake.set_remote(&big, &settings);
+        let gh = Github::with_transport(Box::new(fake));
+
+        let remote = fetch_remote(&gh, "tok", &repo()).unwrap();
+        assert_eq!(remote.head.as_deref(), Some(head.as_str()));
+        assert_eq!(remote.notes_file.notes.len(), 63, "旧版本推上去的略超限文件仍应可读");
+        assert_eq!(remote.notes_text.as_deref().map(str::len), Some(big_text.len()));
+    }
+
+    #[test]
+    fn run_refuses_oversized_local_payload_without_remote_writes() {
+        let (db_lock, p) = tmp_db();
+        {
+            let mut db = db_lock.lock().unwrap();
+            let big = oversized_notes_file();
+            db.apply_sync_notes(&big.notes, &big.tombstones).unwrap();
+            db.save_sync_state(&default_state_with_repo(repo())).unwrap();
+        }
+        let serialized = {
+            let db = db_lock.lock().unwrap();
+            pretty(&local_notes_file(&db).unwrap()).unwrap()
+        };
+        assert!(serialized.len() > MAX_SYNC_JSON_BYTES);
+
+        let fake = FakeGit::new();
+        let gh = Github::with_transport(Box::new(fake.clone()));
+        let err = run_with(&gh, &db_lock, "tok", 5_000).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("过大") && msg.contains("notes.json") && msg.contains("上限"),
+            "普通同步（含登录首同步）超限应明确报错：{msg}"
+        );
+        assert!(
+            !fake.seen().iter().any(|r| r.method == "POST"),
+            "本地载荷超限时不能创建 blob/tree/commit，也不能移动分支"
+        );
+        let st = db_lock.lock().unwrap().sync_state();
+        assert_eq!(st.last_result.as_deref(), Some("error"));
+        assert!(st.last_error.as_deref().unwrap().contains("过大"));
+        drop(db_lock);
         let _ = std::fs::remove_file(p);
     }
 
@@ -2380,6 +2882,63 @@ mod tests {
                 name.starts_with("notes-before-restore-") && name.ends_with(".nbbackup")
             })
             .count()
+    }
+
+    #[test]
+    fn restore_snapshot_over_sync_limit_does_not_write_remote_or_local() {
+        let (db_lock, dir) = tmp_db_dir();
+        {
+            let mut db = db_lock.lock().unwrap();
+            db.create("恢复前的本地便笺", None, false).unwrap();
+            db.save_sync_state(&default_state_with_repo(repo())).unwrap();
+        }
+        let before_notes = local_notes_file(&db_lock.lock().unwrap()).unwrap();
+        let before_settings = local_settings_file(&db_lock.lock().unwrap()).unwrap();
+        let now = chrono::Utc::now().timestamp_millis() + 60_000;
+
+        let big_snapshot = oversized_notes_file();
+        let snapshot_settings = settings_of("dark", 100, "old-device");
+        let current = notes_file(vec![note("remote-1", "远端当前便笺", 500, "dev-c")], vec![]);
+        let current_settings = settings_of("light", 500, "dev-c");
+        let fake = FakeGit::new();
+        let snapshot_sha = fake.make_commit(Some(&big_snapshot), Some(&snapshot_settings));
+        let current_sha = fake.make_commit(Some(&current), Some(&current_settings));
+        fake.set_head(&current_sha);
+        let gh = Github::with_transport(Box::new(fake.clone()));
+
+        let err = restore_snapshot_with(&gh, &db_lock, "tok", &snapshot_sha, now).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("过大") && msg.contains("notes.json") && msg.contains("上限"),
+            "恢复载荷超限应明确报错：{msg}"
+        );
+        assert_eq!(
+            fake.head().as_deref(),
+            Some(current_sha.as_str()),
+            "超限恢复不能移动远端分支"
+        );
+        assert!(
+            !fake
+                .seen()
+                .iter()
+                .any(|r| r.method == "POST" || r.method == "PATCH"),
+            "超限恢复不能创建 blob/tree/commit 或移动分支"
+        );
+        assert_eq!(backup_count(&dir), 1, "推送前必须先留恢复前备份（既有语义）");
+        let db = db_lock.lock().unwrap();
+        assert_eq!(
+            local_notes_file(&db).unwrap(),
+            before_notes,
+            "恢复失败本地便笺必须完全不动"
+        );
+        assert_eq!(
+            local_settings_file(&db).unwrap(),
+            before_settings,
+            "恢复失败本地配置必须完全不动"
+        );
+        assert_eq!(db.sync_state().last_result, None);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -393,6 +393,115 @@ fn failed_start_clears_stale_pending_only_for_its_own_generation() {
 }
 
 #[test]
+fn bootstrap_requires_same_epoch_token_and_user() {
+    // 正常提交时三者一致才允许继续 bootstrap。
+    assert!(crate::commands::login_bootstrap_is_current(
+        3,
+        3,
+        Some("tok"),
+        "tok",
+        Some("alice"),
+        "alice"
+    ));
+    // 取消 / 重新发起登录会推进代际。
+    assert!(!crate::commands::login_bootstrap_is_current(
+        4,
+        3,
+        Some("tok"),
+        "tok",
+        Some("alice"),
+        "alice"
+    ));
+    // 退出登录删掉 token。
+    assert!(!crate::commands::login_bootstrap_is_current(
+        3,
+        3,
+        None,
+        "tok",
+        Some("alice"),
+        "alice"
+    ));
+    // 期间又发生了一次登录，token / user 已被替换。
+    assert!(!crate::commands::login_bootstrap_is_current(
+        3,
+        3,
+        Some("other"),
+        "tok",
+        Some("alice"),
+        "alice"
+    ));
+    assert!(!crate::commands::login_bootstrap_is_current(
+        3,
+        3,
+        Some("tok"),
+        "tok",
+        None,
+        "alice"
+    ));
+    assert!(!crate::commands::login_bootstrap_is_current(
+        3,
+        3,
+        Some("tok"),
+        "tok",
+        Some("bob"),
+        "alice"
+    ));
+}
+
+#[test]
+fn logout_is_rejected_while_sync_guard_is_running() {
+    use std::sync::atomic::AtomicBool;
+    let running = AtomicBool::new(false);
+    let sync = crate::core::sync::SyncRunGuard::try_acquire(&running).expect("模拟同步持锁");
+    assert!(running.load(Ordering::SeqCst));
+
+    let err = crate::commands::acquire_logout_guard(&running)
+        .err()
+        .expect("同步在跑时退出登录必须被拒绝");
+    assert!(
+        err.contains("正在同步，请稍候再退出登录"),
+        "错误要可读：{err}"
+    );
+    assert!(
+        running.load(Ordering::SeqCst),
+        "拒绝退出登录不能替同步放锁"
+    );
+
+    drop(sync);
+    let logout = crate::commands::acquire_logout_guard(&running)
+        .unwrap_or_else(|e| panic!("同步结束后应能退出登录：{e}"));
+    assert!(
+        running.load(Ordering::SeqCst),
+        "退出登录期间也要占住锁，阻止并发同步/恢复"
+    );
+    drop(logout);
+    assert!(
+        !running.load(Ordering::SeqCst),
+        "退出登录结束必须释放锁"
+    );
+}
+
+#[test]
+fn logout_guard_blocks_sync_start_until_dropped() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let running = Arc::new(AtomicBool::new(false));
+    let guard = crate::commands::acquire_logout_guard(&running)
+        .unwrap_or_else(|e| panic!("应能拿到退出登录锁：{e}"));
+
+    let r2 = Arc::clone(&running);
+    let blocked = std::thread::spawn(move || {
+        crate::core::sync::SyncRunGuard::try_acquire(&r2).is_none()
+    })
+    .join()
+    .unwrap();
+    assert!(blocked, "退出登录持锁期间同步/恢复不能启动");
+    assert!(running.load(Ordering::SeqCst));
+    drop(guard);
+    assert!(!running.load(Ordering::SeqCst));
+}
+
+#[test]
 fn every_registered_command_has_an_acl_allow_permission() {
     let lib = include_str!("lib.rs");
     let build = include_str!("../build.rs");

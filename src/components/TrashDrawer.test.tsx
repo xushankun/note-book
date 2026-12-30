@@ -167,6 +167,24 @@ describe('TrashDrawer 彻底删除', () => {
     expect(screen.getByText('别删我')).toBeTruthy()
   })
 
+  it('嵌套确认框打开时抽屉仍是 aria-modal；取消后焦点回到触发按钮', async () => {
+    api.listTrash.mockResolvedValue([summary('n1', { title: '别删我' })])
+    renderTrash()
+
+    await waitFor(() => expect(screen.getByText('别删我')).toBeTruthy())
+    const drawer = screen.getByRole('dialog', { name: '回收站' })
+    expect(drawer.getAttribute('aria-modal')).toBe('true')
+    const trigger = screen.getByText('彻底删除')
+    trigger.focus()
+    fireEvent.click(trigger)
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '取消' }))
+
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(screen.queryByText('无法恢复。')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+    expect(screen.getByRole('dialog', { name: '回收站' })).toBeTruthy()
+  })
+
   it('确认后真正删除，并刷新列表', async () => {
     api.listTrash.mockResolvedValueOnce([summary('n1', { title: '删掉吧' })]).mockResolvedValueOnce([])
     const { onChanged, toasts } = renderTrash()

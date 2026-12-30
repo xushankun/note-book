@@ -218,6 +218,13 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 /// 把隐藏意愿发给主窗，由前端完成 flush → hide_main_window 的握手。
 /// 主窗不存在时 `emit_to` 会返回错误，这里忽略即可（没有可隐藏的窗口）。
 fn request_hide_main_window(app: &AppHandle) {
+    // 前端还没上报就绪（监听尚未挂上）时事件没有接收者，emit 出去等于石沉大海：
+    // 托盘左键/热键会看起来完全没反应，贴纸也一直收不到解锁通知。此时直接
+    // hide_main_window 兜底；就绪后仍由前端先落盘再隐藏。
+    if !crate::FRONTEND_READY.load(std::sync::atomic::Ordering::SeqCst) {
+        hide_main_window(app);
+        return;
+    }
     let _ = app.emit_to("main", EVENT_HIDE_REQUESTED, ());
 }
 

@@ -7,6 +7,7 @@
  */
 
 import { fireEvent, render, screen } from '@testing-library/react'
+import { useState } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import {
   Confirm,
@@ -80,6 +81,31 @@ describe('Confirm 确认框', () => {
     expect(document.activeElement).toBe(ok)
     fireEvent.keyDown(ok, { key: 'Tab' })
     expect(document.activeElement).toBe(cancel)
+  })
+
+  it('打开记录触发焦点，卸载时归还给仍连接的触发元素', () => {
+    const trigger = document.createElement('button')
+    trigger.textContent = '触发删除'
+    document.body.appendChild(trigger)
+    trigger.focus()
+    expect(document.activeElement).toBe(trigger)
+
+    const { unmount } = render(<Confirm {...base} danger onOk={vi.fn()} onCancel={vi.fn()} />)
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '取消' }))
+
+    unmount()
+    expect(document.activeElement).toBe(trigger)
+    trigger.remove()
+  })
+
+  it('触发元素已随列表卸载时不报错，也不把焦点留在已断开的节点', () => {
+    const trigger = document.createElement('button')
+    document.body.appendChild(trigger)
+    trigger.focus()
+    const { unmount } = render(<Confirm {...base} onOk={vi.fn()} onCancel={vi.fn()} />)
+    trigger.remove()
+    expect(() => unmount()).not.toThrow()
+    expect(document.activeElement).not.toBe(trigger)
   })
 
   it('Esc 取消，并阻止冒泡不关外层 Drawer', () => {
@@ -221,6 +247,136 @@ describe('Drawer 抽屉', () => {
       </Drawer>,
     )
     expect(plain.container.querySelector('.drawer')?.children.length).toBe(2) // head + body
+  })
+
+  it('对话框带 aria-modal 与 aria-labelledby，标题元素 id 对应', () => {
+    const { container } = render(
+      <Drawer title="设置" onClose={vi.fn()}>
+        <div>内容</div>
+      </Drawer>,
+    )
+    const dialog = screen.getByRole('dialog', { name: '设置' })
+    expect(dialog.getAttribute('aria-modal')).toBe('true')
+    const labelledBy = dialog.getAttribute('aria-labelledby')
+    expect(labelledBy).toBeTruthy()
+    expect(container.querySelector('.drawer-head .h')?.getAttribute('id')).toBe(labelledBy)
+    expect(document.getElementById(labelledBy!)?.textContent).toBe('设置')
+  })
+
+  it('打开聚焦关闭按钮，关闭/卸载时把焦点归还触发元素', () => {
+    const trigger = document.createElement('button')
+    trigger.textContent = '打开设置'
+    document.body.appendChild(trigger)
+    trigger.focus()
+
+    const { unmount } = render(
+      <Drawer title="设置" onClose={vi.fn()}>
+        <button>内容按钮</button>
+      </Drawer>,
+    )
+    const close = screen.getByTitle('关闭')
+    expect(document.activeElement).toBe(close)
+
+    unmount()
+    expect(document.activeElement).toBe(trigger)
+    trigger.remove()
+  })
+
+  it('Tab 在抽屉内循环，Shift+Tab 反向循环，焦点从外面回来时落到首/尾', () => {
+    render(
+      <Drawer title="设置" onClose={vi.fn()} footer={<button>完成</button>}>
+        <button>内容按钮</button>
+      </Drawer>,
+    )
+    const close = screen.getByTitle('关闭')
+    const content = screen.getByText('内容按钮')
+    const done = screen.getByText('完成')
+    expect(document.activeElement).toBe(close)
+
+    fireEvent.keyDown(close, { key: 'Tab' })
+    expect(document.activeElement).toBe(content)
+    fireEvent.keyDown(content, { key: 'Tab' })
+    expect(document.activeElement).toBe(done)
+    fireEvent.keyDown(done, { key: 'Tab' })
+    expect(document.activeElement).toBe(close)
+    fireEvent.keyDown(close, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(done)
+
+    // 焦点不在抽屉里（例如被脚本挪到 body）时 Tab 也能拉回第一个/最后一个
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    fireEvent.keyDown(document, { key: 'Tab' })
+    expect(document.activeElement).toBe(close)
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(done)
+  })
+
+  it('嵌套 Confirm 的 Tab 只在确认框按钮间循环，不落到抽屉控件', () => {
+    render(
+      <Drawer title="回收站" onClose={vi.fn()}>
+        <button>抽屉按钮</button>
+        <Confirm title="确认删除？" ok="删除" danger onOk={vi.fn()} onCancel={vi.fn()} />
+      </Drawer>,
+    )
+    const cancel = screen.getByRole('button', { name: '取消' })
+    const ok = screen.getByRole('button', { name: '删除' })
+    expect(document.activeElement).toBe(cancel)
+
+    fireEvent.keyDown(cancel, { key: 'Tab' })
+    expect(document.activeElement).toBe(ok)
+    fireEvent.keyDown(ok, { key: 'Tab' })
+    expect(document.activeElement).toBe(cancel)
+    expect(document.activeElement).not.toBe(screen.getByTitle('关闭'))
+  })
+
+  it('Drawer 跳过子控件已 defaultPrevented 的 Tab/Esc（不自作主张抢焦点或关闭）', () => {
+    const onClose = vi.fn()
+    render(
+      <Drawer title="设置" onClose={onClose}>
+        <button
+          onKeyDown={(e) => {
+            if (e.key === 'Tab' || e.key === 'Escape') e.preventDefault()
+          }}
+        >
+          保留
+        </button>
+      </Drawer>,
+    )
+    const btn = screen.getByText('保留')
+    btn.focus()
+    fireEvent.keyDown(btn, { key: 'Tab' })
+    expect(document.activeElement).toBe(btn)
+    fireEvent.keyDown(btn, { key: 'Escape' })
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('嵌套 Confirm 关闭后焦点回到抽屉里的触发按钮，Drawer 保持打开', () => {
+    function Harness() {
+      const [open, setOpen] = useState(false)
+      return (
+        <Drawer title="回收站" onClose={vi.fn()}>
+          <button onClick={() => setOpen(true)}>彻底删除</button>
+          {open && (
+            <Confirm
+              title="确认删除？"
+              ok="删除"
+              danger
+              onOk={vi.fn()}
+              onCancel={() => setOpen(false)}
+            />
+          )}
+        </Drawer>
+      )
+    }
+    render(<Harness />)
+    const trigger = screen.getByText('彻底删除')
+    trigger.focus()
+    fireEvent.click(trigger)
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '取消' }))
+
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(screen.queryByText('确认删除？')).toBeNull()
+    expect(screen.getByRole('dialog', { name: '回收站' })).toBeTruthy()
+    expect(document.activeElement).toBe(trigger)
   })
 })
 
