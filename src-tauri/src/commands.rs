@@ -1,6 +1,6 @@
 //! 对前端暴露的命令层。这一层只做参数转换与状态加锁，业务逻辑在 core/。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -447,6 +447,9 @@ pub fn app_info(state: State<'_, AppState>) -> Result<AppInfo, String> {
 #[tauri::command]
 pub fn frontend_ready(app: AppHandle) -> Result<bool, String> {
     use tauri::Manager;
+    // 前端在关闭/隐藏监听都挂好之后才调本命令；先置位再显示窗口，
+    // 此后后端可以安全地把隐藏/关窗交给事件握手（见 lib.rs::FRONTEND_READY）。
+    crate::FRONTEND_READY.store(true, Ordering::SeqCst);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.set_focus();
@@ -821,19 +824,30 @@ pub async fn download_update(
     sha256: Option<String>,
     notes: String,
 ) -> Result<PendingUpdate, String> {
+    // 单飞守卫：同一时刻只允许一个下载。并发重入会互相覆盖临时文件、
+    // 争抢 pending.json，前端进度条也会混在一起；守卫的 Drop 保证所有
+    // 失败/提前返回路径都会释放，用户不会永久卡在「正在下载」。
+    let _guard = update::UpdateBusyGuard::try_acquire(&state.update_downloading)
+        .ok_or_else(|| "正在下载更新，请稍候".to_string())?;
+    if state.update_installing.load(Ordering::SeqCst) {
+        return Err("正在安装更新，请稍候".to_string());
+    }
+
     let dir = data_dir_of(&state)?;
 
-    // 下新版前清旧包，避免 updates/ 越堆越多
-    update::prune_old(&dir, Some(&version));
+    // 不在这里 prune_old：旧已就绪包必须保留到新包下载成功且 pending 提交
+    // 完成之后（见 update::commit_downloaded），否则下载失败会把用户原本
+    // 能装的旧包一起删掉。
 
     let handle = app.clone();
-    let mut pending = tauri::async_runtime::spawn_blocking(move || {
+    let work_dir = dir.clone();
+    let pending = tauri::async_runtime::spawn_blocking(move || {
         update::download(
             &version,
             &url,
             size,
             sha256.as_deref(),
-            &dir,
+            &work_dir,
             UPDATE_PUBKEY,
             |p: DownloadProgress| {
                 // 进度事件发失败不算错误：窗口可能刚好关掉了，下载本身该继续
@@ -847,10 +861,7 @@ pub async fn download_update(
 
     // 更新日志在下载时一并存下来：用户选了「暂不更新」，
     // 明天再打开设置页仍要能看到「这次要更新什么」，不能只剩一个版本号。
-    pending.notes = notes;
-    let dir2 = data_dir_of(&state)?;
-    update::save_pending(&dir2, &pending).map_err(|e| e.to_string())?;
-
+    let pending = update::commit_downloaded(&dir, pending, notes).map_err(|e| e.to_string())?;
     Ok(pending)
 }
 
@@ -860,6 +871,13 @@ pub async fn download_update(
 /// 探一次「它是不是已经被安全软件干掉了」，见下面的 `installer_alive`。
 #[tauri::command]
 pub async fn install_update(state: State<'_, AppState>) -> Result<(), String> {
+    // 与下载同理：重复点击或与下载并发会拉起多个安装器、改乱缓存。
+    // 守卫 Drop 保证任何错误路径都会释放。
+    let _guard = update::UpdateBusyGuard::try_acquire(&state.update_installing)
+        .ok_or_else(|| "正在安装更新，请稍候".to_string())?;
+    if state.update_downloading.load(Ordering::SeqCst) {
+        return Err("正在下载更新，请稍候再安装".to_string());
+    }
     let dir = data_dir_of(&state)?;
     let pending = update::load_pending(&dir)
         .ok_or_else(|| "没有已下载的更新。请先下载".to_string())?;
@@ -986,6 +1004,11 @@ const SYNC_AUTO_INTERVAL_MS: i64 = 5 * 60 * 1000;
 /// 授权成功后默认绑定/新建的私有仓库名。
 const DEFAULT_SYNC_REPO: &str = "notes-book-sync";
 const EVENT_SYNC_DONE: &str = "sync://done";
+/// `sync://done` 载荷的 source：普通同步与登录后首同步是 "sync"，云恢复是
+/// "restore"。前端忽略 restore 的 sync://done 而只走恢复命令自己的
+/// onRestoreRefresh，避免一次恢复触发两遍刷新（甚至用恢复前的旧状态刷新）。
+const SYNC_SOURCE_SYNC: &str = "sync";
+const SYNC_SOURCE_RESTORE: &str = "restore";
 /// 同步状态有变化（含失败、绑定仓库）时让设置页刷新一次。
 const EVENT_SYNC_STATUS: &str = "sync://status";
 /// 后台设备流登录的终态事件：authorized / expired / denied / error。
@@ -1005,6 +1028,37 @@ fn token_required() -> Result<String, String> {
 /// 推进登录代际并返回新值。发起与取消都要调用：旧线程回来时代际对不上就必须放弃。
 pub(crate) fn bump_login_epoch(epoch: &AtomicU64) -> u64 {
     epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+}
+
+/// 退出登录前抢同步单飞锁；同步 / 恢复 / 登录后首同步在跑时返回可读错误。
+///
+/// 不能阻塞等待：`github_logout` 是同步命令，跑在主线程，等锁会把界面卡死；
+/// 拿不到就让用户稍后再点。守卫随作用域 Drop 复位，失败分支也不会误清别人的锁
+/// （`SyncRunGuard::try_acquire` 用 swap，抢不到时绝不回写 false）。
+pub(crate) fn acquire_logout_guard(
+    running: &AtomicBool,
+) -> Result<crate::core::sync::SyncRunGuard<'_>, String> {
+    crate::core::sync::SyncRunGuard::try_acquire(running)
+        .ok_or_else(|| "正在同步，请稍候再退出登录".to_string())
+}
+
+/// 登录后的 bootstrap 是否仍代表当前这次登录。
+///
+/// 轮询线程写 token / user 之后，bootstrap 还要联网找仓库并首次同步；这期间
+/// 用户可能取消或重新发起登录（代际推进）、退出登录（token 删除、user 清空）。
+/// 任一变化都必须放弃，否则旧线程会把已注销的登录重新写回来。
+/// 抽成纯函数便于覆盖各分支，不必真实网络或凭据。
+pub(crate) fn login_bootstrap_is_current(
+    current_epoch: u64,
+    expected_epoch: u64,
+    stored_token: Option<&str>,
+    expected_token: &str,
+    current_user: Option<&str>,
+    expected_login: &str,
+) -> bool {
+    current_epoch == expected_epoch
+        && stored_token == Some(expected_token)
+        && current_user == Some(expected_login)
 }
 
 /// 当前内存里的 pending 是否还是这一次登录（后台轮询据此判断是否已被取消/替换）。
@@ -1278,7 +1332,7 @@ fn poll_login_blocking(app: AppHandle, pending: crate::core::github::PendingAuth
                                     serde_json::json!({ "status": "authorized", "user": user }),
                                 );
                                 // 授权后自动走完剩下的路：没有仓库就绑定/新建默认私有仓库，再首次同步
-                                bootstrap_after_login(&app, &token, &user.login);
+                                bootstrap_after_login(&app, &token, &user.login, epoch);
                             }
                         }
                     }
@@ -1302,14 +1356,27 @@ fn poll_login_blocking(app: AppHandle, pending: crate::core::github::PendingAuth
 
 /// 授权成功后：没有绑定仓库时尝试绑定/新建默认私有仓库，然后立即首次同步。
 /// 任何一步失败都不影响已登录状态，设置页会回到可手动选的界面。
-fn bootstrap_after_login(app: &AppHandle, token: &str, login: &str) {
+fn bootstrap_after_login(app: &AppHandle, token: &str, login: &str, epoch: u64) {
     let state = app.state::<AppState>();
+    // 从轮询线程写 token 到首同步完成之间，用户可能取消/重登（代际前进）
+    // 或退出登录（token/user 被清）。每个会产生持久副作用或联网写远端
+    // 的边界前都要复核，不能只信入口那一次。
+    if !bootstrap_still_current(app, token, login, epoch) {
+        let _ = app.emit(EVENT_SYNC_STATUS, serde_json::json!({}));
+        return;
+    }
     // 拿同一把同步单飞锁：登录后的首次同步不能与手动 / 自动同步或云端恢复并发。
     // 拿不到说明已有同步在跑，交给那一次即可；提前返回也不会卡住标志。
     let Some(_guard) = crate::core::sync::SyncRunGuard::try_acquire(&state.sync_running) else {
         let _ = app.emit(EVENT_SYNC_STATUS, serde_json::json!({}));
         return;
     };
+    // 入口复核之后、拿到锁之前，退出登录可能刚好完成（它拿不到锁时不会清状态，
+    // 但可能在抢锁前一刻已释放锁）；持锁后必须重新复核，不能只信入口那次。
+    if !bootstrap_still_current(app, token, login, epoch) {
+        let _ = app.emit(EVENT_SYNC_STATUS, serde_json::json!({}));
+        return;
+    }
     let need_repo = {
         let Ok(db) = state.db.lock() else {
             return;
@@ -1325,6 +1392,12 @@ fn bootstrap_after_login(app: &AppHandle, token: &str, login: &str) {
             }
             Err(_) => None,
         };
+        // 网络往返期间用户可能退出登录或取消/重登：写 repo 绑定前复核，
+        // 否则会把刚被清掉的绑定又写回来。
+        if !bootstrap_still_current(app, token, login, epoch) {
+            let _ = app.emit(EVENT_SYNC_STATUS, serde_json::json!({}));
+            return;
+        }
         if let Some(repo) = repo {
             if let Ok(db) = state.db.lock() {
                 let mut st = db.sync_state();
@@ -1341,13 +1414,40 @@ fn bootstrap_after_login(app: &AppHandle, token: &str, login: &str) {
         }
         let _ = app.emit(EVENT_SYNC_STATUS, serde_json::json!({}));
     }
+    // 首次同步前最后复核：退出登录虽会被单飞锁挡住，但取消/重新发起登录
+    // 只推进代际、不拿这把锁，仍可能在这期间发生。sync::run 会联网并写库，
+    // 不能带着过期身份跑。
+    if !bootstrap_still_current(app, token, login, epoch) {
+        let _ = app.emit(EVENT_SYNC_STATUS, serde_json::json!({}));
+        return;
+    }
     let now = chrono::Utc::now().timestamp_millis();
     match crate::core::sync::run(&state.db, token, now) {
-        Ok(out) => notify_sync_outcome(app, &out),
+        Ok(out) => notify_sync_outcome(app, &out, SYNC_SOURCE_SYNC),
         Err(_) => {
             let _ = app.emit(EVENT_SYNC_STATUS, serde_json::json!({}));
         }
     }
+}
+
+/// 读取当前登录态并判断是否仍是发起 bootstrap 的那次登录（代际 + token + user）。
+fn bootstrap_still_current(app: &AppHandle, token: &str, login: &str, expected_epoch: u64) -> bool {
+    let state = app.state::<AppState>();
+    let current_epoch = state.login_epoch.load(Ordering::SeqCst);
+    let stored_token = crate::core::secret::load_token().ok().flatten();
+    let current_user = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.sync_state().user.map(|u| u.login));
+    login_bootstrap_is_current(
+        current_epoch,
+        expected_epoch,
+        stored_token.as_deref(),
+        token,
+        current_user.as_deref(),
+        login,
+    )
 }
 
 /// 用户点「在浏览器中打开 / 复制代码」：重新复制并打开设备页。
@@ -1425,6 +1525,13 @@ pub fn github_status(state: State<'_, AppState>) -> Result<crate::model::SyncSta
 /// 退出登录：只删本地凭据与绑定，本地便笺一条不动。
 #[tauri::command]
 pub fn github_logout(state: State<'_, AppState>) -> Result<(), String> {
+    // 与同步 / 恢复 / bootstrap 共用单飞锁：bootstrap 拿到锁后会写仓库绑定并
+    // 发起首次同步，若允许退出登录并行，旧线程会把刚清掉的登录态/仓库写回来，
+    // 或在 sync 中途删 token 留下半登录状态。拿不到就明确请用户稍候，不阻塞
+    // 主线程。加锁顺序：先非阻塞抢 sync_running，再短暂锁 pending_auth，最后
+    // 锁 db —— 与登录提交（pending_auth → db）及各同步路径（sync_running → db）
+    // 一致，且全程没有反向持锁等待，不引入死锁。
+    let _guard = acquire_logout_guard(&state.sync_running)?;
     // 先作废进行中的登录（清 pending + 推进代际），再删 token：
     // 顺序反了的话，轮询线程可能刚好在删 token 之后完成提交，把登录态又写回来。
     {
@@ -1588,7 +1695,7 @@ pub async fn sync_restore_snapshot(
     .await;
     match joined {
         Ok(Ok((result, out))) => {
-            notify_sync_outcome(&app, &out);
+            notify_sync_outcome(&app, &out, SYNC_SOURCE_RESTORE);
             Ok(result)
         }
         Ok(Err(e)) => Err(e),
@@ -1647,12 +1754,18 @@ async fn run_sync(
             return Err(format!("同步任务失败：{e}"));
         }
     };
-    notify_sync_outcome(&app, &out);
+    notify_sync_outcome(&app, &out, SYNC_SOURCE_SYNC);
     Ok(out.result)
 }
 
 /// 把一次同步的结果广播给各窗口：主窗重拉列表/设置/当前便笺，贴纸窗按单条事件刷新。
-fn notify_sync_outcome(app: &AppHandle, out: &crate::core::sync::RunOutcome) {
+///
+/// `source` 只标在 `sync://done` 上：云恢复（"restore"）由前端自己的恢复流程
+/// 统一刷新，若再触发一遍 sync://done 刷新会重复、甚至在遮罩解除前用旧状态刷新。
+/// 逐条的 `note://changed` 保持 source="sync"（前端按既有规则跳过逐条重载，
+/// 云恢复后由 onRestoreRefresh 统一拉取）；贴纸的隐藏/重开/销毁与设置外观
+/// 广播两条路径原样保留。
+fn notify_sync_outcome(app: &AppHandle, out: &crate::core::sync::RunOutcome, source: &str) {
     let st = app.state::<AppState>();
     for id in &out.changed_note_ids {
         let note = {
@@ -1681,6 +1794,7 @@ fn notify_sync_outcome(app: &AppHandle, out: &crate::core::sync::RunOutcome) {
     let _ = app.emit(
         EVENT_SYNC_DONE,
         serde_json::json!({
+            "source": source,
             "pulled": out.result.pulled,
             "pushed": out.result.pushed,
             "settingsChanged": out.settings_changed,

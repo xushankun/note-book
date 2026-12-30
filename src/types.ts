@@ -257,6 +257,12 @@ export interface SyncDone {
   message: string
   /** 被同步彻底删除（墓碑/清除）的本地便笺 id；当前便笺命中时要处理脏草稿。 */
   removedIds?: string[]
+  /**
+   * 云恢复也会广播 sync://done，但带 source:'restore'。
+   * App 必须忽略它、只走 SyncSection 的 onRestoreRefresh，否则恢复会刷新两次，
+   * 两次异步刷新还可能互相覆盖当前便笺。
+   */
+  source?: 'restore'
 }
 
 /** 同步完成事件（主窗据此刷新列表/设置/当前便笺）。 */

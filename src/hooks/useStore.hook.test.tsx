@@ -316,6 +316,32 @@ describe('useStore 列表重载与过期响应', () => {
 
     expect(api.listNotes).toHaveBeenLastCalledWith('金桥', 'blue', false)
   })
+
+  it('setNotes 直接落列表，并作废还在飞的旧 reload（恢复后不被旧响应盖回）', async () => {
+    const { result } = await boot()
+    let releaseSlow!: (v: NoteSummary[]) => void
+    api.listNotes.mockImplementationOnce(
+      () => new Promise<NoteSummary[]>((r) => (releaseSlow = r)),
+    )
+
+    // 先发起一次 reload，但让它悬在半空
+    let reloading!: Promise<void>
+    act(() => {
+      reloading = result.current.actions.reload()
+    })
+    // 云恢复/同步自己读到的列表直接落库
+    act(() => {
+      result.current.actions.setNotes([summary('restored')])
+    })
+    expect(result.current.state.notes.map((n) => n.id)).toEqual(['restored'])
+
+    // 迟到的旧 reload 响应不能再把列表盖回旧数据
+    await act(async () => {
+      releaseSlow([summary('stale')])
+      await reloading
+    })
+    expect(result.current.state.notes.map((n) => n.id)).toEqual(['restored'])
+  })
 })
 
 describe('useStore 主题', () => {

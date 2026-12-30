@@ -1286,6 +1286,7 @@ describe('App 右键菜单与抽屉', () => {
 
   it('同步删除了当前便笺但草稿未落盘时，把草稿另存为新便笺，不卡死编辑器', async () => {
     h.autosave.isDirty.mockReturnValue(true)
+    api.listNotes.mockResolvedValue([summary('new1', { title: '标题 new1' })])
     const { actions } = setStore({
       notes: [summary('n1')],
       current: note('n1', { content: '用户刚改的内容' }),
@@ -1302,11 +1303,13 @@ describe('App 右键菜单与抽屉', () => {
     await waitFor(() => expect(api.createNote).toHaveBeenCalledWith('用户刚改的内容', null, true))
     expect(h.autosave.discard).toHaveBeenCalled()
     expect(actions.setCurrent).toHaveBeenCalledWith(expect.objectContaining({ id: 'new1' }))
+    expect(actions.setNotes).toHaveBeenCalledWith([expect.objectContaining({ id: 'new1' })])
     expect(actions.toast).toHaveBeenCalledWith('已保留未保存的修改', expect.any(String))
   })
 
   it('同步完成事件：按新库重读设置、列表和当前便笺', async () => {
     api.getSettings.mockResolvedValue({ ...settings(), theme: 'dark', fontSize: 'lg' })
+    api.listNotes.mockResolvedValue([summary('n1')])
     api.getNote.mockResolvedValue(note('n1', { content: '远端新正文' }))
     const { actions } = setStore({
       notes: [summary('n1')],
@@ -1324,8 +1327,140 @@ describe('App 右键菜单与抽屉', () => {
       expect(actions.setCurrent).toHaveBeenCalledWith(expect.objectContaining({ content: '远端新正文' })),
     )
     expect(actions.setSettings).toHaveBeenCalledWith(expect.objectContaining({ theme: 'dark' }))
-    expect(actions.reload).toHaveBeenCalled()
+    expect(actions.setNotes).toHaveBeenCalledWith([expect.objectContaining({ id: 'n1' })])
+    expect(api.listNotes).toHaveBeenCalledWith('', null, false)
     expect(api.getNote).toHaveBeenCalledWith('n1')
+  })
+
+  it('忽略 source:restore 的 sync://done：云恢复只由 onRestoreRefresh 刷新一次', async () => {
+    const { actions } = setStore({
+      notes: [summary('n1')],
+      current: note('n1'),
+    })
+    render(<App />)
+    await waitFor(() => expect(tauri.handlers['sync://done']).toBeTypeOf('function'))
+    api.getSettings.mockClear()
+    api.listNotes.mockClear()
+    api.getNote.mockClear()
+    actions.setCurrent.mockClear()
+    actions.setSettings.mockClear()
+    actions.setNotes.mockClear()
+
+    const handler = tauri.handlers['sync://done'] as unknown as (e: { payload: unknown }) => void
+    await act(async () => {
+      handler({
+        payload: {
+          pulled: 2,
+          pushed: false,
+          settingsChanged: true,
+          message: '',
+          removedIds: [],
+          source: 'restore',
+        },
+      })
+      await Promise.resolve()
+    })
+
+    expect(api.getSettings).not.toHaveBeenCalled()
+    expect(api.listNotes).not.toHaveBeenCalled()
+    expect(api.getNote).not.toHaveBeenCalled()
+    expect(actions.setCurrent).not.toHaveBeenCalled()
+    expect(actions.setSettings).not.toHaveBeenCalled()
+    expect(actions.setNotes).not.toHaveBeenCalled()
+    expect(actions.toast).not.toHaveBeenCalled()
+  })
+
+  it('普通同步删除当前便笺后选中同步列表的最新第一条（不停在空白编辑区）', async () => {
+    api.listNotes.mockResolvedValue([summary('n2', { title: '乙' })])
+    api.getNote.mockResolvedValue(note('n2', { content: '乙正文' }))
+    const { actions } = setStore({
+      notes: [summary('n1', { title: '甲' }), summary('n2', { title: '乙' })],
+      current: note('n1', { content: '甲正文' }),
+    })
+    render(<App />)
+    await waitFor(() => expect(tauri.handlers['sync://done']).toBeTypeOf('function'))
+
+    const handler = tauri.handlers['sync://done'] as unknown as (e: { payload: unknown }) => void
+    await act(async () => {
+      handler({
+        payload: {
+          pulled: 0,
+          pushed: false,
+          settingsChanged: false,
+          message: '',
+          removedIds: ['n1'],
+        },
+      })
+    })
+
+    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n2'))
+    await waitFor(() =>
+      expect(actions.setCurrent).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: 'n2', content: '乙正文' }),
+      ),
+    )
+    expect(actions.setNotes).toHaveBeenCalledWith([expect.objectContaining({ id: 'n2' })])
+    expect(h.autosave.discard).toHaveBeenCalled()
+  })
+
+  it('普通同步时当前便笺有未落盘输入则只刷新列表，不重载正文', async () => {
+    h.autosave.isDirty.mockReturnValue(true)
+    api.listNotes.mockResolvedValue([summary('n1')])
+    api.getNote.mockResolvedValue(note('n1', { content: '远端正文' }))
+    const { actions } = setStore({
+      notes: [summary('n1')],
+      current: note('n1', { content: '本地草稿' }),
+    })
+    render(<App />)
+    await waitFor(() => expect(tauri.handlers['sync://done']).toBeTypeOf('function'))
+
+    const handler = tauri.handlers['sync://done'] as unknown as (e: { payload: unknown }) => void
+    await act(async () => {
+      handler({
+        payload: {
+          pulled: 0,
+          pushed: false,
+          settingsChanged: false,
+          message: '',
+          removedIds: [],
+        },
+      })
+    })
+
+    await waitFor(() =>
+      expect(actions.setNotes).toHaveBeenCalledWith([expect.objectContaining({ id: 'n1' })]),
+    )
+    expect(api.getNote).not.toHaveBeenCalled()
+    expect(actions.setCurrent).not.toHaveBeenCalled()
+  })
+
+  it('普通同步列表刷新失败时提示「列表加载失败」，不把错误抛成未处理拒绝', async () => {
+    api.listNotes.mockRejectedValue(new Error('查询超时'))
+    const { actions } = setStore({
+      notes: [summary('n1')],
+      current: note('n1'),
+    })
+    render(<App />)
+    await waitFor(() => expect(tauri.handlers['sync://done']).toBeTypeOf('function'))
+
+    const handler = tauri.handlers['sync://done'] as unknown as (e: { payload: unknown }) => void
+    await act(async () => {
+      handler({
+        payload: {
+          pulled: 0,
+          pushed: false,
+          settingsChanged: false,
+          message: '',
+          removedIds: [],
+        },
+      })
+    })
+
+    await waitFor(() =>
+      expect(actions.toast).toHaveBeenCalledWith('列表加载失败', expect.stringContaining('查询超时')),
+    )
+    expect(actions.setNotes).not.toHaveBeenCalled()
+    expect(actions.setCurrent).not.toHaveBeenCalled()
   })
 
   it('云端恢复：遮罩要等 App 重载当前便笺后才解除', async () => {
@@ -1358,6 +1493,7 @@ describe('App 右键菜单与抽屉', () => {
       return true
     })
     api.getSettings.mockResolvedValue({ ...settings(), theme: 'dark' })
+    api.listNotes.mockResolvedValue([summary('n1', { title: '甲' })])
     api.getNote.mockImplementation(() => {
       order.push('getNote')
       return noteGate
@@ -1394,9 +1530,113 @@ describe('App 右键菜单与抽屉', () => {
     )
     await waitFor(() => expect(screen.queryByText(/正在从云端恢复/)).toBeNull())
     expect(actions.setSettings).toHaveBeenCalledWith(expect.objectContaining({ theme: 'dark' }))
-    expect(actions.reload).toHaveBeenCalled()
+    expect(actions.setNotes).toHaveBeenCalledWith([expect.objectContaining({ id: 'n1' })])
     yes.mockRestore()
   })
+
+  it('云端恢复：当前便笺不在恢复后的列表时选中最新第一条，不停在空白编辑区', async () => {
+    api.githubStatus.mockResolvedValue(
+      syncStatus({
+        loggedIn: true,
+        user: { login: 'alice', id: 1, name: 'Alice' },
+        repo: { owner: 'alice', name: 'notes', defaultBranch: 'main' },
+      }),
+    )
+    api.syncListSnapshots.mockResolvedValue([
+      { sha: 'abc1234def5678', shortSha: 'abc1234', message: '便笺同步：2 条', dateMs: Date.now() - 3_600_000 },
+    ])
+    api.syncRestoreSnapshot.mockResolvedValue({
+      backupPath: 'C:/data/pre.nbbackup',
+      noteCount: 2,
+      commit: 'new1',
+      message: '已从历史版本恢复',
+    })
+    api.listNotes.mockResolvedValue([summary('n2', { title: '乙' }), summary('n3', { title: '丙' })])
+    api.getNote.mockImplementation(async (id: string) => note(id, { content: `恢复后的 ${id}` }))
+    const { actions } = setStore({
+      notes: [summary('n1', { title: '甲' })],
+      current: note('n1', { content: '旧正文' }),
+    })
+    const yes = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    render(<App />)
+
+    fireEvent.click(screen.getByTitle('设置'))
+    fireEvent.click((await screen.findByText('从云端恢复…')).closest('button')!)
+    const item = await screen.findByText(/abc1234 · 便笺同步：2 条/)
+    fireEvent.click(item.closest('button')!)
+
+    await waitFor(() => expect(api.getNote).toHaveBeenCalledWith('n2'))
+    await waitFor(() =>
+      expect(actions.setCurrent).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'n2', content: '恢复后的 n2' }),
+      ),
+    )
+    await waitFor(() => expect(screen.queryByText(/正在从云端恢复/)).toBeNull())
+    expect(actions.setCurrent).not.toHaveBeenCalledWith(null)
+    expect(actions.setNotes).toHaveBeenCalledWith([
+      expect.objectContaining({ id: 'n2' }),
+      expect.objectContaining({ id: 'n3' }),
+    ])
+    expect(actions.toast).toHaveBeenCalledWith('已从云端恢复', expect.any(String))
+    yes.mockRestore()
+  })
+
+  it.each([
+    ['getSettings', () => api.getSettings.mockRejectedValue(new Error('读取设置失败')), '读取设置失败'],
+    ['listNotes', () => api.listNotes.mockRejectedValue(new Error('读取列表失败')), '读取列表失败'],
+    [
+      'getNote',
+      () => {
+        api.listNotes.mockResolvedValue([summary('n1', { title: '甲' })])
+        api.getNote.mockRejectedValue(new Error('读取正文失败'))
+      },
+      '读取正文失败',
+    ],
+  ])(
+    '云端恢复刷新在 %s 失败：解除遮罩、显示错误、不弹成功提示、清空旧草稿',
+    async (_name, arrange, errText) => {
+      api.githubStatus.mockResolvedValue(
+        syncStatus({
+          loggedIn: true,
+          user: { login: 'alice', id: 1, name: 'Alice' },
+          repo: { owner: 'alice', name: 'notes', defaultBranch: 'main' },
+        }),
+      )
+      api.syncListSnapshots.mockResolvedValue([
+        { sha: 'abc1234def5678', shortSha: 'abc1234', message: '便笺同步：2 条', dateMs: Date.now() - 3_600_000 },
+      ])
+      api.syncRestoreSnapshot.mockResolvedValue({
+        backupPath: 'C:/data/pre.nbbackup',
+        noteCount: 2,
+        commit: 'new1',
+        message: '已从历史版本恢复',
+      })
+      arrange()
+      h.autosave.isDirty.mockReturnValue(true)
+      const { actions } = setStore({
+        notes: [summary('n1', { title: '甲' })],
+        current: note('n1', { content: '旧正文' }),
+      })
+      const yes = vi.spyOn(window, 'confirm').mockReturnValue(true)
+      render(<App />)
+      await waitFor(() => expect(screen.getByDisplayValue('旧正文')).toBeTruthy())
+
+      fireEvent.click(screen.getByTitle('设置'))
+      fireEvent.click((await screen.findByText('从云端恢复…')).closest('button')!)
+      const item = await screen.findByText(/abc1234 · 便笺同步：2 条/)
+      fireEvent.click(item.closest('button')!)
+
+      await waitFor(() => expect(screen.getByRole('alert').textContent).toContain(errText))
+      await waitFor(() => expect(screen.queryByText(/正在从云端恢复/)).toBeNull())
+      expect(actions.toast).not.toHaveBeenCalled()
+      expect(h.autosave.discard).toHaveBeenCalled()
+      expect(actions.setCurrent).toHaveBeenLastCalledWith(null)
+      expect((document.getElementById('edBody') as HTMLTextAreaElement | null)?.value ?? '').toBe('')
+      expect(screen.queryByDisplayValue('旧正文')).toBeNull()
+      expect(screen.getByRole('dialog', { name: '设置' })).toBeTruthy()
+      yes.mockRestore()
+    },
+  )
 
   it('点回收站能打开回收站抽屉', async () => {
     setStore({ notes: [summary('n1')] })
@@ -1572,6 +1812,71 @@ describe('App 托盘与关窗', () => {
     act(() => tauri.handlers['app://hide-requested']?.())
     await waitFor(() => expect(actions.toast).toHaveBeenCalledWith('已取消关闭', expect.any(String)))
     expect(api.hideMainWindow).not.toHaveBeenCalled()
+  })
+
+  it('输入/重渲染不会重复注册关窗与隐藏监听，事件仍只处理一次', async () => {
+    const { actions } = setStore({ notes: [summary('n1')], current: note('n1') })
+    const { rerender } = render(<App />)
+    const hideRegistrations = () =>
+      tauri.listen.mock.calls.filter((c) => c[0] === 'app://hide-requested').length
+    expect(tauri.onCloseRequested).toHaveBeenCalledTimes(1)
+    expect(hideRegistrations()).toBe(1)
+
+    // 模拟真实 useAutosave 每次渲染返回新对象：旧实现把 autosave 放进依赖，
+    // 每敲一个字都会重挂监听，中间空窗里到达的关窗/隐藏事件会丢。
+    for (let i = 0; i < 3; i++) {
+      h.autosave = { ...h.autosave, onChange: vi.fn() }
+      await act(async () => {
+        rerender(<App />)
+        await Promise.resolve()
+      })
+    }
+    expect(tauri.onCloseRequested).toHaveBeenCalledTimes(1)
+    expect(hideRegistrations()).toBe(1)
+
+    act(() => tauri.handlers['app://hide-requested']?.())
+    await waitFor(() => expect(api.hideMainWindow).toHaveBeenCalledTimes(1))
+    expect(h.autosave.flush).toHaveBeenCalledTimes(1)
+    expect(actions.toast).not.toHaveBeenCalled()
+  })
+
+  it('frontendReady 等关闭/隐藏监听注册落地且 loading 结束后才调用', async () => {
+    let resolveClose!: (un: () => void) => void
+    let resolveHide!: (un: () => void) => void
+    tauri.onCloseRequested.mockImplementation(
+      () => new Promise<() => void>((r) => (resolveClose = r)),
+    )
+    tauri.listen.mockImplementation((event: string) => {
+      if (event === 'app://hide-requested') {
+        return new Promise<() => void>((r) => (resolveHide = r))
+      }
+      return Promise.resolve(() => {})
+    })
+    const { store } = setStore({ loading: true })
+    const { rerender } = render(<App />)
+
+    // 注册 Promise 还没落地：不能上报就绪
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 60))
+    })
+    expect(api.frontendReady).not.toHaveBeenCalled()
+
+    await act(async () => {
+      resolveClose(() => {})
+      resolveHide(() => {})
+      await Promise.resolve()
+    })
+    // 监听就绪但 loading 仍为 true：继续等首屏加载完成
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 60))
+    })
+    expect(api.frontendReady).not.toHaveBeenCalled()
+
+    ;(store as unknown as { state: { loading: boolean } }).state.loading = false
+    await act(async () => {
+      rerender(<App />)
+    })
+    await waitFor(() => expect(api.frontendReady).toHaveBeenCalled(), { timeout: 1000 })
   })
 })
 

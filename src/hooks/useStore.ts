@@ -164,6 +164,13 @@ export function useStore() {
     }
   }, [state.query, state.filterColor])
 
+  /* 同步/云恢复自己重读到的列表：必须推荐请求序号，作废恢复前还在飞的
+   * 搜索/刷新请求；否则迟到的旧列表会盖回刚恢复的列表，编辑区又被带偏。 */
+  const setNotes = useCallback((notes: NoteSummary[]) => {
+    reqSeq.current += 1
+    dispatch({ type: 'notes', notes })
+  }, [])
+
   useEffect(() => {
     if (state.loading || state.fatal) return
     // 搜索输入防抖。
@@ -256,6 +263,7 @@ export function useStore() {
       closeToast: () => dispatch({ type: 'closeToast' }),
       setUndo: (note: { id: string; title: string } | null) => dispatch({ type: 'undo', note }),
       reload,
+      setNotes,
       setCurrent: (note: Note | null) => dispatch({ type: 'current', note }),
       setSwitching: (on: boolean) => dispatch({ type: 'switching', on }),
       patchCurrent: (patch: Partial<Note>) => dispatch({ type: 'patchCurrent', patch }),
@@ -264,7 +272,7 @@ export function useStore() {
       setSettings: (settings: Settings) => dispatch({ type: 'settings', settings }),
       setInfo: (info: AppInfo) => dispatch({ type: 'info', info }),
     }),
-    [reload],
+    [reload, setNotes],
   )
 
   return { state, actions, dispatch }

@@ -289,4 +289,31 @@ describe('useAutosave', () => {
     expect(saveNote).toHaveBeenCalledWith('n1', '第二笔')
     expect(saveNote).toHaveBeenCalledTimes(2)
   })
+
+  it('返回对象与回调在重渲染、actions 身份变化时保持稳定（关窗监听不重挂）', () => {
+    const { store } = fakeStore()
+    const { result, rerender } = renderHook(
+      ({ s }: { s: Store }) => useAutosave(s, 'n1'),
+      { initialProps: { s: store } },
+    )
+    const first = result.current
+
+    rerender({ s: store })
+    expect(result.current).toBe(first)
+    expect(result.current.flush).toBe(first.flush)
+    expect(result.current.onChange).toBe(first.onChange)
+    expect(result.current.discard).toBe(first.discard)
+    expect(result.current.isDirty).toBe(first.isDirty)
+
+    // useStore 的 actions 会随查询条件变化而换身份；保存回调不能跟着换。
+    const nextStore = {
+      ...store,
+      actions: {
+        ...store.actions,
+      },
+    } as unknown as Store
+    rerender({ s: nextStore })
+    expect(result.current).toBe(first)
+    expect(result.current.flush).toBe(first.flush)
+  })
 })

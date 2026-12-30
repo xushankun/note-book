@@ -14,6 +14,28 @@ pub const API_BASE: &str = "https://api.github.com";
 pub const OAUTH_BASE: &str = "https://github.com";
 const UA: &str = concat!("notes-book/", env!("CARGO_PKG_VERSION"));
 
+/// 单次 GitHub HTTP 响应读取上限（有界）。
+///
+/// 同步文件单文件上限 12MiB（见 `core::sync::MAX_SYNC_JSON_BYTES`），Git blob 读取又以
+/// base64 返回（约膨胀 4/3，再加 JSON 外壳与 GitHub 的换行），约 17MiB。这里放到 24MiB：
+/// 既给旧版本已经推送的「略超 12MiB」文件留出读取余量，也防止异常/恶意响应吃光内存。
+/// 上限任意调小前都要重新核对这个 4/3 关系，否则会重新出现「能推上去但拉不下来」。
+pub const MAX_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+/// Git blob 解码后的文本上限。24MiB 响应按 base64 解码最多约 18MiB，与响应上限对齐，
+/// 兜底阻止伪造的超大 `content` 字段（或测试传输层）绕过 `MAX_RESPONSE_BYTES`。
+pub const MAX_BLOB_TEXT_BYTES: usize = 18 * 1024 * 1024;
+
+// 编译期守住常量关系：同步上限经 base64 膨胀 + JSON 外壳/换行后必须仍落在读取上限内，
+// 且读取上限本身有界。改大任一上限时如果忘了同步调整另一个，这里会直接编译失败。
+const _: () = assert!(MAX_BLOB_TEXT_BYTES < MAX_RESPONSE_BYTES);
+const _: () = assert!(MAX_RESPONSE_BYTES <= 32 * 1024 * 1024);
+const _: () = assert!(
+    (crate::core::sync::MAX_SYNC_JSON_BYTES / 3 + 1) * 4
+        + crate::core::sync::MAX_SYNC_JSON_BYTES / 50
+        + 64 * 1024
+        < MAX_RESPONSE_BYTES
+);
+
 /// 环境变量覆盖 client_id。部署/调试时不必改源码。
 pub const CLIENT_ID_ENV: &str = "NOTES_BOOK_GITHUB_CLIENT_ID";
 /// 内置 OAuth App client_id（便笺自己的 GitHub OAuth App，已勾选 Enable Device Flow）。
@@ -109,6 +131,18 @@ fn network_error(e: ureq::Error) -> String {
     }
 }
 
+/// 响应读取失败时给用户能看懂的原因。ureq 的 `BodyExceedsLimit` 默认是英文且只带数字，
+/// 直接透出会让用户误以为是网络故障；超限说明仓库里有异常大的文件。
+fn describe_response_read_error(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::BodyExceedsLimit(limit) => format!(
+            "GitHub 响应超过读取上限（{limit} 字节 / {} MiB），已中止读取；请检查同步仓库里是否有异常大的文件",
+            MAX_RESPONSE_BYTES / (1024 * 1024)
+        ),
+        other => format!("读取 GitHub 响应失败：{other}"),
+    }
+}
+
 impl Transport for UreqTransport {
     fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
         let auth = req.token.as_ref().map(|t| format!("Bearer {t}"));
@@ -143,12 +177,15 @@ impl Transport for UreqTransport {
             Err(e) => return Err(network_error(e)),
         };
         let status = resp.status().as_u16();
-        let body = resp
+        let body = match resp
             .body_mut()
             .with_config()
-            .limit(20 * 1024 * 1024)
+            .limit(MAX_RESPONSE_BYTES as u64)
             .read_to_string()
-            .map_err(|e| format!("读取 GitHub 响应失败：{e}"))?;
+        {
+            Ok(body) => body,
+            Err(e) => return Err(describe_response_read_error(&e)),
+        };
         Ok(HttpResponse { status, body })
     }
 }
@@ -624,6 +661,14 @@ impl Github {
         serde_json::from_value(tree).map_err(|e| GhError::Parse(e.to_string()))
     }
 
+    /// 把 Git blob 响应解码成文本。真实传输层已经限制原始响应体，这里再校验一次
+    /// `content` 与解码后的字节数：测试传输层、或将来新增的传输实现都不该绕过读取上限。
+    fn decode_blob_response(v: &serde_json::Value) -> GhResult<String> {
+        let encoding = v.get("encoding").and_then(|x| x.as_str()).unwrap_or("base64");
+        let content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
+        decode_blob_content(content, encoding, MAX_RESPONSE_BYTES, MAX_BLOB_TEXT_BYTES)
+    }
+
     pub fn get_blob_text(
         &self,
         token: &str,
@@ -633,16 +678,7 @@ impl Github {
     ) -> GhResult<String> {
         let url = self.git_url(owner, repo, &format!("git/blobs/{sha}"));
         let v = self.get_json(&url, Some(token))?;
-        let encoding = v.get("encoding").and_then(|x| x.as_str()).unwrap_or("base64");
-        let content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
-        if encoding == "base64" {
-            let bytes = crate::core::update::base64_decode(content)
-                .ok_or_else(|| GhError::Parse("GitHub 返回的 blob 不是合法 base64".into()))?;
-            String::from_utf8(bytes)
-                .map_err(|_| GhError::Parse("同步文件不是 UTF-8 文本".into()))
-        } else {
-            Ok(content.to_string())
-        }
+        Self::decode_blob_response(&v)
     }
 
     pub fn create_blob(
@@ -752,6 +788,35 @@ impl Github {
         }
         Ok(())
     }
+}
+
+/// 解码 blob 文本并按给定上限校验。上限作为参数传入，便于用很小的值覆盖边界
+/// （否则测试要分配 24MiB 字符串才能碰到常量边界）。
+fn decode_blob_content(
+    content: &str,
+    encoding: &str,
+    max_response_bytes: usize,
+    max_text_bytes: usize,
+) -> GhResult<String> {
+    if content.len() > max_response_bytes {
+        return Err(GhError::Invalid(format!(
+            "GitHub 返回的 blob 响应超过读取上限（{} 字节，上限 {max_response_bytes} 字节），无法读取",
+            content.len()
+        )));
+    }
+    let bytes = if encoding == "base64" {
+        crate::core::update::base64_decode(content)
+            .ok_or_else(|| GhError::Parse("GitHub 返回的 blob 不是合法 base64".into()))?
+    } else {
+        content.as_bytes().to_vec()
+    };
+    if bytes.len() > max_text_bytes {
+        return Err(GhError::Invalid(format!(
+            "GitHub 上的同步文件超过读取上限（{} 字节，上限 {max_text_bytes} 字节），无法读取",
+            bytes.len()
+        )));
+    }
+    String::from_utf8(bytes).map_err(|_| GhError::Parse("同步文件不是 UTF-8 文本".into()))
 }
 
 #[cfg(test)]
@@ -926,6 +991,46 @@ mod tests {
             r#"{"content":"aGVsbG8K\nd29ybGQ=","encoding":"base64"}"#.into(),
         )]);
         assert_eq!(gh.get_blob_text("t", "o", "r", "sha").unwrap(), "hello\nworld");
+    }
+
+    #[test]
+    fn blob_read_limit_boundaries_and_base64_decode() {
+        // 正常 base64 解码仍可用（含 padding）。
+        assert_eq!(
+            decode_blob_content("aGVsbG8=", "base64", 16, 8).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            decode_blob_content("aGVsbG8K\nd29ybGQ=", "base64", 64, 16).unwrap(),
+            "hello\nworld"
+        );
+        // 响应 content 恰好到上限应允许，超过 1 字节必须拒绝并给出中文上限错误。
+        assert_eq!(
+            decode_blob_content("12345678", "utf-8", 8, 100).unwrap(),
+            "12345678"
+        );
+        let err = decode_blob_content("123456789", "utf-8", 8, 100).unwrap_err();
+        assert!(matches!(err, GhError::Invalid(_)));
+        assert!(err.to_string().contains("读取上限"), "{err}");
+        // 解码后的文本超限也必须拒绝，不能只信响应体大小。
+        assert_eq!(
+            decode_blob_content("aGVsbG8=", "base64", 8, 5).unwrap()
+                .as_str(),
+            "hello"
+        );
+        let err = decode_blob_content("aGVsbG8=", "base64", 8, 4).unwrap_err();
+        assert!(err.to_string().contains("读取上限"), "{err}");
+    }
+
+    #[test]
+    fn response_read_limit_errors_are_readable_and_bounded() {
+        // 常量之间的 base64/上限关系由模块顶部的 const assert 在编译期检查。
+        let over = ureq::Error::BodyExceedsLimit(MAX_RESPONSE_BYTES as u64);
+        let msg = describe_response_read_error(&over);
+        assert!(msg.contains("读取上限"), "超限错误应可读：{msg}");
+        assert!(msg.contains("24 MiB"), "错误里应说明上限：{msg}");
+        let other = describe_response_read_error(&ureq::Error::HostNotFound);
+        assert!(other.contains("读取 GitHub 响应失败"), "{other}");
     }
 
     #[test]

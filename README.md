@@ -278,7 +278,7 @@ npm run regress -- --no-e2e --allow-skip   # 单元 + Rust（改后端时用）
 npm run regress -- --no-multi --allow-skip # 跳过两层探针（少等一分钟）
 ```
 
-输出是一张表，不是滚屏（下面是 2026-12-29 各层实测汇总）：
+输出是一张表，不是滚屏（下面是 2026-12-30 各层实测汇总）：
 
 **e2e 那一步的耗时波动最大**：需要重建前端与 debug exe 时会到 90s 以上，一次完整回归实测 253s（7 层、2026-12-13）；纯增量时 60s 上下。其余几层与缓存无关。
 
@@ -286,14 +286,14 @@ npm run regress -- --no-multi --allow-skip # 跳过两层探针（少等一分�
 ════════════════════════════════════════
  回归结果  通过   8/8 层
 ════════════════════════════════════════
- ✓ 单元     887 条通过      覆盖 约 92.4%
+ ✓ 单元     908 条通过      覆盖 约 92.4%
  ✓ e2e    69/69 通过
  ✓ 备份     14/14 通过
  ✓ 多窗口    33/33 通过
  ✓ 视觉     47/47 通过
  ✓ 交互     14/14 通过
  ✓ UIA      8/8 通过
- ✓ Rust   229 passed + 6 ignored
+ ✓ Rust   250 passed + 6 ignored
 ════════════════════════════════════════
 ```
 
@@ -344,7 +344,7 @@ python uia/run.py             # 原生窗口层（8 条断言：关窗进托盘�
 node .shots/probe-wal.mjs     # WAL 归零专项（5 条），同上
 node .shots/probe-update.mjs  # 更新链路专项（13 条，验到待安装为止），需要旧版本号的构建
 node .shots/e2e.mjs --exe <path>  # 换成任意带调试端口的产物（release 版也行）
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（229 passed + 6 ignored）
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（250 passed + 6 ignored）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（7 项）
 ```
@@ -411,7 +411,7 @@ npm run verify:bundle        # 打包产物校验（7 项）
 
 ### 前端测试
 
-2026-12-29 实测：36 个文件、**887 条**（v0.8.1 后新增：恢复后全量刷新、`boot-theme`、同步删除脏草稿另存、云端恢复锁编辑、回焦不覆盖、贴纸初始置顶等回归；本日修复又补了保存重试、键盘与恢复相关用例）。下面各文件的条数是早先快照，会继续漂移。
+2026-12-30 实测：36 个文件、**908 条**（v0.8.1 后新增：恢复后全量刷新、`boot-theme`、同步删除脏草稿另存、云端恢复锁编辑、回焦不覆盖、贴纸初始置顶、保存重试、键盘与恢复等回归；v0.8.7 又补了云恢复单路径/错误处理、监听稳定性、焦点管理与存储竞态用例）。下面各文件的条数是早先快照，会继续漂移。
 
 | 文件 | 条数 | 覆盖什么 |
 |---|---|---|
@@ -454,16 +454,16 @@ npm run verify:bundle        # 打包产物校验（7 项）
 ### 覆盖率怎么说才诚实
 
 `npm run test:coverage` 统计 `src` 下 **35 个运行时源码文件**（App + 12 个组件 + 11 个 hook
- + 10 个 lib 文件 + `boot-theme.ts`），下面是 2026-12-29 的实测（v8 provider）。不在分母里的有四个：
+ + 10 个 lib 文件 + `boot-theme.ts`），下面是 2026-12-30 的实测（v8 provider）。不在分母里的有四个：
 `types.ts`（纯类型声明）、`main.tsx`（三行挂载）、`sticker.tsx`（贴纸入口，逻辑全在
 `useStickerWindow` 里，有测试）、`perf.ts`（只有打点与 `console`）。前两个写在
 `vitest.config.ts` 的 `exclude` 里，后两个本来就不在 `include` 的匹配范围内：
 
 | 指标 | 数字 |
 |---|---|
-| 语句 / 行 | 约 92.4%（行约 95.4%；两次实测 92.37–92.41%） |
-| 分支 | 约 87.5%（87.47–87.54%） |
-| 函数 | 91.62% |
+| 语句 / 行 | 约 92.4%（行约 95.4%） |
+| 分支 | 约 87.1% |
+| 函数 | 91.24% |
 | `src/lib/*`（10 个文件） | **语句 / 行 / 函数 100%，分支 99.16%**（硬门槛） |
 | `lib` 分支最低的 | `text.ts` 97.77%（门槛 95%，其余 9 个文件均 ≥ 100%） |
 | 行 100% 的组件 | `CaptureOverlay` / `TitleBar` / `TodoDrawer` / `StickerBody` / `Overlays` / `TrashDrawer` |
@@ -472,9 +472,9 @@ npm run verify:bundle        # 打包产物校验（7 项）
 | `Editor` | 92.30%，分支 89.52%，函数 92.85% |
 | `icons.tsx` | 97.67%，分支 95.00%，函数 95.23% |
 | `useStore` / `useActiveNoteSync` / `useStickerAppearance` | 100% / 93.33% / 100% |
-| `useAutosave` | 92.07%，函数 68.42% |
+| `useAutosave` | 92.30%，函数 70.00% |
 | `useStickerWindow` | 87.64%，分支 66.66%，函数 95.23% |
-| `App.tsx` | 82.09%，分支 81.18%，函数 **74.50%**（最弱一环；拖放、托盘、删除与改色都已搬出，剩内联箭头） |
+| `App.tsx` | 83.37%，分支 80.18%，函数 **72.97%**（最弱一环；拖放、托盘、删除与改色都已搬出，剩内联箭头） |
 
 **门槛只卡 `src/lib/` 十个文件**（语句 / 行 / 函数 100%，分支 95%），从 `vitest.config.ts` 的 glob 阈值生效。其余只统计、不设门槛，理由：
 
@@ -507,7 +507,7 @@ npm run verify:bundle        # 打包产物校验（7 项）
 
 ### Rust 测试
 
-2026-12-29 实测：**235 条 = 229 passed + 6 ignored**（`cargo test --lib -- --list` 汇总）。
+2026-12-30 实测：**256 条 = 250 passed + 6 ignored**（`cargo test --lib -- --list` 汇总）。
 
 > 6 条 `#[ignore]` 是真需要外部样本的：2 条要连真实 GitHub（`NOTESBOOK_NET_TEST=1`），
 > 2 条要对打包产物做真实 minisign 验签（`NOTESBOOK_SIG_SAMPLE=<安装包 exe>`），
@@ -614,14 +614,14 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 
 **release 版和安装后的程序都要各跑一遍**。debug 版能过不代表交付物能过 —— 资源路径、图标、权限清单在 release 下才最终确定，白屏 bug 就只在 release 里出现。
 
-2026-12-29（v0.8.5）的验收结果：
+2026-12-30（v0.8.7）的验收结果：
 
 | 层面 | 结果 | 是否在 CI |
 |---|---|---|
-| 前端单元测试 | 887 / 887 | ✅ |
+| 前端单元测试 | 908 / 908 | ✅ |
 | lib 层覆盖率 | 语句/行/函数 100%，分支 99.16%（门槛 ≥95%） | ✅ 硬门槛 |
 | 全 src 覆盖率 | 约 92.4%（行约 95.4%） | ✅ 仅统计 |
-| Rust 测试 | 229 passed / 6 ignored（共 235 条；6 条 ignored 见上） | ✅（ignored 显式列出） |
+| Rust 测试 | 250 passed / 6 ignored（共 256 条；6 条 ignored 见上） | ✅（ignored 显式列出） |
 | 端到端（debug 版） | 69 / 69 | ✅ |
 | 多窗口验收 | 33 / 33 | ✅ |
 | 视觉与交互核对 | 47 / 47 | ✅ |

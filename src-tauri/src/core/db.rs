@@ -72,6 +72,199 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// 备份 zip 唯一允许的两个条目。旧实现直接 `ZipArchive::extract`，既会接受额外条目/
+/// 路径穿越，也没有大小与压缩比上限，恶意 zip 可以在任何校验之前写满磁盘或耗尽内存。
+const BACKUP_ALLOWED_ENTRIES: [&str; 2] = ["manifest.json", "notes.db"];
+/// 先限制中央目录条目数，避免遍历成千上万个条目的 zip 再逐个报错。
+/// 白名单本身只允许 2 个不重复条目，这里仍显式设一个小上限作为第一道闸。
+const MAX_BACKUP_ENTRIES: usize = 8;
+/// manifest 只是几百字节的元数据；限制 1MiB 防止恶意 zip 用超大 manifest 撑爆内存。
+const MAX_BACKUP_MANIFEST_BYTES: u64 = 1024 * 1024;
+/// notes.db 解压后的字节上限。正常便笺库远小于 512MiB，这里主要给恶意压缩包一个
+/// 硬上限，避免解压写满磁盘。
+const MAX_BACKUP_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+// 两个条目解压后的总字节上限。
+const MAX_BACKUP_TOTAL_BYTES: u64 = MAX_BACKUP_ENTRY_BYTES + MAX_BACKUP_MANIFEST_BYTES;
+/// 压缩比上限：正常 SQLite 库即使正文高度重复，页头/索引也会把整体压缩比压到
+/// 几百倍以内；典型 zip bomb 则轻松超过千倍。
+const MAX_BACKUP_COMPRESSION_RATIO: u64 = 500;
+/// 小条目不做压缩比检查，避免误伤合法的小文件；字节上限仍然生效。
+/// 正常的 manifest.json 只有几百字节、notes.db 至少约 20KiB 且压缩比仅几十倍，
+/// 4KiB 以上才做压缩比检查不会误伤正常备份，又能尽早拦住小体积的压缩炸弹。
+const BACKUP_RATIO_CHECK_MIN_BYTES: u64 = 4 * 1024;
+const BACKUP_IO_CHUNK_BYTES: usize = 64 * 1024;
+
+/// 解压限制集中成一个结构，生产用上面的常量；测试用很小的阈值即可覆盖
+/// 单文件/总字节/条目数的边界，不必真的造几百 MiB 的压缩包。
+#[derive(Debug, Clone, Copy)]
+struct BackupLimits {
+    max_entries: usize,
+    max_manifest_bytes: u64,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+    max_ratio: u64,
+    ratio_check_min_bytes: u64,
+}
+
+impl Default for BackupLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: MAX_BACKUP_ENTRIES,
+            max_manifest_bytes: MAX_BACKUP_MANIFEST_BYTES,
+            max_entry_bytes: MAX_BACKUP_ENTRY_BYTES,
+            max_total_bytes: MAX_BACKUP_TOTAL_BYTES,
+            max_ratio: MAX_BACKUP_COMPRESSION_RATIO,
+            ratio_check_min_bytes: BACKUP_RATIO_CHECK_MIN_BYTES,
+        }
+    }
+}
+
+fn check_backup_ratio(
+    name: &str,
+    uncompressed: u64,
+    compressed: u64,
+    limits: &BackupLimits,
+) -> AppResult<()> {
+    if uncompressed < limits.ratio_check_min_bytes {
+        return Ok(());
+    }
+    if compressed == 0 || uncompressed > compressed.saturating_mul(limits.max_ratio) {
+        return Err(AppError::Invalid(format!(
+            "备份条目 {name} 压缩比异常（解压后 {uncompressed} 字节，压缩后 {compressed} 字节），疑似压缩炸弹，已拒绝"
+        )));
+    }
+    Ok(())
+}
+
+/// 按白名单逐条流式解压 `.nbbackup`，边写边计数。
+///
+/// 不调用 `ZipArchive::extract`：它会把所有条目按归档内路径写盘，且不做任何
+/// 大小/压缩比限制。这里只允许 manifest.json 与 notes.db，拒绝重复条目、目录、
+/// 符号链接、加密条目与路径穿越；先看声明大小做快速拒绝，再在流式写出时按实际
+/// 字节数复查上限与压缩比（声明大小可以伪造）。失败时临时目录由 TempDirGuard 清理。
+fn extract_backup_archive<R: std::io::Read + std::io::Seek>(
+    zipr: &mut zip::ZipArchive<R>,
+    dest_dir: &Path,
+    limits: &BackupLimits,
+) -> AppResult<()> {
+    use std::io::{Read, Write};
+
+    // zip crate 读取时按文件名去重（后写覆盖先写），所以重复条目不会出现在 by_index 遍历里，
+    // 必须显式检查；否则同名条目只留下后一份，与前方的白名单/一致性假设不符。
+    if zipr.has_duplicate_names() {
+        return Err(AppError::Invalid(
+            "备份文件包含重复条目（同一文件名出现多次），已拒绝".into(),
+        ));
+    }
+    if zipr.len() > limits.max_entries {
+        return Err(AppError::Invalid(format!(
+            "备份文件条目过多（{} 个，最多允许 {} 个）",
+            zipr.len(),
+            limits.max_entries
+        )));
+    }
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut total_declared = 0u64;
+    let mut plan: Vec<(usize, String, u64, u64)> = Vec::new();
+    for i in 0..zipr.len() {
+        let entry = zipr.by_index(i)?;
+        let name = entry.name()?.into_owned();
+        if !BACKUP_ALLOWED_ENTRIES.contains(&name.as_str()) {
+            return Err(AppError::Invalid(format!(
+                "备份文件包含不允许的条目：{name}（只接受 manifest.json 与 notes.db，拒绝额外文件与路径穿越）"
+            )));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(AppError::Invalid(format!("备份文件包含重复条目：{name}")));
+        }
+        if !entry.is_file() {
+            return Err(AppError::Invalid(format!(
+                "备份条目 {name} 不是普通文件，已拒绝"
+            )));
+        }
+        if entry.encrypted() {
+            return Err(AppError::Invalid(format!(
+                "备份条目 {name} 已加密，无法恢复"
+            )));
+        }
+        let size = entry.size();
+        let compressed = entry.compressed_size();
+        let cap = if name == "manifest.json" {
+            limits.max_manifest_bytes.min(limits.max_entry_bytes)
+        } else {
+            limits.max_entry_bytes
+        };
+        if size > cap {
+            return Err(AppError::Invalid(format!(
+                "备份条目 {name} 过大（{size} 字节，上限 {cap} 字节），已拒绝"
+            )));
+        }
+        total_declared = total_declared.checked_add(size).ok_or_else(|| {
+            AppError::Invalid("备份文件解压后大小溢出，已拒绝".into())
+        })?;
+        if total_declared > limits.max_total_bytes {
+            return Err(AppError::Invalid(format!(
+                "备份文件解压后总大小超过上限（{total_declared} 字节，上限 {} 字节），已拒绝",
+                limits.max_total_bytes
+            )));
+        }
+        check_backup_ratio(&name, size, compressed, limits)?;
+        plan.push((i, name, size, compressed));
+    }
+    if !seen.contains("manifest.json") {
+        return Err(AppError::Invalid("备份文件缺少 manifest.json".into()));
+    }
+    if !seen.contains("notes.db") {
+        return Err(AppError::Invalid("备份文件缺少 notes.db".into()));
+    }
+
+    let mut total_written = 0u64;
+    let mut buf = vec![0u8; BACKUP_IO_CHUNK_BYTES];
+    for (idx, name, declared_size, compressed) in plan {
+        let mut entry = zipr.by_index(idx)?;
+        let cap = if name == "manifest.json" {
+            limits.max_manifest_bytes.min(limits.max_entry_bytes)
+        } else {
+            limits.max_entry_bytes
+        };
+        let out_path = dest_dir.join(&name);
+        let mut out = fs::File::create(&out_path)?;
+        let mut written = 0u64;
+        loop {
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            written = written.checked_add(n as u64).ok_or_else(|| {
+                AppError::Invalid(format!("备份条目 {name} 解压大小溢出，已拒绝"))
+            })?;
+            if written > cap {
+                return Err(AppError::Invalid(format!(
+                    "备份条目 {name} 解压后超过大小上限（{written} 字节，上限 {cap} 字节），已拒绝"
+                )));
+            }
+            total_written = total_written.checked_add(n as u64).ok_or_else(|| {
+                AppError::Invalid("备份文件解压后总大小溢出，已拒绝".into())
+            })?;
+            if total_written > limits.max_total_bytes {
+                return Err(AppError::Invalid(format!(
+                    "备份文件解压后总大小超过上限（{total_written} 字节，上限 {} 字节），已拒绝",
+                    limits.max_total_bytes
+                )));
+            }
+            // 声明大小可能被伪造；按实际流出的字节继续检查压缩比。
+            check_backup_ratio(&name, written, compressed, limits)?;
+            out.write_all(&buf[..n])?;
+        }
+        if written != declared_size {
+            return Err(AppError::Invalid(format!(
+                "备份条目 {name} 解压大小与声明不一致（声明 {declared_size} 字节，实际 {written} 字节），已拒绝"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 只给测试用：restore 的临时目录名固定前缀，扫描 %TEMP% 断言不泄漏时
 /// 需要把并发跑的其它恢复用例串行化，避免把别人正在用的目录当成泄漏。
 #[cfg(test)]
@@ -1458,8 +1651,8 @@ impl Db {
         // RAII guard：下面任意 `?` 提前返回都会删掉这个临时目录，不再手工 cleanup。
         let tmp_dir = TempDirGuard::new("notesbook-rs")?;
 
-        // ---- 1. 解包 ----
-        zipr.extract(tmp_dir.path())?;
+        // ---- 1. 按白名单流式解包并限制条目数/大小/压缩比 ----
+        extract_backup_archive(&mut zipr, tmp_dir.path(), &BackupLimits::default())?;
         drop(zipr);
 
         let manifest_path = tmp_dir.path().join("manifest.json");
@@ -1597,14 +1790,15 @@ impl Db {
 
             zipw.start_file("notes.db", opts)?;
             {
-                use std::io::Write;
-                let bytes = fs::read(&snap)?;
-                zipw.write_all(&bytes)?;
+                // 流式复制：notes.db 可能很大，fs::read 会把整库读进内存再写进 zip，
+                // 备份时额外占用一份整库大小的内存。
+                let mut src = fs::File::open(&snap)?;
+                std::io::copy(&mut src, &mut zipw)?;
             }
             zipw.start_file("manifest.json", opts)?;
             {
-                use std::io::Write;
-                zipw.write_all(&fs::read(&manifest_path)?)?;
+                let mut src = fs::File::open(&manifest_path)?;
+                std::io::copy(&mut src, &mut zipw)?;
             }
             zipw.finish()?;
         }
@@ -2650,6 +2844,259 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .filter(|name| name.starts_with("notesbook-rs-"))
             .collect()
+    }
+
+    fn write_backup_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let f = fs::File::create(path).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opts: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in entries {
+            z.start_file(*name, opts).unwrap();
+            z.write_all(data).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    /// zip crate 的写入器会拒绝重复文件名；手工拼一个 stored（不压缩）zip，
+    /// 专门覆盖「归档里出现两个同名条目」这一读取侧攻击面。
+    fn write_duplicate_backup_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        fn u16le(out: &mut Vec<u8>, v: u16) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        fn u32le(out: &mut Vec<u8>, v: u32) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut local = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let offset = local.len() as u32;
+            let name_bytes = name.as_bytes();
+            let size = data.len() as u32;
+            u32le(&mut local, 0x0403_4b50);
+            u16le(&mut local, 20);
+            u16le(&mut local, 0); // flags
+            u16le(&mut local, 0); // stored
+            u16le(&mut local, 0); // time
+            u16le(&mut local, 0); // date
+            u32le(&mut local, 0); // crc（本用例会在读取内容前因重复条目被拒）
+            u32le(&mut local, size);
+            u32le(&mut local, size);
+            u16le(&mut local, name_bytes.len() as u16);
+            u16le(&mut local, 0);
+            local.extend_from_slice(name_bytes);
+            local.extend_from_slice(data);
+
+            u32le(&mut central, 0x0201_4b50);
+            u16le(&mut central, 20); // version made by
+            u16le(&mut central, 20); // version needed
+            u16le(&mut central, 0); // flags
+            u16le(&mut central, 0); // stored
+            u16le(&mut central, 0); // time
+            u16le(&mut central, 0); // date
+            u32le(&mut central, 0); // crc
+            u32le(&mut central, size);
+            u32le(&mut central, size);
+            u16le(&mut central, name_bytes.len() as u16);
+            u16le(&mut central, 0); // extra
+            u16le(&mut central, 0); // comment
+            u16le(&mut central, 0); // disk
+            u16le(&mut central, 0); // internal attrs
+            u32le(&mut central, 0); // external attrs
+            u32le(&mut central, offset);
+            central.extend_from_slice(name_bytes);
+        }
+        let central_offset = local.len() as u32;
+        let central_size = central.len() as u32;
+        local.extend_from_slice(&central);
+        u32le(&mut local, 0x0605_4b50);
+        u16le(&mut local, 0);
+        u16le(&mut local, 0);
+        u16le(&mut local, entries.len() as u16);
+        u16le(&mut local, entries.len() as u16);
+        u32le(&mut local, central_size);
+        u32le(&mut local, central_offset);
+        u16le(&mut local, 0);
+        fs::write(path, &local).unwrap();
+    }
+
+    fn bad_backup_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("nb-restore-{tag}-{}.nbbackup", new_id()))
+    }
+
+    #[test]
+    fn restore_backup_rejects_extra_entries_and_path_traversal() {
+        let _lock = RESTORE_TMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut db = tmp_db();
+        db.create("现有数据", None, false).unwrap();
+        let before_tmp = restore_temp_dirs();
+
+        let extra = bad_backup_path("extra");
+        write_backup_zip(
+            &extra,
+            &[
+                ("manifest.json", b"{}"),
+                ("notes.db", b"not a database"),
+                ("evil.txt", b"extra"),
+            ],
+        );
+        let err = db.restore_backup(&extra).unwrap_err().to_string();
+        assert!(err.contains("不允许"), "额外条目应被拒绝：{err}");
+        assert!(err.contains("evil.txt"), "错误里应指出非法条目：{err}");
+        assert_eq!(db.list("", None, false).unwrap().len(), 1, "拒绝后现有数据不变");
+
+        let traversal = bad_backup_path("traversal");
+        write_backup_zip(
+            &traversal,
+            &[("manifest.json", b"{}"), ("../notes.db", b"not a database")],
+        );
+        let err = db.restore_backup(&traversal).unwrap_err().to_string();
+        assert!(err.contains("不允许"), "路径穿越条目应被拒绝：{err}");
+        assert!(err.contains("../notes.db"), "错误里应指出非法条目：{err}");
+
+        assert_eq!(restore_temp_dirs(), before_tmp, "拒绝后不能留下解包临时目录");
+        let _ = fs::remove_file(&extra);
+        let _ = fs::remove_file(&traversal);
+    }
+
+    #[test]
+    fn restore_backup_rejects_duplicate_and_excessive_entries() {
+        let _lock = RESTORE_TMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut db = tmp_db();
+        db.create("现有数据", None, false).unwrap();
+
+        let dup = bad_backup_path("dup");
+        write_duplicate_backup_zip(
+            &dup,
+            &[
+                ("manifest.json", b"{}"),
+                ("notes.db", b"first"),
+                ("notes.db", b"second"),
+            ],
+        );
+        let err = db.restore_backup(&dup).unwrap_err().to_string();
+        assert!(err.contains("重复条目"), "重复条目应被拒绝：{err}");
+        assert_eq!(db.list("", None, false).unwrap().len(), 1);
+
+        let many = bad_backup_path("many");
+        write_backup_zip(
+            &many,
+            &[
+                ("manifest.json", b"{}"),
+                ("notes.db", b""),
+                ("m1", b""),
+                ("m2", b""),
+                ("m3", b""),
+                ("m4", b""),
+                ("m5", b""),
+                ("m6", b""),
+                ("m7", b""),
+            ],
+        );
+        let err = db.restore_backup(&many).unwrap_err().to_string();
+        assert!(err.contains("条目过多"), "超过条目数上限应被拒绝：{err}");
+        let _ = fs::remove_file(&dup);
+        let _ = fs::remove_file(&many);
+    }
+
+    #[test]
+    fn restore_backup_rejects_zip_bomb_and_oversized_entries() {
+        let _lock = RESTORE_TMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut db = tmp_db();
+        db.create("现有数据", None, false).unwrap();
+
+        // 512KiB 重复字节压缩后只有几百字节，压缩比远超上限，必须在解压前/流式早期拒绝。
+        let bomb = bad_backup_path("bomb");
+        let payload = vec![b'A'; 512 * 1024];
+        write_backup_zip(
+            &bomb,
+            &[("manifest.json", b"{}"), ("notes.db", payload.as_slice())],
+        );
+        let err = db.restore_backup(&bomb).unwrap_err().to_string();
+        assert!(err.contains("压缩比"), "高压缩比 zip bomb 应被拒绝：{err}");
+        assert_eq!(db.list("", None, false).unwrap().len(), 1, "拒绝后现有数据不变");
+
+        // 小阈值覆盖单文件、总字节与 manifest 上限；真实常量下测试不必造几百 MiB 文件。
+        let limits = BackupLimits {
+            max_entries: 8,
+            max_manifest_bytes: 100,
+            max_entry_bytes: 100,
+            max_total_bytes: 150,
+            max_ratio: 500,
+            ratio_check_min_bytes: 64 * 1024,
+        };
+        let dir = tmp_dir();
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+
+        let over_entry = dir.join("over-entry.nbbackup");
+        let big = vec![b'x'; 101];
+        write_backup_zip(
+            &over_entry,
+            &[("manifest.json", b"{}"), ("notes.db", big.as_slice())],
+        );
+        let mut zipr = zip::ZipArchive::new(fs::File::open(&over_entry).unwrap()).unwrap();
+        let err = extract_backup_archive(&mut zipr, &dest, &limits)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("过大") && err.contains("notes.db"), "{err}");
+
+        let over_total = dir.join("over-total.nbbackup");
+        let eighty = vec![b'y'; 80];
+        write_backup_zip(
+            &over_total,
+            &[("manifest.json", eighty.as_slice()), ("notes.db", eighty.as_slice())],
+        );
+        let mut zipr = zip::ZipArchive::new(fs::File::open(&over_total).unwrap()).unwrap();
+        let err = extract_backup_archive(&mut zipr, &dest, &limits)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("总大小") && err.contains("上限"), "{err}");
+
+        let over_manifest = dir.join("over-manifest.nbbackup");
+        let huge_manifest = vec![b'z'; 101];
+        write_backup_zip(
+            &over_manifest,
+            &[("manifest.json", huge_manifest.as_slice()), ("notes.db", b"ok")],
+        );
+        let mut zipr = zip::ZipArchive::new(fs::File::open(&over_manifest).unwrap()).unwrap();
+        let err = extract_backup_archive(&mut zipr, &dest, &limits)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("过大") && err.contains("manifest.json"), "{err}");
+
+        let _ = fs::remove_file(&bomb);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_and_restore_roundtrip_still_works() {
+        let _lock = RESTORE_TMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut db = tmp_db();
+        let kept = db.create("备份里的便笺", Some("blue"), false).unwrap();
+        let dir = tmp_dir();
+        let dest = dir.join("roundtrip.nbbackup");
+        let backup = db.backup(&dest).unwrap();
+        assert!(backup.integrity_ok);
+
+        db.create("备份后新增的便笺", None, false).unwrap();
+        assert_eq!(db.list("", None, false).unwrap().len(), 2);
+
+        let restored = db.restore_backup(&dest).unwrap();
+        assert_eq!(restored.note_count, 1);
+        assert_eq!(restored.source_count, 1);
+        assert!(Path::new(&restored.auto_backup).exists(), "恢复前应先留自动备份");
+        let notes = db.list("", None, false).unwrap();
+        assert_eq!(notes.len(), 1, "恢复应把备份之后新增的便笺替换掉");
+        assert_eq!(notes[0].id, kept.id);
+        assert_eq!(notes[0].color.as_deref(), Some("blue"));
+        let got = db.get(&kept.id).unwrap().unwrap();
+        assert_eq!(got.content, "备份里的便笺");
+
+        let _ = fs::remove_file(&restored.auto_backup);
+        let _ = fs::remove_file(&dest);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
