@@ -18,8 +18,10 @@ use crate::model::{
     StickerRow, SyncNote, SyncState, SyncTombstone, WindowState,
 };
 
-/// 5 = notes 增加 sync_exclude（示例便笺默认不参与同步）。
-const SCHEMA_VERSION: i64 = 5;
+/// 6 = notes 增加派生列 title / open_todos：列表刷新与搜索片段不再每次
+/// 读整列正文现算，旧库在 migrate 时一次性回填。所有写 content 的路径
+/// 都必须同步维护这两列，否则列表会显示旧标题/旧待办数。
+const SCHEMA_VERSION: i64 = 6;
 
 pub(crate) const MAX_CONTENT_CHARS: usize = 200_000;
 
@@ -330,6 +332,8 @@ impl Db {
             CREATE TABLE IF NOT EXISTS notes (
                 id           TEXT PRIMARY KEY,
                 content      TEXT NOT NULL DEFAULT '',
+                title        TEXT NOT NULL DEFAULT '',
+                open_todos   INTEGER NOT NULL DEFAULT 0,
                 color        TEXT,
                 pinned       INTEGER NOT NULL DEFAULT 0,
                 remind_at    INTEGER,
@@ -461,6 +465,56 @@ impl Db {
             }
         }
 
+        // v5 → v6：把列表需要的标题与未完成待办数存成派生列。
+        //
+        // 之前 list 每次都把 content 整列读出来，再在 Rust 里逐条调用
+        // extract_title / count_open_todos；几千条便笺时刷新一次列表要读并
+        // 解析数 MB 正文。存成派生列后，无搜索词的 list 只读小字段；有搜索
+        // 词时 content 仍只用于 LIKE 过滤与 snippet 生成。
+        //
+        // 新库的 CREATE TABLE 已直接带这两列；老库先 ALTER 再整表回填。
+        // 回填必须调用 text 模块的同一套函数，保证与旧实现逐字符一致。
+        // 回填写进事务：中途崩溃时 schema_version 仍是 5，下次打开会重新
+        // 回填（幂等），不会出现版本已升到 6 但部分行仍是默认空值的状态。
+        if cur_ver < 6 {
+            for col in [
+                "title TEXT NOT NULL DEFAULT ''",
+                "open_todos INTEGER NOT NULL DEFAULT 0",
+            ] {
+                let name = col.split(' ').next().unwrap_or("");
+                let has = self
+                    .conn
+                    .prepare("SELECT COUNT(*) FROM pragma_table_info('notes') WHERE name = ?1")?
+                    .query_row([name], |r| r.get::<_, i64>(0))?
+                    > 0;
+                if !has {
+                    self.conn
+                        .execute(&format!("ALTER TABLE notes ADD COLUMN {col}"), [])?;
+                }
+            }
+            let rows: Vec<(String, String)> = {
+                let mut stmt = self.conn.prepare("SELECT id, content FROM notes")?;
+                let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let mut v = Vec::new();
+                for row in mapped {
+                    v.push(row?);
+                }
+                v
+            };
+            if !rows.is_empty() {
+                let tx = self.conn.transaction()?;
+                {
+                    let mut update =
+                        tx.prepare("UPDATE notes SET title = ?1, open_todos = ?2 WHERE id = ?3")?;
+                    for (id, content) in &rows {
+                        let (title, open_todos) = derived_fields(content);
+                        update.execute(params![title, open_todos, id.as_str()])?;
+                    }
+                }
+                tx.commit()?;
+            }
+        }
+
         if cur.is_none() {
             self.conn.execute(
                 "INSERT INTO meta(key, value) VALUES('schema_version', ?1)",
@@ -478,10 +532,22 @@ impl Db {
     // ---------- 便笺读写 ----------
 
     pub fn list(&self, query: &str, color: Option<&str>, include_trash: bool) -> AppResult<Vec<NoteSummary>> {
+        // 搜索词先 trim：前端清空搜索框时可能残留空格，若按「非空即筛选」
+        // 处理，用户会看到列表突然全空 —— 那是 bug 不是功能。
+        let query = query.trim();
+        let searching = !query.is_empty();
+
+        // 无搜索词时不 SELECT content：列表只需要派生好的标题、待办数与几个
+        // 小字段，正文可能很大，全量读出来再解析会让刷新随库体积线性变慢。
+        // 有搜索词时才把 content 取出来生成 snippet；title/open_todos 仍取
+        // 派生列，保证两条路径返回口径一致。
         let mut sql = String::from(
-            "SELECT id, content, color, pinned, updated_at, deleted_at
-             FROM notes WHERE 1=1",
+            "SELECT id, title, open_todos, color, pinned, updated_at, deleted_at",
         );
+        if searching {
+            sql.push_str(", content");
+        }
+        sql.push_str(" FROM notes WHERE 1=1");
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
         if include_trash {
@@ -490,10 +556,7 @@ impl Db {
             sql.push_str(" AND deleted_at IS NULL");
         }
 
-        // 搜索词先 trim：前端清空搜索框时可能残留空格，若按「非空即筛选」
-        // 处理，用户会看到列表突然全空 —— 那是 bug 不是功能。
-        let query = query.trim();
-        if !query.is_empty() {
+        if searching {
             // `ESCAPE '\'` 不是可选的装饰。
             //
             // escape_like() 把 `_` 改写成 `\_`、`%` 改写成 `\%`，但 SQLite 默认
@@ -539,21 +602,24 @@ impl Db {
         let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(refs.as_slice(), |r| {
-            let content: String = r.get(1)?;
-            let q: String = query.to_string();
+            let title: String = r.get(1)?;
+            let open_todos: i64 = r.get(2)?;
+            let snippet = if searching {
+                // 搜索分支在 SELECT 末尾追加了 content；这里按位置 7 取。
+                let content: String = r.get(7)?;
+                text::make_snippet(&content, query)
+            } else {
+                None
+            };
             Ok(NoteSummary {
                 id: r.get(0)?,
-                title: text::extract_title(&content),
-                color: r.get(2)?,
-                pinned: r.get::<_, i64>(3)? != 0,
-                updated_at: r.get(4)?,
-                deleted_at: r.get(5)?,
-                snippet: if q.is_empty() {
-                    None
-                } else {
-                    text::make_snippet(&content, &q)
-                },
-                open_todos: text::count_open_todos(&content),
+                title,
+                color: r.get(3)?,
+                pinned: r.get::<_, i64>(4)? != 0,
+                updated_at: r.get(5)?,
+                deleted_at: r.get(6)?,
+                snippet,
+                open_todos,
             })
         })?;
 
@@ -630,9 +696,10 @@ impl Db {
         // `versions` 表与存量数据仍不动：删表要重建 SQLite 结构，为一个
         // 已死功能动用户数据不值得。旧版本记录继续躺在库里，需要时可用
         // 任意 SQLite 客户端直接读，不必由应用背这条命令。
+        let (title, open_todos) = derived_fields(content);
         self.conn.execute(
-            "UPDATE notes SET content = ?1, updated_at = ?2, modified_at = ?2, device_id = ?4, sync_exclude = 0 WHERE id = ?3",
-            params![content, now, id, self.device_id],
+            "UPDATE notes SET content = ?1, title = ?2, open_todos = ?3, updated_at = ?4, modified_at = ?4, device_id = ?6, sync_exclude = 0 WHERE id = ?5",
+            params![content, title, open_todos, now, id, self.device_id],
         )?;
         Ok(true)
     }
@@ -666,10 +733,11 @@ impl Db {
         // 若列表已被手动排序过，新便笺要显式插到最前；否则留 NULL，
         // 由 updated_at DESC 自然顶上去（与旧版本行为一致）。
         let top = self.next_top_order(false)?;
+        let (title, open_todos) = derived_fields(content);
         self.conn.execute(
-            "INSERT INTO notes(id, content, color, pinned, created_at, updated_at, sort_order, modified_at, device_id)
-             VALUES(?1, ?2, ?3, 0, ?4, ?4, ?5, ?4, ?6)",
-            params![id, content, color, now, top, self.device_id],
+            "INSERT INTO notes(id, content, title, open_todos, color, pinned, created_at, updated_at, sort_order, modified_at, device_id)
+             VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6, ?6, ?7, ?6, ?8)",
+            params![id, content, title, open_todos, color, now, top, self.device_id],
         )?;
         self.get(&id)?
             .ok_or_else(|| AppError::Db("新建后读取失败".into()))
@@ -1265,11 +1333,14 @@ impl Db {
             if same {
                 continue;
             }
+            let (title, open_todos) = derived_fields(&n.content);
             tx.execute(
-                "INSERT INTO notes(id, content, color, pinned, created_at, updated_at, deleted_at, modified_at, device_id)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "INSERT INTO notes(id, content, title, open_todos, color, pinned, created_at, updated_at, deleted_at, modified_at, device_id)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(id) DO UPDATE SET
                     content = excluded.content,
+                    title = excluded.title,
+                    open_todos = excluded.open_todos,
                     color = excluded.color,
                     pinned = excluded.pinned,
                     created_at = excluded.created_at,
@@ -1279,8 +1350,8 @@ impl Db {
                     device_id = excluded.device_id,
                     sync_exclude = 0",
                 params![
-                    n.id, n.content, n.color, n.pinned as i64, n.created_at, n.updated_at,
-                    n.deleted_at, n.modified_at, n.device_id
+                    n.id, n.content, title, open_todos, n.color, n.pinned as i64, n.created_at,
+                    n.updated_at, n.deleted_at, n.modified_at, n.device_id
                 ],
             )?;
             changed.push(n.id.clone());
@@ -1316,12 +1387,13 @@ impl Db {
         tx.execute("DELETE FROM notes", [])?;
         tx.execute("DELETE FROM tombstones", [])?;
         for n in notes {
+            let (title, open_todos) = derived_fields(&n.content);
             tx.execute(
-                "INSERT INTO notes(id, content, color, pinned, created_at, updated_at, deleted_at, modified_at, device_id, sync_exclude)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
+                "INSERT INTO notes(id, content, title, open_todos, color, pinned, created_at, updated_at, deleted_at, modified_at, device_id, sync_exclude)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
                 params![
-                    n.id, n.content, n.color, n.pinned as i64, n.created_at, n.updated_at,
-                    n.deleted_at, n.modified_at, n.device_id
+                    n.id, n.content, title, open_todos, n.color, n.pinned as i64, n.created_at,
+                    n.updated_at, n.deleted_at, n.modified_at, n.device_id
                 ],
             )?;
         }
@@ -1588,10 +1660,20 @@ impl Db {
         let tx = self.conn.unchecked_transaction()?;
         for (content, color, pinned, ago) in seeds {
             let ts = now - ago;
+            let (title, open_todos) = derived_fields(content);
             tx.execute(
-                "INSERT INTO notes(id, content, color, pinned, created_at, updated_at, modified_at, device_id, sync_exclude)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, 1)",
-                params![new_id(), content, color, pinned, ts, self.device_id],
+                "INSERT INTO notes(id, content, title, open_todos, color, pinned, created_at, updated_at, modified_at, device_id, sync_exclude)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?7, ?8, 1)",
+                params![
+                    new_id(),
+                    content,
+                    title,
+                    open_todos,
+                    color,
+                    pinned,
+                    ts,
+                    self.device_id
+                ],
             )?;
         }
         tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('seeded', '1')", [])?;
@@ -1690,10 +1772,13 @@ impl Db {
         };
 
         // ---- 3. 先给当前数据留一份自动备份 ----
-        let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-        let auto = self
-            .data_dir
-            .join(format!("notes-auto-{stamp}.nbbackup"));
+        let now = Utc::now();
+        let stamp = format!(
+            "{}-{:03}",
+            now.format("%Y%m%d-%H%M%S"),
+            now.timestamp_subsec_millis()
+        );
+        let auto = unique_backup_path(&self.data_dir, &format!("notes-auto-{stamp}"));
         self.backup(&auto)?;
 
         // ---- 4. 关连接，替换文件 ----
@@ -1899,6 +1984,29 @@ impl Db {
 /// 转义 LIKE 通配符，避免用户搜 `%` 时命中全部。
 fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// 由正文算出列表与搜索都要用的派生值。
+///
+/// 只在这里算、由所有写 content 的路径一并落库：如果每个入口各写一遍，
+/// 新增一个写路径时很容易漏掉派生列，导致列表标题/待办数与正文不一致。
+fn derived_fields(content: &str) -> (String, i64) {
+    (text::extract_title(content), text::count_open_todos(content))
+}
+
+/// 自动备份的唯一路径：时间戳带毫秒，已存在同名文件时再追加 `-2`、`-3`。
+///
+/// 之前只用秒级时间戳：同一秒内连续两次 restore 会得到同一个文件名，
+/// 第二次的自动备份直接把第一次的覆盖掉 —— 用户以为留了两份退路，实际
+/// 只剩一份。毫秒降低碰撞概率，冲突后缀兜住同一毫秒或时钟回拨。
+fn unique_backup_path(dir: &Path, base: &str) -> PathBuf {
+    let mut path = dir.join(format!("{base}.nbbackup"));
+    let mut seq = 2;
+    while path.exists() {
+        path = dir.join(format!("{base}-{seq}.nbbackup"));
+        seq += 1;
+    }
+    path
 }
 
 /// apply_sync_notes 里逐条比较用的本地行字段（content..device_id）。
@@ -3681,5 +3789,713 @@ mod tests {
         // 迁移后老便笺默认可同步
         assert_eq!(db.sync_notes().unwrap().len(), 1);
         let _ = fs::remove_file(&p);
+    }
+
+    /* ---------- 派生列（title / open_todos）与自动备份命名 ---------- */
+
+    fn raw_derived(db: &Db, id: &str) -> (String, i64) {
+        db.conn
+            .query_row(
+                "SELECT title, open_todos FROM notes WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    fn sync_note(id: &str, content: &str) -> SyncNote {
+        SyncNote {
+            id: id.into(),
+            content: content.into(),
+            color: None,
+            pinned: false,
+            created_at: 1,
+            updated_at: 10,
+            deleted_at: None,
+            modified_at: 10,
+            device_id: "remote-device".into(),
+        }
+    }
+
+    /// 造一个 v5 结构的库：notes 还没有 title / open_todos，schema_version=5。
+    /// 只建 meta 与 notes；其它表由 migrate 的 CREATE TABLE IF NOT EXISTS 补齐。
+    fn write_v5_db(path: &Path, rows: &[(&str, &str, Option<i64>, Option<&str>)]) {
+        let c = Connection::open(path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE notes (
+                 id TEXT PRIMARY KEY, content TEXT NOT NULL DEFAULT '', color TEXT,
+                 pinned INTEGER NOT NULL DEFAULT 0, remind_at INTEGER,
+                 remind_state TEXT NOT NULL DEFAULT 'none',
+                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER,
+                 sort_order INTEGER, modified_at INTEGER, device_id TEXT,
+                 sync_exclude INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO meta(key, value) VALUES('schema_version', '5');",
+        )
+        .unwrap();
+        for (i, (id, content, deleted_at, color)) in rows.iter().enumerate() {
+            let ts = 1_000 + i as i64;
+            c.execute(
+                "INSERT INTO notes(id, content, color, pinned, created_at, updated_at, deleted_at, modified_at, device_id)
+                 VALUES(?1, ?2, ?3, 0, ?4, ?4, ?5, ?4, 'legacy-device')",
+                params![id, content, color, ts, deleted_at],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn derived_columns_track_create_save_and_clear() {
+        let mut db = tmp_db();
+        let content = "## 购物清单\n- [x] 已买\n- [ ] 牛奶\n  - [ ] 鸡蛋\n普通行";
+        let n = db.create(content, None, false).unwrap();
+        assert_eq!(n.title, "购物清单");
+        assert_eq!(raw_derived(&db, &n.id), ("购物清单".to_string(), 2));
+        let list = db.list("", None, false).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "购物清单");
+        assert_eq!(list[0].open_todos, 2);
+        assert!(list[0].snippet.is_none(), "无搜索词时不应生成 snippet");
+
+        // save 改内容：标题与待办数必须随正文一起更新
+        assert!(db.save(&n.id, "- [ ] 唯一待办\n第二行").unwrap());
+        assert_eq!(raw_derived(&db, &n.id), ("唯一待办".to_string(), 1));
+        let list = db.list("", None, false).unwrap();
+        assert_eq!((list[0].title.as_str(), list[0].open_todos), ("唯一待办", 1));
+
+        // 搜索时 snippet 来自正文，title/open_todos 仍来自派生列
+        let hit = db.list("第二行", None, false).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].title, "唯一待办");
+        assert_eq!(hit[0].open_todos, 1);
+        assert!(hit[0].snippet.as_deref().unwrap().contains("第二行"));
+
+        // 清空正文后派生列不能残留旧值
+        assert!(db.save(&n.id, "").unwrap());
+        assert_eq!(raw_derived(&db, &n.id), (String::new(), 0));
+        let list = db.list("", None, false).unwrap();
+        assert_eq!((list[0].title.as_str(), list[0].open_todos), ("", 0));
+    }
+
+    #[test]
+    fn derived_columns_match_text_helpers_on_edge_cases() {
+        let mut db = tmp_db();
+        let long_title = "- [ ] ".to_string() + &"超长标题".repeat(40);
+        let cases = vec![
+            String::new(),
+            "   \n\t\n".to_string(),
+            "\n\n# 多行标题\n第二行".to_string(),
+            "   - [ ] 缩进待办\n\t- [ ] tab 待办\n- [x] 完成".to_string(),
+            long_title,
+            "CRLF 行\r\n- [ ] 带 CR 的待办\r\n- [ ] 第二条".to_string(),
+            "100% 完成_a_b 路径 C:\\Users".to_string(),
+        ];
+
+        for content in &cases {
+            let n = db.create(content, None, true).unwrap();
+            let expected = (text::extract_title(content), text::count_open_todos(content));
+            assert_eq!(raw_derived(&db, &n.id), expected, "content={content:?}");
+        }
+
+        let list = db.list("", None, false).unwrap();
+        assert_eq!(list.len(), cases.len());
+        for summary in &list {
+            let content = db.get(&summary.id).unwrap().unwrap().content;
+            assert_eq!(summary.title, text::extract_title(&content));
+            assert_eq!(summary.open_todos, text::count_open_todos(&content));
+            assert!(summary.snippet.is_none());
+        }
+
+        // 超长标题截断到 100 字符（与 text::extract_title 一致）
+        let long = db.list("超长", None, false).unwrap();
+        assert_eq!(long.len(), 1);
+        assert_eq!(long[0].title.chars().count(), 100);
+        assert_eq!(long[0].open_todos, 1);
+
+        // LIKE 下划线 / 百分号 / 反斜杠仍按字面匹配
+        assert_eq!(db.list("100%", None, false).unwrap().len(), 1);
+        assert_eq!(db.list("a_b", None, false).unwrap().len(), 1);
+        assert_eq!(db.list("%", None, false).unwrap().len(), 1);
+        assert_eq!(db.list("_", None, false).unwrap().len(), 1);
+        assert_eq!(db.list(r"C:\Users", None, false).unwrap().len(), 1);
+    }
+
+    /// 证明无搜索词的 list 确实只读派生列：故意把两列改成与正文不同，
+    /// 若 list 还从 content 重算，这里会立刻看到旧标题/旧计数。
+    #[test]
+    fn list_uses_stored_derived_columns_instead_of_reparsing_content() {
+        let mut db = tmp_db();
+        let n = db
+            .create("正文里的标题\n- [ ] 正文里的待办", None, false)
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE notes SET title = '派生标题', open_todos = 7 WHERE id = ?1",
+                params![n.id],
+            )
+            .unwrap();
+
+        let list = db.list("", None, false).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "派生标题");
+        assert_eq!(list[0].open_todos, 7);
+        assert!(list[0].snippet.is_none());
+
+        let hit = db.list("正文里的待办", None, false).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].title, "派生标题");
+        assert_eq!(hit[0].open_todos, 7);
+        assert!(hit[0].snippet.as_deref().unwrap().contains("正文里的待办"));
+    }
+
+    fn legacy_list(
+        db: &Db,
+        query: &str,
+        color: Option<&str>,
+        include_trash: bool,
+    ) -> Vec<NoteSummary> {
+        let mut sql = String::from(
+            "SELECT id, content, color, pinned, updated_at, deleted_at
+             FROM notes WHERE 1=1",
+        );
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if include_trash {
+            sql.push_str(" AND deleted_at IS NOT NULL");
+        } else {
+            sql.push_str(" AND deleted_at IS NULL");
+        }
+        let query = query.trim();
+        if !query.is_empty() {
+            sql.push_str(" AND content LIKE ? ESCAPE '\\'");
+            args.push(Box::new(format!("%{}%", escape_like(query))));
+        }
+        if let Some(c) = color {
+            if c == "none" {
+                sql.push_str(" AND (color IS NULL OR color = '')");
+            } else {
+                sql.push_str(" AND color = ?");
+                args.push(Box::new(c.to_string()));
+            }
+        }
+        if include_trash {
+            sql.push_str(" ORDER BY deleted_at DESC");
+        } else {
+            sql.push_str(
+                " ORDER BY pinned DESC,
+                          CASE WHEN sort_order IS NULL THEN 1 ELSE 0 END,
+                          sort_order ASC,
+                          updated_at DESC",
+            );
+        }
+        let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+        let mut stmt = db.conn.prepare(&sql).unwrap();
+        let rows = stmt
+            .query_map(refs.as_slice(), |r| {
+                let content: String = r.get(1)?;
+                let q: String = query.to_string();
+                Ok(NoteSummary {
+                    id: r.get(0)?,
+                    title: text::extract_title(&content),
+                    color: r.get(2)?,
+                    pinned: r.get::<_, i64>(3)? != 0,
+                    updated_at: r.get(4)?,
+                    deleted_at: r.get(5)?,
+                    snippet: if q.is_empty() {
+                        None
+                    } else {
+                        text::make_snippet(&content, &q)
+                    },
+                    open_todos: text::count_open_todos(&content),
+                })
+            })
+            .unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    /// 比较旧/新 list 输出用的全部字段（NoteSummary 没有 PartialEq）。
+    type SummaryKey = (
+        String,
+        String,
+        Option<String>,
+        bool,
+        i64,
+        Option<i64>,
+        Option<String>,
+        i64,
+    );
+
+    fn summary_key(n: &NoteSummary) -> SummaryKey {
+        (
+            n.id.clone(),
+            n.title.clone(),
+            n.color.clone(),
+            n.pinned,
+            n.updated_at,
+            n.deleted_at,
+            n.snippet.clone(),
+            n.open_todos,
+        )
+    }
+
+    /// 把新 list 与旧实现（SELECT content 后在 Rust 里现算）在所有筛选维度上
+    /// 逐字段对比，确保派生列改造没有改变任何可见行为。
+    #[test]
+    fn list_matches_legacy_reference_across_queries_filters_and_trash() {
+        let mut db = tmp_db();
+        let specs: [(&str, Option<&str>, bool); 8] = [
+            (
+                "标题一\n正文提到 金桥路 825 号\n- [ ] 甲\n- [ ] 乙",
+                Some("blue"),
+                true,
+            ),
+            ("# 超长标题\n- [x] 完成\n- [ ] 未完成", Some("yellow"), false),
+            (
+                "带 100% 与 user_id 和路径 C:\\Users\\demo",
+                Some("none"),
+                false,
+            ),
+            ("ABC 测试\n- [ ] 大小写", Some("pink"), false),
+            ("   \n\t\n", None, false),
+            (
+                "\n\n  多行标题\n- [ ] 一\n  - [ ] 二\n- [x] 三",
+                Some("blue"),
+                false,
+            ),
+            ("回收站 金桥\n- [ ] 已删待办", Some("blue"), false),
+            ("CRLF 内容\r\n- [ ] CRLF 待办", Some("none"), false),
+        ];
+        let mut ids = Vec::new();
+        for (content, color, pinned) in specs {
+            let n = db.create(content, color, true).unwrap();
+            if pinned {
+                db.toggle_pin(&n.id).unwrap();
+            }
+            ids.push(n.id);
+        }
+        // 固定更新时间，避免同一毫秒创建时列表顺序不稳定
+        for (i, id) in ids.iter().enumerate() {
+            db.conn
+                .execute(
+                    "UPDATE notes SET updated_at = ?1 WHERE id = ?2",
+                    params![1_000 + i as i64, id],
+                )
+                .unwrap();
+        }
+        db.trash(&ids[6]).unwrap();
+
+        let queries = [
+            "",
+            "   ",
+            "金桥",
+            "金桥路",
+            "abc",
+            "ABC",
+            "100%",
+            "user_id",
+            "%",
+            "_",
+            "\\",
+            "不存在",
+            "待办",
+            "超长",
+            "多行标题",
+            "标题一",
+        ];
+        let colors = [None, Some("blue"), Some("none"), Some("pink")];
+        for include_trash in [false, true] {
+            for color in colors {
+                for q in queries {
+                    let got = db.list(q, color, include_trash).unwrap();
+                    let want = legacy_list(&db, q, color, include_trash);
+                    assert_eq!(
+                        got.len(),
+                        want.len(),
+                        "条数不一致 query={q:?} color={color:?} trash={include_trash}"
+                    );
+                    for (g, w) in got.iter().zip(want.iter()) {
+                        assert_eq!(
+                            summary_key(g),
+                            summary_key(w),
+                            "列表结果不一致 query={q:?} color={color:?} trash={include_trash}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn migrate_v5_to_v6_adds_and_backfills_derived_columns() {
+        let p = std::env::temp_dir().join(format!("nb-mig-v6-{}.db", new_id()));
+        // 回收站时间要落在 30 天内：Db::open 会跑 cleanup_trash，太老的会被清掉。
+        let recent_trash = Utc::now().timestamp_millis() - 1_000;
+        let long_title = format!("# {}", "很长".repeat(60));
+        let rows = [
+            ("n-normal", "普通标题\n正文 100% 与 a_b", None, Some("blue")),
+            (
+                "n-todo",
+                "待办标题\n- [ ] 甲\n- [x] 乙\n- [ ] 丙",
+                None,
+                Some("yellow"),
+            ),
+            ("n-blank", "   \n\t", None, None),
+            ("n-long", long_title.as_str(), None, None),
+            ("n-trash", "回收站标题\n- [ ] 待办", Some(recent_trash), None),
+        ];
+        write_v5_db(&p, &rows);
+
+        let db = Db::open(&p).unwrap();
+        let v: String = db
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(v, "6", "v5 库应升到 schema 6");
+        for name in ["title", "open_todos"] {
+            let has: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('notes') WHERE name = ?1",
+                    params![name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(has, 1, "缺少派生列 {name}");
+        }
+
+        // 所有行（含回收站）都必须按 text 模块规则回填
+        let stored: Vec<(String, String)> = {
+            let mut stmt = db.conn.prepare("SELECT id, content FROM notes").unwrap();
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            mapped.map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(stored.len(), rows.len());
+        for (id, content) in &stored {
+            assert_eq!(
+                raw_derived(&db, id),
+                (text::extract_title(content), text::count_open_todos(content)),
+                "id={id} 回填不一致"
+            );
+        }
+
+        let live = db.list("", None, false).unwrap();
+        assert_eq!(live.len(), 4);
+        let todo = live.iter().find(|n| n.id == "n-todo").unwrap();
+        assert_eq!(todo.title, "待办标题");
+        assert_eq!(todo.open_todos, 2);
+        let long = live.iter().find(|n| n.id == "n-long").unwrap();
+        assert_eq!(long.title.chars().count(), 100);
+        let blank = live.iter().find(|n| n.id == "n-blank").unwrap();
+        assert_eq!((blank.title.as_str(), blank.open_todos), ("", 0));
+
+        let trash = db.list("", None, true).unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].title, "回收站标题");
+        assert_eq!(trash[0].open_todos, 1);
+
+        // 迁移后的搜索仍按正文 LIKE，且 snippet 正常
+        let hit = db.list("a_b", None, false).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].id, "n-normal");
+        assert!(hit[0].snippet.as_deref().unwrap().contains("a_b"));
+        assert_eq!(db.list("100%", None, false).unwrap().len(), 1);
+
+        // 迁移之后的新写入继续维护派生列
+        let mut db = db;
+        db.save("n-normal", "改过的标题\n- [ ] 新待办").unwrap();
+        assert_eq!(raw_derived(&db, "n-normal"), ("改过的标题".to_string(), 1));
+        drop(db);
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn backup_manifest_reports_schema_6() {
+        let mut db = tmp_db();
+        db.create("manifest 检查", None, false).unwrap();
+        let dir = tmp_dir();
+        let dest = dir.join("manifest.nbbackup");
+        db.backup(&dest).unwrap();
+
+        use std::io::Read;
+        let f = fs::File::open(&dest).unwrap();
+        let mut z = zip::ZipArchive::new(f).unwrap();
+        let mut manifest = String::new();
+        {
+            let mut entry = z.by_name("manifest.json").unwrap();
+            entry.read_to_string(&mut manifest).unwrap();
+        }
+        let v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(v["schemaVersion"].as_i64(), Some(6));
+        assert_eq!(v["schemaVersion"].as_i64(), Some(SCHEMA_VERSION));
+        drop(z);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_v5_backup_migrates_and_backfills_derived_columns() {
+        let _lock = RESTORE_TMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tmp_dir();
+        let recent_trash = Utc::now().timestamp_millis() - 1_000;
+        let legacy_db = dir.join("legacy-v5.db");
+        write_v5_db(
+            &legacy_db,
+            &[
+                (
+                    "legacy-1",
+                    "旧库标题\n正文 100% 与 a_b\n- [ ] 待办一\n- [x] 完成\n- [ ] 待办二",
+                    None,
+                    Some("blue"),
+                ),
+                ("legacy-blank", "  \n\t", None, None),
+                (
+                    "legacy-trash",
+                    "回收站 旧标题\n- [ ] 待办",
+                    Some(recent_trash),
+                    None,
+                ),
+            ],
+        );
+        let legacy_bytes = fs::read(&legacy_db).unwrap();
+        let dest = dir.join("v5.nbbackup");
+        write_backup_zip(
+            &dest,
+            &[
+                ("manifest.json", br#"{"schemaVersion":5,"appVersion":"0.8.6"}"#),
+                ("notes.db", legacy_bytes.as_slice()),
+            ],
+        );
+
+        let mut db = Db::open(&dir.join("notes.db")).unwrap();
+        db.create("恢复前的本地便笺", None, false).unwrap();
+        let restored = db.restore_backup(&dest).unwrap();
+        assert!(Path::new(&restored.auto_backup).exists());
+        assert_eq!(restored.source_count, 2, "回收站里的不算活跃条数");
+
+        let v: String = db
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(v, "6", "恢复旧备份后应自动迁到 schema 6");
+        for name in ["title", "open_todos"] {
+            let has: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('notes') WHERE name = ?1",
+                    params![name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(has, 1, "恢复后缺少派生列 {name}");
+        }
+
+        assert_eq!(
+            raw_derived(&db, "legacy-1"),
+            ("旧库标题".to_string(), 2)
+        );
+        assert_eq!(raw_derived(&db, "legacy-blank"), (String::new(), 0));
+        assert_eq!(
+            raw_derived(&db, "legacy-trash"),
+            ("回收站 旧标题".to_string(), 1)
+        );
+
+        let live = db.list("", None, false).unwrap();
+        assert_eq!(live.len(), 2);
+        let hit = db.list("a_b", None, false).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].id, "legacy-1");
+        assert_eq!(hit[0].title, "旧库标题");
+        assert_eq!(hit[0].open_todos, 2);
+        assert!(hit[0].snippet.as_deref().unwrap().contains("a_b"));
+        assert_eq!(db.list("100%", None, false).unwrap().len(), 1);
+        let trash = db.list("", None, true).unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].open_todos, 1);
+
+        // 恢复后的新写入也不能漏派生列
+        let fresh = db.create("恢复后新建\n- [ ] 待办", None, false).unwrap();
+        assert_eq!(raw_derived(&db, &fresh.id), ("恢复后新建".to_string(), 1));
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 同一秒内连续两次恢复，自动备份必须落到两个不同文件；否则第二次
+    /// 会覆盖第一次，用户以为留下了两份退路却只剩一份。
+    #[test]
+    fn restore_backup_auto_backups_are_unique_within_same_second() {
+        let _lock = RESTORE_TMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tmp_dir();
+        let mut db = Db::open(&dir.join("notes.db")).unwrap();
+        db.create("本地 A", None, false).unwrap();
+        let source = dir.join("source.nbbackup");
+        db.backup(&source).unwrap();
+        db.create("本地 B", None, false).unwrap();
+
+        let r1 = db.restore_backup(&source).unwrap();
+        db.create("本地 C", None, false).unwrap();
+        let r2 = db.restore_backup(&source).unwrap();
+
+        assert_ne!(
+            r1.auto_backup, r2.auto_backup,
+            "同秒两次恢复复用了同一个自动备份名"
+        );
+        let p1 = PathBuf::from(&r1.auto_backup);
+        let p2 = PathBuf::from(&r2.auto_backup);
+        assert!(p1.exists(), "第一份自动备份不存在：{}", p1.display());
+        assert!(p2.exists(), "第二份自动备份不存在：{}", p2.display());
+        for p in [&p1, &p2] {
+            let name = p.file_name().unwrap().to_string_lossy();
+            assert!(
+                name.starts_with("notes-auto-") && name.ends_with(".nbbackup"),
+                "自动备份命名不符合预期：{name}"
+            );
+        }
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_backup_path_appends_suffix_on_collision() {
+        let dir = tmp_dir();
+        let p1 = unique_backup_path(&dir, "notes-auto-fixed");
+        assert_eq!(
+            p1.file_name().unwrap().to_string_lossy(),
+            "notes-auto-fixed.nbbackup"
+        );
+        fs::write(&p1, b"first").unwrap();
+        let p2 = unique_backup_path(&dir, "notes-auto-fixed");
+        assert_eq!(
+            p2.file_name().unwrap().to_string_lossy(),
+            "notes-auto-fixed-2.nbbackup"
+        );
+        fs::write(&p2, b"second").unwrap();
+        let p3 = unique_backup_path(&dir, "notes-auto-fixed");
+        assert_eq!(
+            p3.file_name().unwrap().to_string_lossy(),
+            "notes-auto-fixed-3.nbbackup"
+        );
+        assert_eq!(fs::read(&p1).unwrap(), b"first", "原备份内容不能被覆盖");
+        assert_eq!(fs::read(&p2).unwrap(), b"second");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_notes_populate_derived_columns() {
+        let db = tmp_db();
+        assert!(db.seed_if_empty().unwrap());
+        let seeded = db.list("", None, false).unwrap();
+        assert_eq!(seeded.len(), 6);
+        for s in &seeded {
+            let got = db.get(&s.id).unwrap().unwrap();
+            assert_eq!(s.title, text::extract_title(&got.content));
+            assert_eq!(s.open_todos, text::count_open_todos(&got.content));
+            assert_eq!(raw_derived(&db, &s.id), (s.title.clone(), s.open_todos));
+        }
+        assert!(
+            seeded.iter().any(|s| s.open_todos > 0),
+            "示例数据必须包含带未完成待办的条目，否则计数没被真正覆盖"
+        );
+
+        let hit = db.list("牛奶", None, false).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].title, "周三下班买牛奶");
+        assert_eq!(hit[0].open_todos, 0);
+        assert!(hit[0].snippet.as_deref().unwrap().contains("牛奶"));
+
+        let hit = db.list("报销", None, false).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].open_todos, 2);
+    }
+
+    #[test]
+    fn apply_sync_notes_maintains_derived_columns_on_insert_and_update() {
+        let mut db = tmp_db();
+        let local = db.create("本地旧内容\n- [ ] 旧待办", None, false).unwrap();
+
+        // 本地已有 id 被远端内容覆盖：ON CONFLICT 更新必须一起改派生列
+        let remote = sync_note(
+            &local.id,
+            "# 远端标题\n- [ ] 甲\n- [x] 乙\n- [ ] 丙",
+        );
+        db.apply_sync_notes(&[remote], &[]).unwrap();
+        assert_eq!(
+            raw_derived(&db, &local.id),
+            ("远端标题".to_string(), 2)
+        );
+        let list = db.list("", None, false).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].title.as_str(), list[0].open_todos), ("远端标题", 2));
+
+        // 再次合并改成新内容：标题与待办数随 ON CONFLICT 更新
+        let updated = sync_note(
+            &local.id,
+            "## 新标题\n- [ ] 只剩一个\n- [x] 完成",
+        );
+        db.apply_sync_notes(&[updated], &[]).unwrap();
+        assert_eq!(
+            raw_derived(&db, &local.id),
+            ("新标题".to_string(), 1)
+        );
+        assert!(
+            db.list("远端标题", None, false).unwrap().is_empty(),
+            "旧正文已被替换，不应再被搜索命中"
+        );
+        let hit = db.list("只剩一个", None, false).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].title, "新标题");
+        assert_eq!(hit[0].open_todos, 1);
+        assert!(hit[0].snippet.as_deref().unwrap().contains("只剩一个"));
+
+        // 远端新增一条（纯 INSERT 分支）
+        let inserted = sync_note("remote-new", "远端新增\n- [ ] 新待办");
+        db.apply_sync_notes(&[sync_note(&local.id, "## 新标题\n- [ ] 只剩一个\n- [x] 完成"), inserted], &[])
+            .unwrap();
+        assert_eq!(
+            raw_derived(&db, "remote-new"),
+            ("远端新增".to_string(), 1)
+        );
+    }
+
+    #[test]
+    fn replace_with_snapshot_maintains_derived_columns() {
+        let mut db = tmp_db();
+        db.create("会被覆盖的本地便笺", None, false).unwrap();
+        let notes = vec![
+            sync_note("snap-1", "快照标题\n- [ ] 一\n- [ ] 二"),
+            sync_note("snap-2", "   "),
+        ];
+        db.replace_with_snapshot(
+            &notes,
+            &[],
+            &Settings::default(),
+            &SettingsMeta::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            raw_derived(&db, "snap-1"),
+            ("快照标题".to_string(), 2)
+        );
+        assert_eq!(raw_derived(&db, "snap-2"), (String::new(), 0));
+
+        let list = db.list("", None, false).unwrap();
+        assert_eq!(list.len(), 2);
+        let s1 = list.iter().find(|n| n.id == "snap-1").unwrap();
+        assert_eq!(s1.title, "快照标题");
+        assert_eq!(s1.open_todos, 2);
+        let s2 = list.iter().find(|n| n.id == "snap-2").unwrap();
+        assert_eq!((s2.title.as_str(), s2.open_todos), ("", 0));
+
+        let hit = db.list("快照", None, false).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].open_todos, 2);
+        assert!(hit[0].snippet.as_deref().unwrap().contains("快照"));
     }
 }

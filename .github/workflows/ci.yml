@@ -31,14 +31,14 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # 让 release-check 能看到真实 tag 列表（--ci 允许已有 tag；没有 fetch-depth 0 会只看得到空列表）
           fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
@@ -53,6 +53,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "rustup default 失败（退出码 $LASTEXITCODE）" }
           rustc --version
           cargo clippy --version
+
+      # 缓存 cargo registry 与 src-tauri/target；只有 main 的成功运行写入，PR 只读恢复 base 分支缓存。
+      # 放在 Setup Rust 之后：缓存 key 含已安装工具链的 rustc 版本；PR 不写缓存以免占满仓库 10 GB 配额。
+      - name: Rust 缓存（仅 main 保存）
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # 项目内的 .cargo/config.toml 指向 rsproxy.cn 国内镜像；GitHub 托管 runner 在海外，切官方源。
       # 它是被 git 跟踪的文件，移除后工作区会显示删除；所以 release:check 之前要恢复（见末尾）。
@@ -83,3 +91,10 @@ jobs:
 
       - name: 发版前自检（--ci：六处版本 / 发布说明 / 干净树；允许当前版本已有 tag）
         run: npm run release:check -- --ci
+
+      # rust-cache 的 post 在 job 末尾用 cargo metadata 清理待缓存产物；若此时 .cargo/config.toml
+      # 已恢复，清理会按 rsproxy 源解析，而本次构建与缓存产物都来自官方源。再次移除让清理同样走
+      # 官方源，避免 post 访问镜像或 metadata 失败导致缓存被清空；runner 是临时的，无需再还原。
+      - name: 缓存收尾前切回官方 crates 源（不再还原）
+        shell: pwsh
+        run: Remove-Item src-tauri/.cargo/config.toml -Force -ErrorAction SilentlyContinue

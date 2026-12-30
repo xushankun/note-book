@@ -6,6 +6,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{GithubUser, RepoRef};
@@ -85,8 +86,34 @@ pub struct HttpRequest {
     pub accept: String,
 }
 
+/// 一次传输尝试失败的分类。
+///
+/// 把「网络抖动」和「响应读不出来/本地错误」分开：前者重试可能成功；后者（例如响应
+/// 超过 `MAX_RESPONSE_BYTES` 上限、或方法不支持）重试只会白等并得到同样的失败。
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttemptError {
+    Network(String),
+    Permanent(String),
+}
+
+/// 传输层单次尝试的完整结果：除了响应/错误，还带回重试需要的 `Retry-After` 原始值。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HttpAttempt {
+    pub result: Result<HttpResponse, AttemptError>,
+    pub retry_after: Option<String>,
+}
+
 pub trait Transport: Send + Sync {
     fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String>;
+
+    /// 发送一次请求并返回重试元数据。默认实现转发给 `send`，兼容现有测试替身与只
+    /// 实现 `send` 的传输；`Err(String)` 视作网络错误（GET 最多重试 2 次，有界）。
+    fn send_attempt(&self, req: &HttpRequest) -> HttpAttempt {
+        HttpAttempt {
+            result: self.send(req).map_err(AttemptError::Network),
+            retry_after: None,
+        }
+    }
 }
 
 /// 真实网络：ureq（已有 rustls，不依赖系统 OpenSSL），跟随环境变量代理。
@@ -96,16 +123,26 @@ pub struct UreqTransport {
 
 impl UreqTransport {
     pub fn new() -> Self {
+        Self::with_proxy(ureq::Proxy::try_from_env())
+    }
+
+    fn with_proxy(proxy: Option<ureq::Proxy>) -> Self {
         let mut b = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
             // 非 2xx 也要拿到响应体：GitHub 的错误原因写在 JSON 的 message 里。
             .http_status_as_error(false);
-        if let Some(p) = ureq::Proxy::try_from_env() {
+        if let Some(p) = proxy {
             b = b.proxy(Some(p));
         }
         Self {
             agent: b.build().new_agent(),
         }
+    }
+
+    /// 测试用：绕过环境代理直连 127.0.0.1 上的本地桩服务，避免机器上的代理设置干扰单测。
+    #[cfg(test)]
+    fn direct() -> Self {
+        Self::with_proxy(None)
     }
 }
 
@@ -145,6 +182,13 @@ fn describe_response_read_error(e: &ureq::Error) -> String {
 
 impl Transport for UreqTransport {
     fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+        match self.send_attempt(req).result {
+            Ok(r) => Ok(r),
+            Err(AttemptError::Network(m) | AttemptError::Permanent(m)) => Err(m),
+        }
+    }
+
+    fn send_attempt(&self, req: &HttpRequest) -> HttpAttempt {
         let auth = req.token.as_ref().map(|t| format!("Bearer {t}"));
         macro_rules! headers {
             ($b:expr) => {{
@@ -160,6 +204,7 @@ impl Transport for UreqTransport {
         }
         let resp = match (req.method.as_str(), &req.body) {
             ("GET", _) => headers!(self.agent.get(&req.url)).call(),
+            ("HEAD", _) => headers!(self.agent.head(&req.url)).call(),
             ("DELETE", _) => headers!(self.agent.delete(&req.url)).call(),
             ("POST", body) => headers!(self.agent.post(&req.url))
                 .header("Content-Type", "application/json")
@@ -170,13 +215,29 @@ impl Transport for UreqTransport {
             ("PUT", body) => headers!(self.agent.put(&req.url))
                 .header("Content-Type", "application/json")
                 .send(body.as_deref().unwrap_or("")),
-            (m, _) => return Err(format!("不支持的 HTTP 方法：{m}")),
+            (m, _) => {
+                return HttpAttempt {
+                    result: Err(AttemptError::Permanent(format!("不支持的 HTTP 方法：{m}"))),
+                    retry_after: None,
+                }
+            }
         };
         let mut resp = match resp {
             Ok(r) => r,
-            Err(e) => return Err(network_error(e)),
+            Err(e) => {
+                return HttpAttempt {
+                    result: Err(AttemptError::Network(network_error(e))),
+                    retry_after: None,
+                }
+            }
         };
         let status = resp.status().as_u16();
+        // 响应头要在读取响应体前取；是否采用由重试层按状态码（429/503）决定。
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let body = match resp
             .body_mut()
             .with_config()
@@ -184,9 +245,119 @@ impl Transport for UreqTransport {
             .read_to_string()
         {
             Ok(body) => body,
-            Err(e) => return Err(describe_response_read_error(&e)),
+            Err(e) => {
+                return HttpAttempt {
+                    result: Err(AttemptError::Permanent(describe_response_read_error(&e))),
+                    retry_after,
+                }
+            }
         };
-        Ok(HttpResponse { status, body })
+        HttpAttempt {
+            result: Ok(HttpResponse { status, body }),
+            retry_after,
+        }
+    }
+}
+
+// ---------- 重试策略 ----------
+
+/// 最多重试 2 次（总 3 次尝试）。一次同步要串行发 6+ 个请求，无限重试会把局部故障
+/// 放大成长时间卡住；2 次足够跨过最常见的单次网络抖动（原有错误文案也说「重试一次通常就好」）。
+const MAX_RETRIES: usize = 2;
+/// 指数退避：300ms、900ms……每次叠加 [0, 100ms] 正向抖动，避免多客户端同时重试。
+const RETRY_BASE_DELAY_MS: u64 = 300;
+const RETRY_BACKOFF_MULTIPLIER: u64 = 3;
+const RETRY_JITTER_MAX_MS: u64 = 100;
+/// 单次重试等待上限（`Retry-After` 也受它约束）。GitHub 限流头可能是 60s 甚至更久；
+/// 同步是同步调用，阻塞线程几分钟比直接返回限流错误更糟，所以超过上限就钳制。
+const MAX_RETRY_DELAY_MS: u64 = 4_000;
+/// 一次请求所有重试等待的总上限。当前 2 次 × 4s 正好 8s；显式记账是为了以后调大
+/// `MAX_RETRIES` 或单次上限时总等待仍有界。
+const MAX_TOTAL_RETRY_WAIT_MS: u64 = 8_000;
+
+fn is_idempotent_method(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+}
+
+/// 状态码是否值得重试。规则刻意保守：
+/// - GET/HEAD 幂等：408、429、5xx 都可重试；
+/// - 其它方法只在 429 时重试——429 表示被限流、服务端明确未处理；超时/5xx/408 时
+///   POST 可能已经创建了 blob/tree/commit，PATCH 可能已经移动分支，重试会重复写入；
+/// - 401/403/404/422 等 4xx 是鉴权/权限/校验错误，重试不会变好，直接交给上层分类。
+fn is_retryable_status(method: &str, status: u16) -> bool {
+    if status == 429 {
+        return true;
+    }
+    is_idempotent_method(method) && (status == 408 || (500..=599).contains(&status))
+}
+
+/// 判断一次尝试失败后是否允许再试。
+fn is_retryable_outcome(method: &str, attempt: &HttpAttempt) -> bool {
+    match &attempt.result {
+        Ok(resp) => is_retryable_status(method, resp.status),
+        Err(AttemptError::Network(_)) => is_idempotent_method(method),
+        Err(AttemptError::Permanent(_)) => false,
+    }
+}
+
+/// 指数退避 + 正向小抖动。抖动只加不减，防止退避被抖到 0 造成即时连发；
+/// 非法 jitter（NaN/超界）按 0/1 处理，保证延迟永远有界。
+fn backoff_delay(retry_index: usize, jitter: f64) -> Duration {
+    let jitter = if jitter.is_finite() {
+        jitter.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let exponent = retry_index.min(8) as u32;
+    let base_ms = RETRY_BASE_DELAY_MS.saturating_mul(RETRY_BACKOFF_MULTIPLIER.saturating_pow(exponent));
+    let jitter_ms = (RETRY_JITTER_MAX_MS as f64 * jitter).round() as u64;
+    Duration::from_millis(base_ms.saturating_add(jitter_ms).min(MAX_RETRY_DELAY_MS))
+}
+
+/// 解析 `Retry-After`：支持 delta-seconds（整数秒）与 HTTP-date（IMF-fixdate /
+/// RFC 2822，如 `Wed, 21 Oct 2015 07:28:00 GMT`）。无法解析返回 None；已过期返回 0。
+/// 这里只得到服务端希望等多久，单次/总等待上限由 `retry_delay` 与重试循环钳制。
+fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<Duration> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let when = DateTime::parse_from_rfc2822(value).ok()?.with_timezone(&Utc);
+    // 过期时间得到负值 → to_std 失败 → 按 0 处理，立即重试。
+    Some(
+        when.signed_duration_since(now)
+            .to_std()
+            .unwrap_or(Duration::ZERO),
+    )
+}
+
+/// 第 `retry_index` 次重试（从 0 开始）前等多久：有可解析的 `Retry-After` 就听服务端，
+/// 否则用带抖动的指数退避；两者都钳到单次上限。
+fn retry_delay(
+    retry_after: Option<&str>,
+    retry_index: usize,
+    jitter: f64,
+    now: DateTime<Utc>,
+) -> Duration {
+    let server_wait = retry_after.and_then(|value| parse_retry_after(value, now));
+    let delay = server_wait.unwrap_or_else(|| backoff_delay(retry_index, jitter));
+    delay.min(Duration::from_millis(MAX_RETRY_DELAY_MS))
+}
+
+fn time_jitter() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| f64::from(d.subsec_micros()) / 1_000_000.0)
+        .unwrap_or(0.5)
+}
+
+fn attempt_result(attempt: HttpAttempt) -> GhResult<HttpResponse> {
+    match attempt.result {
+        Ok(resp) => Ok(resp),
+        Err(AttemptError::Network(msg) | AttemptError::Permanent(msg)) => Err(GhError::Network(msg)),
     }
 }
 
@@ -372,6 +543,10 @@ pub struct GhCommit {
 
 pub struct Github {
     transport: Box<dyn Transport>,
+    /// 重试等待函数；测试注入记录器，避免真实睡眠拖慢单测。
+    sleeper: Box<dyn Fn(Duration) + Send + Sync>,
+    /// 抖动来源，返回 [0, 1)；测试固定为 0 以便断言精确退避。
+    jitter: Box<dyn Fn() -> f64 + Send + Sync>,
 }
 
 impl Default for Github {
@@ -384,12 +559,27 @@ impl Github {
     pub fn new() -> Self {
         Self {
             transport: Box::new(UreqTransport::new()),
+            sleeper: Box::new(std::thread::sleep),
+            jitter: Box::new(time_jitter),
         }
     }
 
     #[cfg(test)]
     pub fn with_transport(transport: Box<dyn Transport>) -> Self {
-        Self { transport }
+        // 跨模块同步测试不验证等待时长；任何可重试响应都不该真的睡几百毫秒。
+        Self::with_transport_and_sleeper(transport, Box::new(|_| {}))
+    }
+
+    #[cfg(test)]
+    pub fn with_transport_and_sleeper(
+        transport: Box<dyn Transport>,
+        sleeper: Box<dyn Fn(Duration) + Send + Sync>,
+    ) -> Self {
+        Self {
+            transport,
+            sleeper,
+            jitter: Box::new(|| 0.0),
+        }
     }
 
     fn send(
@@ -414,7 +604,28 @@ impl Github {
             body: body_text,
             accept: accept.to_string(),
         };
-        self.transport.send(&req).map_err(GhError::Network)
+        let total_cap = Duration::from_millis(MAX_TOTAL_RETRY_WAIT_MS);
+        let mut waited = Duration::ZERO;
+        for retry_index in 0..=MAX_RETRIES {
+            let attempt = self.transport.send_attempt(&req);
+            if retry_index == MAX_RETRIES || !is_retryable_outcome(method, &attempt) {
+                return attempt_result(attempt);
+            }
+            // 只有 429/503 的 Retry-After 是协议定义的等待提示；其它状态上的同名头不采用。
+            let header = match &attempt.result {
+                Ok(resp) if matches!(resp.status, 429 | 503) => attempt.retry_after.as_deref(),
+                _ => None,
+            };
+            let delay = retry_delay(header, retry_index, (self.jitter)(), Utc::now());
+            let remaining = total_cap.saturating_sub(waited);
+            if remaining.is_zero() {
+                return attempt_result(attempt);
+            }
+            let wait = delay.min(remaining);
+            (self.sleeper)(wait);
+            waited += wait;
+        }
+        unreachable!("retry_index 到达 MAX_RETRIES 时必定在循环内返回")
     }
 
     fn get_json(&self, url: &str, token: Option<&str>) -> GhResult<serde_json::Value> {
@@ -823,6 +1034,7 @@ fn decode_blob_content(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::sync::Arc;
     use std::sync::Mutex;
 
     struct Fake {
@@ -1053,6 +1265,442 @@ mod tests {
             .contains("/repos/o/r/commits?path=notes-book/notes.json&per_page=20"));
         assert_eq!(req.token.as_deref(), Some("t"));
     }
+
+    struct Scripted {
+        attempts: Mutex<VecDeque<HttpAttempt>>,
+        seen: Mutex<Vec<HttpRequest>>,
+    }
+
+    impl Scripted {
+        fn new(attempts: Vec<HttpAttempt>) -> Self {
+            Self {
+                attempts: Mutex::new(attempts.into()),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+        fn seen(&self) -> Vec<HttpRequest> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl Transport for Scripted {
+        fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+            match self.send_attempt(req).result {
+                Ok(r) => Ok(r),
+                Err(AttemptError::Network(m) | AttemptError::Permanent(m)) => Err(m),
+            }
+        }
+        fn send_attempt(&self, req: &HttpRequest) -> HttpAttempt {
+            self.seen.lock().unwrap().push(req.clone());
+            self.attempts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| HttpAttempt {
+                    result: Err(AttemptError::Permanent("测试脚本响应已用尽".into())),
+                    retry_after: None,
+                })
+        }
+    }
+
+    fn response_attempt(status: u16, body: &str, retry_after: Option<&str>) -> HttpAttempt {
+        HttpAttempt {
+            result: Ok(HttpResponse {
+                status,
+                body: body.to_string(),
+            }),
+            retry_after: retry_after.map(str::to_string),
+        }
+    }
+
+    fn network_attempt(message: &str) -> HttpAttempt {
+        HttpAttempt {
+            result: Err(AttemptError::Network(message.to_string())),
+            retry_after: None,
+        }
+    }
+
+    fn permanent_attempt(message: &str) -> HttpAttempt {
+        HttpAttempt {
+            result: Err(AttemptError::Permanent(message.to_string())),
+            retry_after: None,
+        }
+    }
+
+    type Sleeper = Box<dyn Fn(Duration) + Send + Sync>;
+    type SleepLog = Arc<Mutex<Vec<Duration>>>;
+    type LoopbackResponse = (u16, Vec<(&'static str, &'static str)>, String);
+
+    fn sleep_recorder() -> (Sleeper, SleepLog) {
+        let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let recorded = sleeps.clone();
+        (
+            Box::new(move |wait| recorded.lock().unwrap().push(wait)),
+            sleeps,
+        )
+    }
+
+    fn scripted_client(
+        attempts: Vec<HttpAttempt>,
+    ) -> (Github, Arc<Scripted>, SleepLog) {
+        let fake = Arc::new(Scripted::new(attempts));
+        struct Shared(Arc<Scripted>);
+        impl Transport for Shared {
+            fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+                self.0.send(req)
+            }
+            fn send_attempt(&self, req: &HttpRequest) -> HttpAttempt {
+                self.0.send_attempt(req)
+            }
+        }
+        let (sleeper, sleeps) = sleep_recorder();
+        let gh = Github::with_transport_and_sleeper(Box::new(Shared(fake.clone())), sleeper);
+        (gh, fake, sleeps)
+    }
+
+    /// 在 127.0.0.1 随机端口起一个只处理 `responses.len()` 个连接的极简 HTTP 桩，
+    /// 用来验证真实 `UreqTransport` 能从响应头读出 `Retry-After` 并接入重试循环。
+    fn spawn_loopback(
+        responses: Vec<LoopbackResponse>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            for (status, headers, body) in responses {
+                loop {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream.set_nonblocking(false).ok();
+                            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                            let mut buf = Vec::new();
+                            let mut chunk = [0u8; 1024];
+                            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                }
+                            }
+                            let reason = match status {
+                                200 => "OK",
+                                503 => "Service Unavailable",
+                                _ => "Status",
+                            };
+                            let mut head = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                                body.len()
+                            );
+                            for (k, v) in headers {
+                                head.push_str(&format!("{k}: {v}\r\n"));
+                            }
+                            head.push_str("\r\n");
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(body.as_bytes());
+                            let _ = stream.flush();
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() >= deadline {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => return,
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}/user"), handle)
+    }
+
+    #[test]
+    fn retry_status_policy_only_retries_idempotent_and_429() {
+        for status in [408, 429, 500, 502, 503, 504, 599] {
+            assert!(is_retryable_status("GET", status), "GET {status} 应重试");
+            assert!(is_retryable_status("HEAD", status), "HEAD {status} 应重试");
+        }
+        for status in [400, 401, 403, 404, 409, 422, 451] {
+            assert!(!is_retryable_status("GET", status), "GET {status} 不应重试");
+            assert!(!is_retryable_status("HEAD", status), "HEAD {status} 不应重试");
+        }
+        // 写请求只在 429（明确未处理）时重试；5xx/408 可能已写入，重试会重复创建 blob/commit。
+        for method in ["POST", "PATCH", "PUT", "DELETE", "post"] {
+            assert!(is_retryable_status(method, 429), "{method} 429 应重试");
+            for status in [408, 500, 502, 503, 504, 401, 403, 422] {
+                assert!(
+                    !is_retryable_status(method, status),
+                    "{method} {status} 不应重试"
+                );
+            }
+        }
+        assert!(is_retryable_status("get", 503));
+        assert!(is_retryable_status("head", 408));
+    }
+
+    #[test]
+    fn retryable_outcome_classifies_network_errors_by_method() {
+        let network = network_attempt("连接 GitHub 超时");
+        assert!(is_retryable_outcome("GET", &network));
+        assert!(is_retryable_outcome("HEAD", &network));
+        assert!(!is_retryable_outcome("POST", &network));
+        assert!(!is_retryable_outcome("PATCH", &network));
+        assert!(!is_retryable_outcome("DELETE", &network));
+
+        // 响应读不出来（超过上限等）或本地错误：重复请求不会改变结果。
+        let permanent = permanent_attempt("GitHub 响应超过读取上限");
+        for method in ["GET", "HEAD", "POST"] {
+            assert!(!is_retryable_outcome(method, &permanent), "{method}");
+        }
+        assert!(!is_retryable_outcome("GET", &response_attempt(401, "", None)));
+        assert!(is_retryable_outcome("GET", &response_attempt(503, "", None)));
+    }
+
+    #[test]
+    fn backoff_has_bounded_exponential_delay_with_small_jitter() {
+        assert_eq!(backoff_delay(0, 0.0), Duration::from_millis(300));
+        assert_eq!(backoff_delay(1, 0.0), Duration::from_millis(900));
+        assert_eq!(backoff_delay(0, 1.0), Duration::from_millis(400));
+        assert_eq!(backoff_delay(1, 1.0), Duration::from_millis(1000));
+        // 抖动只在 [0, 100ms] 内；越界或 NaN 不能产生负延迟/未定义转换。
+        assert_eq!(backoff_delay(0, -5.0), Duration::from_millis(300));
+        assert_eq!(backoff_delay(0, f64::NAN), Duration::from_millis(300));
+        assert_eq!(backoff_delay(0, 99.0), Duration::from_millis(400));
+        // 继续指数增长但被单次上限钳住。
+        assert_eq!(backoff_delay(2, 0.0), Duration::from_millis(2700));
+        assert_eq!(backoff_delay(3, 0.0), Duration::from_millis(MAX_RETRY_DELAY_MS));
+        assert_eq!(backoff_delay(100, 1.0), Duration::from_millis(MAX_RETRY_DELAY_MS));
+    }
+
+    #[test]
+    fn retry_after_parses_seconds_and_http_date() {
+        let now = DateTime::parse_from_rfc3339("2015-10-21T07:28:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(parse_retry_after("120", now), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after("  3  ", now), Some(Duration::from_secs(3)));
+        assert_eq!(parse_retry_after("0", now), Some(Duration::ZERO));
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:28:30 GMT", now),
+            Some(Duration::from_secs(30))
+        );
+        // 已过去的 HTTP-date 视为立即重试；负数/小数/非法日期不采用，回退到退避。
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:27:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(parse_retry_after("-5", now), None);
+        assert_eq!(parse_retry_after("1.5", now), None);
+        assert_eq!(parse_retry_after("not-a-date", now), None);
+        assert_eq!(parse_retry_after("", now), None);
+    }
+
+    #[test]
+    fn retry_delay_prefers_retry_after_but_caps_single_wait() {
+        let now = Utc::now();
+        // 服务端明确给出秒数时优先采用，不叠加抖动。
+        assert_eq!(retry_delay(Some("2"), 0, 0.0, now), Duration::from_secs(2));
+        assert_eq!(retry_delay(Some("2"), 1, 1.0, now), Duration::from_secs(2));
+        // 超大 Retry-After 被单次上限钳制，不能把同步线程阻塞几分钟。
+        assert_eq!(
+            retry_delay(Some("3600"), 0, 0.0, now),
+            Duration::from_millis(MAX_RETRY_DELAY_MS)
+        );
+        assert_eq!(
+            retry_delay(Some("Wed, 21 Oct 2099 07:28:00 GMT"), 0, 0.0, now),
+            Duration::from_millis(MAX_RETRY_DELAY_MS)
+        );
+        // 没有/无法解析 Retry-After 时回退到带抖动的指数退避。
+        assert_eq!(retry_delay(None, 0, 0.0, now), Duration::from_millis(300));
+        assert_eq!(retry_delay(Some("garbage"), 1, 0.0, now), Duration::from_millis(900));
+        assert_eq!(retry_delay(Some("garbage"), 0, 1.0, now), Duration::from_millis(400));
+    }
+
+    #[test]
+    fn get_retries_transient_failures_with_backoff_and_retry_after() {
+        let (gh, fake, sleeps) = scripted_client(vec![
+            // 500 上的 Retry-After 不属于协议提示，应按退避 300ms 处理。
+            response_attempt(500, r#"{"message":"boom"}"#, Some("60")),
+            response_attempt(429, r#"{"message":"slow down"}"#, Some("2")),
+            response_attempt(200, r#"{"login":"alice","id":1}"#, None),
+        ]);
+        let user = gh.get_user("tok").unwrap();
+        assert_eq!(user.login, "alice");
+        let reqs = fake.seen();
+        assert_eq!(reqs.len(), 3, "500 -> 429 -> 200 共 3 次尝试");
+        assert!(reqs.iter().all(|r| r.method == "GET"));
+        assert!(reqs.iter().all(|r| r.url.ends_with("/user")));
+        assert_eq!(
+            *sleeps.lock().unwrap(),
+            vec![Duration::from_millis(300), Duration::from_secs(2)]
+        );
+    }
+
+    #[test]
+    fn get_retries_network_errors_and_preserves_final_error() {
+        let msg = "连接 GitHub 超时。请确认网络能访问 GitHub：在代理软件（v2rayN / Clash 等）里开启「系统代理」，或设置 HTTPS_PROXY 环境变量后重启应用";
+        let (gh, fake, sleeps) = scripted_client(vec![
+            network_attempt(msg),
+            network_attempt(msg),
+            network_attempt(msg),
+        ]);
+        let err = gh.get_user("tok").unwrap_err();
+        assert_eq!(err, GhError::Network(msg.to_string()));
+        assert_eq!(err.to_string(), msg, "最终失败保留原有可读中文错误");
+        assert_eq!(fake.seen().len(), 3, "最多重试 2 次（总 3 次尝试）");
+        assert_eq!(
+            *sleeps.lock().unwrap(),
+            vec![Duration::from_millis(300), Duration::from_millis(900)]
+        );
+
+        // 第一次超时后恢复：第二次成功，不再多请求。
+        let (gh, fake, sleeps) = scripted_client(vec![
+            network_attempt("连接被中断（GitHub 提前断开了连接），多半是网络不稳定，重试一次通常就好"),
+            response_attempt(200, r#"{"login":"bob","id":2}"#, None),
+        ]);
+        assert_eq!(gh.get_user("tok").unwrap().login, "bob");
+        assert_eq!(fake.seen().len(), 2);
+        assert_eq!(*sleeps.lock().unwrap(), vec![Duration::from_millis(300)]);
+    }
+
+    #[test]
+    fn get_stops_after_max_retries_and_caps_retry_after_total_wait() {
+        let busy = r#"{"message":"Service Unavailable"}"#;
+        let (gh, fake, sleeps) = scripted_client(vec![
+            response_attempt(503, busy, Some("3600")),
+            response_attempt(503, busy, Some("3600")),
+            response_attempt(503, busy, Some("3600")),
+        ]);
+        let err = gh.get_user("t").unwrap_err();
+        assert_eq!(err, GhError::Http(503, "Service Unavailable".into()));
+        assert_eq!(fake.seen().len(), 3);
+        let recorded = sleeps.lock().unwrap().clone();
+        assert_eq!(recorded, vec![Duration::from_millis(MAX_RETRY_DELAY_MS); 2]);
+        let total: Duration = recorded.iter().sum();
+        assert!(
+            total <= Duration::from_millis(MAX_TOTAL_RETRY_WAIT_MS),
+            "两次重试等待总时长必须有上限：{total:?}"
+        );
+    }
+
+    #[test]
+    fn auth_validation_and_read_errors_are_not_retried() {
+        let (gh, fake, sleeps) = scripted_client(vec![
+            response_attempt(401, r#"{"message":"Bad credentials"}"#, Some("1")),
+            response_attempt(403, r#"{"message":"API rate limit exceeded"}"#, Some("1")),
+            response_attempt(404, r#"{"message":"Not Found"}"#, Some("1")),
+            response_attempt(422, r#"{"message":"Validation Failed"}"#, None),
+        ]);
+        assert_eq!(gh.get_user("t").unwrap_err(), GhError::Auth);
+        assert_eq!(gh.list_private_repos("t").unwrap_err(), GhError::RateLimit);
+        assert_eq!(gh.get_repo("t", "o", "r").unwrap_err(), GhError::NotFound);
+        assert_eq!(
+            gh.get_user("t").unwrap_err(),
+            GhError::Http(422, "Validation Failed".into())
+        );
+        assert_eq!(fake.seen().len(), 4, "4xx 鉴权/权限/校验错误不重试");
+        assert!(sleeps.lock().unwrap().is_empty());
+
+        let msg = "GitHub 响应超过读取上限（24 MiB），已中止读取";
+        let (gh, fake, sleeps) = scripted_client(vec![permanent_attempt(msg)]);
+        let err = gh.get_user("t").unwrap_err();
+        assert_eq!(err, GhError::Network(msg.to_string()));
+        assert_eq!(fake.seen().len(), 1, "响应读取失败重试没有意义");
+        assert!(sleeps.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn non_get_only_retries_429_and_preserves_final_errors() {
+        // POST 500：可能已经创建了 blob/tree/commit，不能重试（哪怕带 Retry-After）。
+        let (gh, fake, sleeps) = scripted_client(vec![response_attempt(
+            500,
+            r#"{"message":"boom"}"#,
+            Some("1"),
+        )]);
+        let err = gh.create_blob("t", "o", "r", "x").unwrap_err();
+        assert_eq!(err, GhError::Http(500, "boom".into()));
+        assert_eq!(fake.seen().len(), 1);
+        assert_eq!(fake.seen()[0].method, "POST");
+        assert!(sleeps.lock().unwrap().is_empty());
+
+        // PATCH 503：远端可能已更新分支，同样不重试。
+        let (gh, fake, sleeps) = scripted_client(vec![response_attempt(
+            503,
+            r#"{"message":"unavailable"}"#,
+            None,
+        )]);
+        let err = gh.update_branch("t", "o", "r", "main", "sha").unwrap_err();
+        assert_eq!(err, GhError::Http(503, "unavailable".into()));
+        assert_eq!(fake.seen().len(), 1);
+        assert_eq!(fake.seen()[0].method, "PATCH");
+        assert!(sleeps.lock().unwrap().is_empty());
+
+        // POST 429：明确未处理，允许重试；Retry-After 被钳制，最终仍返回限流错误。
+        let rate = r#"{"message":"API rate limit exceeded"}"#;
+        let (gh, fake, sleeps) = scripted_client(vec![
+            response_attempt(429, rate, Some("3600")),
+            response_attempt(429, rate, Some("3600")),
+            response_attempt(429, rate, Some("3600")),
+        ]);
+        let err = gh.create_blob("t", "o", "r", "x").unwrap_err();
+        assert_eq!(err, GhError::RateLimit);
+        assert_eq!(fake.seen().len(), 3);
+        let recorded = sleeps.lock().unwrap().clone();
+        assert_eq!(recorded, vec![Duration::from_millis(MAX_RETRY_DELAY_MS); 2]);
+        assert!(
+            recorded.iter().sum::<Duration>() <= Duration::from_millis(MAX_TOTAL_RETRY_WAIT_MS)
+        );
+    }
+
+    #[test]
+    fn default_send_attempt_supports_retry_for_send_only_transports() {
+        struct SendOnly(Mutex<VecDeque<(u16, String)>>);
+        impl Transport for SendOnly {
+            fn send(&self, _req: &HttpRequest) -> Result<HttpResponse, String> {
+                let (status, body) = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or((500, "exhausted".into()));
+                Ok(HttpResponse { status, body })
+            }
+        }
+        let (sleeper, sleeps) = sleep_recorder();
+        let gh = Github::with_transport_and_sleeper(
+            Box::new(SendOnly(Mutex::new(VecDeque::from([
+                (503, "busy".to_string()),
+                (200, r#"{"login":"dora","id":4}"#.to_string()),
+            ])))),
+            sleeper,
+        );
+        assert_eq!(gh.get_user("t").unwrap().login, "dora");
+        assert_eq!(*sleeps.lock().unwrap(), vec![Duration::from_millis(300)]);
+    }
+
+    #[test]
+    fn ureq_transport_reads_retry_after_and_retries_over_loopback_http() {
+        let (url, server) = spawn_loopback(vec![
+            (
+                503,
+                vec![("Retry-After", "1")],
+                r#"{"message":"busy"}"#.to_string(),
+            ),
+            (200, vec![], r#"{"ok":true}"#.to_string()),
+        ]);
+        let (sleeper, sleeps) = sleep_recorder();
+        let gh = Github::with_transport_and_sleeper(Box::new(UreqTransport::direct()), sleeper);
+        let resp = gh
+            .send("GET", &url, Some("tok"), None, "application/vnd.github+json")
+            .expect("503 后应重试并成功");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, r#"{"ok":true}"#);
+        assert_eq!(*sleeps.lock().unwrap(), vec![Duration::from_secs(1)]);
+        server.join().unwrap();
+    }
+
     /// 真实设备流：需要人在浏览器里完成授权，因此必须显式设 NOTESBOOK_DEVICE_FLOW_TEST=1。
     /// 只验证 device_code_start / 轮询 / get_user 三段的真实响应；不会写凭据管理器。
     #[test]
