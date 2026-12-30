@@ -293,7 +293,7 @@ npm run regress -- --no-multi --allow-skip # 跳过两层探针（少等一分�
  ✓ 视觉     47/47 通过
  ✓ 交互     14/14 通过
  ✓ UIA      8/8 通过
- ✓ Rust   250 passed + 6 ignored
+ ✓ Rust   274 passed + 6 ignored
 ════════════════════════════════════════
 ```
 
@@ -344,7 +344,7 @@ python uia/run.py             # 原生窗口层（8 条断言：关窗进托盘�
 node .shots/probe-wal.mjs     # WAL 归零专项（5 条），同上
 node .shots/probe-update.mjs  # 更新链路专项（13 条，验到待安装为止），需要旧版本号的构建
 node .shots/e2e.mjs --exe <path>  # 换成任意带调试端口的产物（release 版也行）
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（250 passed + 6 ignored）
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust 测试（274 passed + 6 ignored）
 node .shots/backup_test.mjs  # 备份恢复专项（14 条），含 WAL 陷阱与损坏文件
 npm run verify:bundle        # 打包产物校验（7 项）
 ```
@@ -359,12 +359,28 @@ npm run verify:bundle        # 打包产物校验（7 项）
 
 **两级 CI，职责分开：**
 
-- **日常 CI**（`.github/workflows/ci.yml`，PR + push main）：类型检查 + 单测 + 覆盖率门槛、
-  Rust 测试、`cargo clippy -D warnings`、发版元数据自检（六处版本 / 发布说明 / 干净树）；
+- **日常 CI**（`.github/workflows/ci.yml`，PR + push main）：单 job `Check (Windows x64)`
+  （main ruleset 的 required check 精确依赖这个名字，不要改名或拆 job），跑类型检查 + 单测 +
+  覆盖率门槛、Rust 测试、`cargo clippy -D warnings`、发版元数据自检（六处版本 / 发布说明 / 干净树）；
 - **发版门**（`.github/workflows/release.yml`，tag 或手动预演）：日常 CI 的检查（现在含 `cargo clippy -D warnings`），加构建 e2e 版 →
   e2e / 备份 / 视觉 / 多窗口 / 交互 / UIA 六个真实窗口脚本 → 打包 → 产物校验 → **release 冒烟** →
   **真实密码学验签** → **安装/升级验收（上一版静默安装 → 当前版覆盖安装 → 安装后冒烟 → 卸载）** →
   ASCII 资产 / `SHA256SUMS` / 说明 → **draft Release 回读** → 最后一步公开。
+
+> **日常 CI 的 Rust 缓存只由 `main` 写入。** `Swatinem/rust-cache` 接在 Setup Rust 之后，
+> 缓存 `~/.cargo`（registry/git/bin）与 `src-tauri/target`（`workspaces: src-tauri -> target`）；
+> `save-if` 绑定 `refs/heads/main`，只有 main 上的成功运行写缓存，PR 只读恢复 base 分支缓存、
+> 不写 PR 作用域 —— 仓库缓存配额共 10 GB，PR 每次写一份既占配额又对 main 不可见。缓存 key
+> 绑固定 Rust 工具链、runner OS/arch 与 Cargo 清单/锁文件哈希，锁文件小改时靠 restore-key 回退
+> 旧缓存、只重编变化依赖；首次运行、锁文件大改或工具链变化后仍需冷/半冷编译，workspace 自身
+> crate 不缓存（只缓存依赖产物）。rust-cache 的 post 清理会调用 `cargo metadata`，
+> 因此发版自检之后会再次移除 `.cargo/config.toml`，让清理阶段和构建阶段一样走官方源。
+>
+> 工作流里的 action 都固定完整 commit SHA（行尾注释标版本，Dependabot 按它更新），并已升到
+> Node24 运行时版本（要求 Runner ≥ 2.327.1，GitHub 托管 runner 满足；自托管 runner 需先升级）。
+> `setup-node` 仍显式 `cache: npm`；v7 的 `package-manager-cache` 自动探测只在未显式指定
+> `cache` 且 `package.json` 用 `packageManager` / `devEngines.packageManager` 声明 npm 时生效，
+> 本项目的 `cache: npm` 优先，不受影响。
 
 > `probe-wal`、`probe-update`、`--scale` 仍只在本地或手动脚本里。`verify-round` 与 UIA 已加入发版门；
 > `backup_test` 也作为备份层进入 `npm run regress`（完整八层）。部分运行会留下未执行层，默认退出码 2；
@@ -401,12 +417,13 @@ npm run verify:bundle        # 打包产物校验（7 项）
 > 五个 CDP 脚本加 UIA 合成了一个步骤，所以那里**逐个检查退出码** ——
 > PowerShell 多行 run 只看最后一条命令的退出码，不显式检查会漏掉中间失败。
 >
-> **触发方式是 `push: tags`，推上去就自动跑。** 这里曾经配了 `Swatinem/rust-cache`，
+> **发版门不配 Rust 缓存；触发方式是 `push: tags`，推上去就自动跑。** 这里曾经配了 `Swatinem/rust-cache`，
 > 但它在 tag 触发的流水线上**结构性地不可能命中**：GitHub 的缓存作用域跟着
 > `github.ref` 走，tag 之间互不可见，而每次发版都是一个新 tag。
 > 实证是仓库里 17 份缓存的 `last_accessed_at` 全部精确等于 `created_at`
 > —— 写进去之后一次都没被读过，8 个 tag 各存 1169 MB，合计 9.41 GB / 10 GB 配额。
 > 所以那一步已整步删除：反正每次都是冷编译，白付上传时间还占满配额。
+> 日常 CI 的缓存只在 `ci.yml` 且只有 `main` 保存，不要为了发版快再把它加回 tag 流水线。
 > 详见 [docs/RELEASING.md](docs/RELEASING.md)。
 
 ### 前端测试
@@ -507,7 +524,7 @@ npm run verify:bundle        # 打包产物校验（7 项）
 
 ### Rust 测试
 
-2026-12-30 实测：**256 条 = 250 passed + 6 ignored**（`cargo test --lib -- --list` 汇总）。
+2026-12-30 实测：**280 条 = 274 passed + 6 ignored**（`cargo test --lib -- --list` 汇总）。
 
 > 6 条 `#[ignore]` 是真需要外部样本的：2 条要连真实 GitHub（`NOTESBOOK_NET_TEST=1`），
 > 2 条要对打包产物做真实 minisign 验签（`NOTESBOOK_SIG_SAMPLE=<安装包 exe>`），
@@ -621,7 +638,7 @@ node .shots/probe-sticker.mjs --exe src-tauri/target/release/notes-book.exe
 | 前端单元测试 | 908 / 908 | ✅ |
 | lib 层覆盖率 | 语句/行/函数 100%，分支 99.16%（门槛 ≥95%） | ✅ 硬门槛 |
 | 全 src 覆盖率 | 约 92.4%（行约 95.4%） | ✅ 仅统计 |
-| Rust 测试 | 250 passed / 6 ignored（共 256 条；6 条 ignored 见上） | ✅（ignored 显式列出） |
+| Rust 测试 | 274 passed / 6 ignored（共 280 条；6 条 ignored 见上） | ✅（ignored 显式列出） |
 | 端到端（debug 版） | 69 / 69 | ✅ |
 | 多窗口验收 | 33 / 33 | ✅ |
 | 视觉与交互核对 | 47 / 47 | ✅ |
@@ -763,7 +780,8 @@ Run workflow，选 **main 分支**，`dry_run` 默认勾着 —— 跑的质量�
 `dry_run=false` 只接受 `vX.Y.Z` tag，选分支会被直接拒绝。
 
 日常 PR 和推 `main` 会跑 `.github/workflows/ci.yml`（类型检查、单测+覆盖率、Rust 测试、
-clippy、发版元数据自检）；真正发版由 `.github/workflows/release.yml` 负责。
+clippy、发版元数据自检；Rust 缓存只在 `main` 保存、PR 只读恢复）；真正发版由
+`.github/workflows/release.yml` 负责，tag 流水线不配 Rust 缓存（原因见上文 CI 说明）。
 **发布后不要删 tag 重推**：出错就发新的 patch 版本；发布失败留下的 draft 会被下次重跑清理。
 详细流程、预演和事故处理见 [docs/RELEASING.md](docs/RELEASING.md)。
 
