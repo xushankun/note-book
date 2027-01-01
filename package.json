@@ -37,7 +37,7 @@
     "@vitejs/plugin-react": "^5",
     "@vitest/coverage-v8": "^4.1.12",
     "jsdom": "^28.1.0",
-    "typescript": "^5.9",
+    "typescript": "^7.1",
     "vite": "^7",
     "vitest": "^4.1.12"
   }
