@@ -28,7 +28,7 @@ open = "5"
 # ureq 而非 reqwest：只需要同步请求，不需要 tokio 运行时；
 # 体积小一个数量级，且 ureq 3 自带 rustls，不依赖系统 OpenSSL。
 ureq = { version = "3", features = ["json", "win-system-proxy"] }
-sha2 = "0.10"
+sha2 = "0.11"
 minisign-verify = "0.3"
 tauri-plugin-global-shortcut = "2"
 encoding_rs = "0.8.35"
